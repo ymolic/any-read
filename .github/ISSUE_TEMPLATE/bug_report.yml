@@ -1,0 +1,45 @@
+name: Bug report / 问题反馈
+description: Report a reproducible bug in the Any Read iOS/iPadOS app, server, or MCP adapter.
+labels: [bug]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        For security vulnerabilities, please use [GitHub Security Advisories](https://github.com/ymolic/any-read/security/advisories/new) instead of opening a public issue.
+        Do not include API keys, access tokens, private hostnames, or personal data.
+  - type: dropdown
+    id: component
+    attributes:
+      label: Component / 所属模块
+      options:
+        - iOS / iPadOS App (`ios/`)
+        - Sync & Remote MCP Server (`server/`)
+        - Local stdio MCP Adapter (`mcp/`)
+        - Dictionary / Build Tooling (`dict/`, `scripts/`)
+    validations:
+      required: true
+  - type: input
+    id: versions
+    attributes:
+      label: Environment & Versions / 环境与版本
+      description: Any Read version/commit, iOS/iPadOS version or Node.js version.
+      placeholder: "Any Read: v0.5.4 | iOS 18.2 / Node v24.x"
+    validations:
+      required: true
+  - type: textarea
+    id: reproduction
+    attributes:
+      label: Minimal reproduction / 最小复现步骤
+      description: Exact steps, redacted request payload, or UI flow that triggers the bug.
+      placeholder: |
+        1. Open article ...
+        2. Tap ...
+        3. Observe ...
+    validations:
+      required: true
+  - type: textarea
+    id: expected-actual
+    attributes:
+      label: Expected vs. actual behavior / 预期与实际表现
+    validations:
+      required: true

@@ -1,0 +1,5 @@
+blank_issues_enabled: true
+contact_links:
+  - name: Report a security vulnerability / 私密报告安全问题
+    url: https://github.com/ymolic/any-read/security/advisories/new
+    about: Report auth, OAuth, SSRF, or credential-handling issues privately via GitHub Security Advisories.

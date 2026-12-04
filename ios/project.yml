@@ -1,0 +1,43 @@
+name: AnyRead
+options:
+  bundleIdPrefix: app.anyread
+  deploymentTarget:
+    iOS: "15.0"
+  xcodeVersion: "16.0"
+
+packages:
+  AnyDiagnostics:
+    path: Vendor/AnyDiagnostics
+
+targets:
+  AnyRead:
+    type: application
+    platform: iOS
+    deploymentTarget: "15.0"
+    sources:
+      - path: Sources/any_read_ios
+        excludes:
+          - "**/*.md"
+          - "Resources/**"
+      - path: Sources/any_read_ios/Resources
+        buildPhase: resources
+      - path: Resources/AppIcon.png
+        buildPhase: resources
+    info:
+      path: Info.plist
+      properties:
+        CFBundleExecutable: $(EXECUTABLE_NAME)
+        CFBundleIdentifier: $(PRODUCT_BUNDLE_IDENTIFIER)
+        CFBundleInfoDictionaryVersion: "6.0"
+        CFBundlePackageType: $(PRODUCT_BUNDLE_PACKAGE_TYPE)
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: app.anyread.ios
+        PRODUCT_NAME: AnyRead
+        SWIFT_VERSION: "6.0"
+        TARGETED_DEVICE_FAMILY: "1,2"
+        GENERATE_INFOPLIST_FILE: NO
+    dependencies:
+      - package: AnyDiagnostics
+        product: AnyDiagnostics
+      - sdk: libsqlite3.tbd

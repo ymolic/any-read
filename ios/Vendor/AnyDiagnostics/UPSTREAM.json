@@ -1,0 +1,14 @@
+{
+  "component": "AnyDiagnostics",
+  "version": "1.0.0",
+  "files": {
+    ".gitignore": "a93f37bf5bfe297a6aa4ff5d3aa09a4841a6692fa2a5e9ed3849439446ac4b64",
+    "Package.swift": "ba27dfb4e3f335020c547ebf488b30429b2070afa5d748608fbfc13cf4d40acd",
+    "Sources/AnyDiagnostics/Diagnostics.swift": "c40377902339f422b7f43fe2b4f45dbc7ebc9741baa1145b90139b1b75b717eb",
+    "Sources/AnyDiagnostics/Lifecycle.swift": "4fff065911c4597a16f453f61958028011739cfe35cea5c1343df15c88a1b277",
+    "Sources/AnyDiagnostics/Models.swift": "35ad0d4e9abfdab273b4800ffabeb87d780c2969ea5aa69a13cef8f2c47b93ef",
+    "Sources/AnyDiagnostics/SettingsView.swift": "938e996787aae3031bb83cf6a54f6fe75357bdc3eb82c74854762c0e61fbd995",
+    "Sources/AnyDiagnostics/Upload.swift": "3d45a4e19f0cd6205219de2d626039942ea0c78695f0592ccb29937d23755283",
+    "Tests/AnyDiagnosticsTests/DiagnosticsTests.swift": "1e338644a03680ed4cc2c8326e18c5c1ee31e8f23ed265ab0e7e1b9076bfe1ee"
+  }
+}

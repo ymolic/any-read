@@ -1,0 +1,18 @@
+name: Feature request / 功能建议
+description: Propose a focused improvement for reading, FSRS review, audio shadowing, or MCP ingestion.
+labels: [enhancement]
+body:
+  - type: textarea
+    id: problem
+    attributes:
+      label: Problem or scenario / 使用场景与问题
+      description: Which reading, listening, vocabulary review, or agent-ingestion workflow is poorly served right now?
+    validations:
+      required: true
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Proposed behavior / 期望方案
+      description: Describe the desired UX or API behavior while keeping the server zero-dependency and offline-first.
+    validations:
+      required: true

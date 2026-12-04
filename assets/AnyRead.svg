@@ -1,0 +1,8 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<svg xmlns="http://www.w3.org/2000/svg" width="4096" height="4096" viewBox="0 0 1024 1024">
+  <title>AnyRead app icon</title>
+  <desc>Monochrome AnyRead app icon. Full-bleed opaque square; apply platform icon mask at display time.</desc>
+  <defs><linearGradient id="bg" x1="0" y1="0" x2="0" y2="1" gradientUnits="objectBoundingBox"><stop offset="0" stop-color="#171717"/><stop offset="1" stop-color="#050505"/></linearGradient></defs>
+  <rect width="1024" height="1024" fill="url(#bg)"/>
+  <g fill="#F7F7F7" transform="translate(512 525) scale(1.9716713881) translate(-275.5 -297)"><path fill-rule="evenodd" d="M99 198 Q99 173 124 169 C183 160 238 177 276 216 C315 177 370 160 427 169 Q452 173 452 198 V354 Q452 381 427 379 C375 375 327 387 291 421 Q276 436 261 421 C225 387 177 375 124 379 Q99 381 99 354 Z M133 202 V343 C183 339 230 353 267 383 V279 C267 237 200 194 133 202 Z M418 202 V343 C369 339 321 353 285 383 V279 C285 237 351 194 418 202 Z"/></g>
+</svg>

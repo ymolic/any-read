@@ -1,0 +1,5 @@
+.build/
+.swiftpm/
+data/
+*.tar.gz
+__pycache__/

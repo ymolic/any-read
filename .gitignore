@@ -1,0 +1,19 @@
+# Any Read
+.DS_Store
+Thumbs.db
+*.log
+*.tmp
+.env
+server/.env
+data/
+server/data/
+dict/cache/
+ios/.build/
+ios/.bsp/
+ios/xtool/
+ios/*.xcodeproj/
+ios/*.xcworkspace/
+ios/DerivedData/
+dist/
+__pycache__/
+*.pyc

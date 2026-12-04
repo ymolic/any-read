@@ -1,0 +1,15 @@
+.git
+.github
+ios
+assets
+dict
+docs
+scripts
+skill
+tests
+dist
+data
+server/data
+*.env
+.DS_Store
+Thumbs.db

@@ -1,0 +1,310 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import http from 'node:http';
+import { spawn, spawnSync } from 'node:child_process';
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join, resolve } from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { detectMediaBinaries } from '../server/speech-pipeline.mjs';
+
+const __dirname = resolve(fileURLToPath(new URL('.', import.meta.url)));
+const rootDir = resolve(__dirname, '..');
+
+function startApiServer(env) {
+  return new Promise((resolvePromise, reject) => {
+    const child = spawn(process.execPath, [join(rootDir, 'server', 'server.mjs')], {
+      env: { ...process.env, ...env },
+      stdio: ['ignore', 'pipe', 'pipe'],
+    });
+    let stderr = '';
+    child.stderr.on('data', d => { stderr += d.toString(); });
+    child.stdout.on('data', d => {
+      if (d.toString().includes('listening on')) resolvePromise(child);
+    });
+    child.on('exit', code => reject(new Error(`API server exited ${code}: ${stderr}`)));
+  });
+}
+
+class McpTestClient {
+  constructor(env) {
+    this.proc = spawn(process.execPath, [join(__dirname, 'server.mjs')], {
+      env: { ...process.env, ...env },
+      stdio: ['pipe', 'pipe', 'pipe'],
+    });
+    this.nextId = 1;
+    this.pending = new Map();
+    this.buf = '';
+    this.proc.stdout.setEncoding('utf8');
+    this.proc.stdout.on('data', chunk => {
+      this.buf += chunk;
+      let idx;
+      while ((idx = this.buf.indexOf('\n')) >= 0) {
+        const line = this.buf.slice(0, idx).trim();
+        this.buf = this.buf.slice(idx + 1);
+        if (!line) continue;
+        const msg = JSON.parse(line);
+        const resolver = this.pending.get(msg.id);
+        if (resolver) {
+          this.pending.delete(msg.id);
+          resolver(msg);
+        }
+      }
+    });
+  }
+
+  call(method, params = {}) {
+    const id = this.nextId++;
+    return new Promise((resolvePromise, reject) => {
+      const timer = setTimeout(() => reject(new Error(`MCP timeout for ${method}`)), 5000);
+      this.pending.set(id, msg => {
+        clearTimeout(timer);
+        resolvePromise(msg);
+      });
+      this.proc.stdin.write(`${JSON.stringify({ jsonrpc: '2.0', id, method, params })}\n`);
+    });
+  }
+
+  close() {
+    this.proc.kill('SIGTERM');
+  }
+}
+
+test('anyread-mcp stdio protocol: handshake, access check, validation, upload & query', async () => {
+  const workDir = mkdtempSync(join(tmpdir(), 'anyread-mcp-test-'));
+  const port = 19720 + Math.floor(Math.random() * 500);
+  const apiUrl = `http://127.0.0.1:${port}/read/v1`;
+  const token = 'ar_mcp_test_token_1234567890abcdef';
+
+  const mockGroq = http.createServer((req, res) => {
+    req.resume();
+    req.on('end', () => {
+      res.writeHead(200, { 'content-type': 'application/json' });
+      res.end(
+        JSON.stringify({
+          text: 'Stop translating every single sentence in your head word by word. Instead, narrate what you are doing right now, and it will pay off fast.',
+          duration: 3.6,
+          words: [
+            { word: 'Stop', start: 0.08, end: 0.3 },
+            { word: 'translating', start: 0.31, end: 0.72 },
+            { word: 'word.', start: 1.5, end: 1.8 },
+            { word: 'Instead,', start: 1.9, end: 2.2 },
+            { word: 'fast.', start: 3.2, end: 3.55 },
+          ],
+        }),
+      );
+    });
+  });
+  await new Promise(r => mockGroq.listen(0, '127.0.0.1', r));
+  const mockGroqUrl = `http://127.0.0.1:${mockGroq.address().port}/transcriptions`;
+
+  const apiProc = await startApiServer({
+    READ_HOST: '127.0.0.1',
+    READ_PORT: String(port),
+    READ_DB: join(workDir, 'mcp.sqlite'),
+    READ_SEED_DEMO: '0',
+    READ_BOOTSTRAP_TOKENS: `claude-mcp|ingest,read|claude|${token}`,
+    READ_GROQ_API_KEY: 'test_stdio_groq_dummy_val',
+    READ_GROQ_ENDPOINT: mockGroqUrl,
+  });
+
+  const mcp = new McpTestClient({
+    ANYREAD_API_URL: apiUrl,
+    ANYREAD_ACCESS_TOKEN: token,
+    ANYREAD_SUBMITTED_BY: 'claude',
+  });
+
+  try {
+    // 1. Initialize
+    const init = await mcp.call('initialize', { protocolVersion: '2024-11-05', capabilities: {}, clientInfo: { name: 'test', version: '1.0' } });
+    assert.equal(init.result.serverInfo.name, 'anyread-mcp');
+
+    // 2. Tools list (verify optional audio_url exposed in strict inputSchema)
+    const tools = await mcp.call('tools/list');
+    const names = tools.result.tools.map(t => t.name);
+    assert.ok(names.includes('anyread_check_access'));
+    assert.ok(names.includes('anyread_get_upload_spec'));
+    assert.ok(names.includes('anyread_upload_article'));
+    assert.ok(names.includes('anyread_list_articles'));
+    assert.ok(names.includes('anyread_get_article'));
+    assert.ok(names.includes('anyread_transcribe_media'));
+    assert.ok(names.includes('anyread_attach_article_audio'));
+    assert.ok(names.includes('anyread_synthesize_article_audio'));
+    assert.ok(names.includes('anyread_get_audio_job'));
+    const synthTool = tools.result.tools.find(t => t.name === 'anyread_synthesize_article_audio');
+    assert.equal(synthTool.inputSchema.properties.wait_sec?.type, 'number');
+    const uploadTool = tools.result.tools.find(t => t.name === 'anyread_upload_article');
+    assert.equal(uploadTool.inputSchema.additionalProperties, false);
+    assert.equal(uploadTool.inputSchema.properties.audio_url?.type, 'string');
+    assert.equal(uploadTool.inputSchema.required.includes('audio_url'), false);
+
+    // 3. Check access
+    const access = await mcp.call('tools/call', { name: 'anyread_check_access', arguments: {} });
+    assert.ok(!access.result.isError);
+    const accessData = JSON.parse(access.result.content[0].text);
+    assert.equal(accessData.connected, true);
+    assert.equal(accessData.token_label, 'claude-mcp');
+    assert.equal(accessData.default_submitted_by, 'claude');
+
+    // 4. Reject incomplete payload before network call
+    const bad = await mcp.call('tools/call', {
+      name: 'anyread_upload_article',
+      arguments: { title: 'Incomplete Only' },
+    });
+    assert.equal(bad.result.isError, true);
+    assert.match(bad.result.content[0].text, /source_platform/);
+    assert.match(bad.result.content[0].text, /published_at/);
+
+    // 5. Upload full structured Douyin transcript
+    const uploaded = await mcp.call('tools/call', {
+      name: 'anyread_upload_article',
+      arguments: {
+        external_id: 'douyin:mcp-999',
+        title: 'How to Think in English Every Day',
+        title_zh: '如何每天用英语思考',
+        source_platform: 'douyin',
+        source_author: 'EnglishWithSam',
+        source_url: 'https://videos.example.com/video/744999',
+        published_at: '2026-11-27',
+        submitted_by: 'claude',
+        summary: '3 个简单技巧帮你在日常碎片时间建立英语思维。',
+        cefr_level: 'B1',
+        tags: ['douyin', 'thinking-in-english'],
+        paragraphs: [
+          {
+            zh: '别再把每句话先在脑子里逐字翻译成中文了。',
+            sentences: [
+              {
+                text: 'Stop translating every single sentence in your head word by word.',
+                zh: '别再在脑子里逐字翻译每一句话了。',
+                phrases: [{ text: 'word by word', zh: '逐字地' }],
+              },
+              {
+                text: 'Instead, narrate what you are doing right now, and it will pay off fast.',
+                zh: '相反，试着用英语旁白你此刻正在做的事，这会很快见效。',
+                phrases: [{ text: 'pay off', zh: '见效；得到回报' }],
+              },
+            ],
+          },
+        ],
+      },
+    });
+    assert.ok(!uploaded.result.isError);
+    const upData = JSON.parse(uploaded.result.content[0].text);
+    assert.equal(upData.ok, true);
+    assert.equal(upData.action, 'created');
+    assert.equal(upData.sentence_count, 2);
+
+    // 6. List and verify uploaded article
+    const listed = await mcp.call('tools/call', {
+      name: 'anyread_list_articles',
+      arguments: { platform: 'douyin', submitted_by: 'claude' },
+    });
+    const listData = JSON.parse(listed.result.content[0].text);
+    assert.equal(listData.total, 1);
+    assert.equal(listData.articles[0].id, upData.article_id);
+
+    // 7. Upload podcast with permanent audio_url + duration_sec, then idempotent re-upload without audio_url preserves track
+    const podUp = await mcp.call('tools/call', {
+      name: 'anyread_upload_article',
+      arguments: {
+        external_id: 'podcast:stdio-ep-7',
+        title: 'Building Calm Software',
+        source_platform: 'podcast',
+        source_author: 'CalmCast',
+        published_at: '2026-11-29',
+        submitted_by: 'claude',
+        audio_url: 'https://cdn.example.com/podcast/stdio-ep-7.mp3',
+        duration_sec: 1520,
+        raw_text: 'Calm software respects human attention. Good defaults eliminate configuration fatigue.',
+      },
+    });
+    assert.ok(!podUp.result.isError);
+    const podUpData = JSON.parse(podUp.result.content[0].text);
+    assert.equal(podUpData.action, 'created');
+    assert.equal(podUpData.audio_url, 'https://cdn.example.com/podcast/stdio-ep-7.mp3');
+    assert.equal(podUpData.audio_source, 'external');
+    assert.equal(podUpData.duration_sec, 1520);
+
+    const podReUp = await mcp.call('tools/call', {
+      name: 'anyread_upload_article',
+      arguments: {
+        external_id: 'podcast:stdio-ep-7',
+        title: 'Building Calm Software (Polished Transcript)',
+        source_platform: 'podcast',
+        source_author: 'CalmCast',
+        published_at: '2026-11-29',
+        submitted_by: 'claude',
+        raw_text: 'Calm software respects human attention. Good defaults eliminate configuration fatigue.',
+      },
+    });
+    assert.ok(!podReUp.result.isError);
+    const podReUpData = JSON.parse(podReUp.result.content[0].text);
+    assert.equal(podReUpData.action, 'updated');
+    assert.equal(podReUpData.audio_url, 'https://cdn.example.com/podcast/stdio-ep-7.mp3');
+    assert.equal(podReUpData.audio_source, 'external');
+    assert.equal(podReUpData.duration_sec, 1520);
+
+    const podFetched = await mcp.call('tools/call', {
+      name: 'anyread_get_article',
+      arguments: { id: podUpData.article_id },
+    });
+    const podFetchedData = JSON.parse(podFetched.result.content[0].text);
+    assert.equal(podFetchedData.audio_url, 'https://cdn.example.com/podcast/stdio-ep-7.mp3');
+    assert.equal(podFetchedData.audio_source, 'external');
+    assert.equal(podFetchedData.duration_sec, 1520);
+
+    // 8. Local file_path video/audio extraction & forced alignment via stdio MCP
+    const localMediaPath = join(workDir, detectMediaBinaries().ffmpeg ? 'local_clip.mp4' : 'local_clip.m4a');
+    if (detectMediaBinaries().ffmpeg) {
+      const gen = spawnSync('ffmpeg', [
+        '-hide_banner', '-loglevel', 'error', '-y',
+        '-f', 'lavfi', '-i', 'color=c=black:s=64x64:d=1.8',
+        '-f', 'lavfi', '-i', 'sine=frequency=440:duration=1.8',
+        '-shortest', '-c:v', 'mpeg4', '-c:a', 'aac', '-b:a', '48k',
+        localMediaPath,
+      ]);
+      assert.equal(gen.status, 0);
+    } else {
+      const fakeM4a = Buffer.alloc(1024, 0x11);
+      Buffer.from('00000018667479704d34412000000000', 'hex').copy(fakeM4a, 0);
+      writeFileSync(localMediaPath, fakeM4a);
+    }
+
+    const attachedLocal = await mcp.call('tools/call', {
+      name: 'anyread_attach_article_audio',
+      arguments: {
+        article_id: upData.article_id,
+        file_path: localMediaPath,
+      },
+    });
+    assert.ok(!attachedLocal.result.isError, attachedLocal.result.content?.[0]?.text);
+    const attachedObj = JSON.parse(attachedLocal.result.content[0].text);
+    assert.equal(attachedObj.audio_source, 'original');
+    assert.equal(attachedObj.provider_used, 'groq');
+    assert.equal(attachedObj.status, 'completed');
+
+    // 9. Query audio job via stdio MCP (completed article & idle external-only article)
+    const jobDone = await mcp.call('tools/call', {
+      name: 'anyread_get_audio_job',
+      arguments: { article_id: upData.article_id, wait_sec: 0 },
+    });
+    assert.ok(!jobDone.result.isError, jobDone.result.content?.[0]?.text);
+    const jobDoneObj = JSON.parse(jobDone.result.content[0].text);
+    assert.equal(jobDoneObj.status, 'completed');
+    assert.equal(jobDoneObj.audio_source, 'original');
+
+    const jobIdle = await mcp.call('tools/call', {
+      name: 'anyread_get_audio_job',
+      arguments: { article_id: podUpData.article_id, wait_sec: 0 },
+    });
+    assert.ok(!jobIdle.result.isError);
+    assert.equal(JSON.parse(jobIdle.result.content[0].text).status, 'idle');
+  } finally {
+    mcp.close();
+    mockGroq.close();
+    apiProc.kill('SIGTERM');
+    await new Promise(r => setTimeout(r, 200));
+    rmSync(workDir, { recursive: true, force: true });
+  }
+});

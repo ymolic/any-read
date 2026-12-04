@@ -1,0 +1,8 @@
+* text=auto eol=lf
+ios/Vendor/AnyDiagnostics/** -text
+*.sqlite binary
+*.png binary
+*.jpg binary
+*.m4a binary
+*.mp3 binary
+*.ipa binary
