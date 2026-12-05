@@ -41,3 +41,29 @@ targets:
       - package: AnyDiagnostics
         product: AnyDiagnostics
       - sdk: libsqlite3.tbd
+      - target: AnyReadWidgetExtension
+        embed: true
+
+  AnyReadWidgetExtension:
+    type: app-extension
+    platform: iOS
+    deploymentTarget: "15.0"
+    sources:
+      - path: WidgetExtension
+        excludes:
+          - "Info.plist"
+    info:
+      path: WidgetExtension/Info.plist
+      properties:
+        CFBundleExecutable: $(EXECUTABLE_NAME)
+        CFBundleIdentifier: $(PRODUCT_BUNDLE_IDENTIFIER)
+        CFBundleInfoDictionaryVersion: "6.0"
+        CFBundlePackageType: "XPC!"
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: app.anyread.ios.widget
+        PRODUCT_NAME: AnyReadWidgetExtension
+        SWIFT_VERSION: "6.0"
+        TARGETED_DEVICE_FAMILY: "1,2"
+        SKIP_INSTALL: YES
+        GENERATE_INFOPLIST_FILE: NO

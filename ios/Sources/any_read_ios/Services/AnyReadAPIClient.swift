@@ -4,13 +4,24 @@ import Foundation
 public struct ServerAuthStatus: Decodable, Sendable {
     public let ok: Bool
     public let initialized: Bool
+    public let setupTokenRequired: Bool
     public let remoteMcpUrl: String?
     public let consoleUrl: String?
 
     enum CodingKeys: String, CodingKey {
         case ok, initialized
+        case setupTokenRequired = "setup_token_required"
         case remoteMcpUrl = "remote_mcp_url"
         case consoleUrl = "console_url"
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.ok = (try? c.decode(Bool.self, forKey: .ok)) ?? true
+        self.initialized = try c.decode(Bool.self, forKey: .initialized)
+        self.setupTokenRequired = (try? c.decode(Bool.self, forKey: .setupTokenRequired)) ?? false
+        self.remoteMcpUrl = try? c.decode(String.self, forKey: .remoteMcpUrl)
+        self.consoleUrl = try? c.decode(String.self, forKey: .consoleUrl)
     }
 }
 
@@ -69,12 +80,16 @@ public struct ServerWhoami: Decodable, Sendable {
 public enum AnyReadAPIError: LocalizedError, StructuredDiagnosticError, Sendable {
     case notConfigured
     case invalidURL(String)
+    case insecurePlaintextHTTP
+    case originMismatch
     case httpError(Int, String)
 
     public var errorDescription: String? {
         switch self {
         case .notConfigured: return "请先登录 Any Read 账号"
         case .invalidURL(let s): return "无效的服务端地址：\(s)"
+        case .insecurePlaintextHTTP: return "安全限制：公网地址必须使用 https://（明文 http:// 仅限本机与私有局域网）"
+        case .originMismatch: return "当前服务端地址已变更，请重新登录对应服务器"
         case .httpError(let code, let msg): return "服务端错误 (\(code))：\(msg)"
         }
     }
@@ -85,6 +100,8 @@ public enum AnyReadAPIError: LocalizedError, StructuredDiagnosticError, Sendable
         switch self {
         case .notConfigured: return "not_configured"
         case .invalidURL: return "invalid_url"
+        case .insecurePlaintextHTTP: return "insecure_http"
+        case .originMismatch: return "origin_mismatch"
         case .httpError(let code, _): return "http_\(code)"
         }
     }
@@ -160,19 +177,71 @@ public actor AnyReadAPIClient {
         return URLSession(configuration: cfg, delegate: SameOriginAPIRedirectDelegate(), delegateQueue: nil)
     }()
 
+    private var tokenOriginBindings: [String: String] = [:]
+
+    public func bindToken(_ token: String, toOrigin origin: String) {
+        let cleanToken = token.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !cleanToken.isEmpty, !origin.isEmpty else { return }
+        tokenOriginBindings[ServerOriginGuard.originDigestHex(cleanToken)] = origin
+    }
+
+    public func unbindToken(_ token: String) {
+        let cleanToken = token.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !cleanToken.isEmpty else { return }
+        tokenOriginBindings.removeValue(forKey: ServerOriginGuard.originDigestHex(cleanToken))
+    }
+
+    private func verifyValidatedURL(baseURL: String, path: String, token: String?) throws -> (url: URL, cleanBase: String, origin: String) {
+        let cleanBase = baseURL.trimmingCharacters(in: CharacterSet(charactersIn: "/ "))
+        guard !cleanBase.isEmpty else { throw AnyReadAPIError.notConfigured }
+        guard let origin = ServerOriginGuard.canonicalOrigin(for: cleanBase) else {
+            throw AnyReadAPIError.invalidURL(cleanBase)
+        }
+        guard ServerOriginGuard.isTransportAllowed(for: cleanBase) else {
+            throw AnyReadAPIError.insecurePlaintextHTTP
+        }
+        if let token {
+            let cleanToken = token.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !cleanToken.isEmpty else { throw AnyReadAPIError.notConfigured }
+            let digest = ServerOriginGuard.originDigestHex(cleanToken)
+            if let boundOrigin = tokenOriginBindings[digest], boundOrigin != origin {
+                throw AnyReadAPIError.originMismatch
+            }
+        }
+        guard let url = URL(string: cleanBase + path),
+              ServerOriginGuard.canonicalOrigin(for: url.absoluteString) == origin else {
+            throw AnyReadAPIError.invalidURL(cleanBase + path)
+        }
+        return (url, cleanBase, origin)
+    }
+
     public func fetchAuthStatus(baseURL: String, traceId: String? = nil) async throws -> ServerAuthStatus {
         let data = try await sendPublic(baseURL: baseURL, path: "/auth/status", route: "auth_status", method: "GET", body: nil, traceId: traceId)
         return try JSONDecoder().decode(ServerAuthStatus.self, from: data)
     }
 
-    public func register(baseURL: String, username: String, password: String, deviceName: String, traceId: String? = nil) async throws -> ServerAuthSession {
-        let body = try JSONSerialization.data(withJSONObject: [
+    public func register(
+        baseURL: String,
+        username: String,
+        password: String,
+        deviceName: String,
+        setupToken: String? = nil,
+        traceId: String? = nil
+    ) async throws -> ServerAuthSession {
+        var payload: [String: Any] = [
             "username": username,
             "password": password,
             "device_name": deviceName,
-        ])
+        ]
+        if let st = setupToken?.trimmingCharacters(in: .whitespacesAndNewlines), !st.isEmpty {
+            payload["setup_token"] = st
+        }
+        let body = try JSONSerialization.data(withJSONObject: payload)
+        let (_, _, origin) = try verifyValidatedURL(baseURL: baseURL, path: "/auth/register", token: nil)
         let data = try await sendPublic(baseURL: baseURL, path: "/auth/register", route: "auth_register", method: "POST", body: body, traceId: traceId)
-        return try JSONDecoder().decode(ServerAuthSession.self, from: data)
+        let session = try JSONDecoder().decode(ServerAuthSession.self, from: data)
+        bindToken(session.token, toOrigin: origin)
+        return session
     }
 
     public func login(baseURL: String, username: String, password: String, deviceName: String, traceId: String? = nil) async throws -> ServerAuthSession {
@@ -181,8 +250,11 @@ public actor AnyReadAPIClient {
             "password": password,
             "device_name": deviceName,
         ])
+        let (_, _, origin) = try verifyValidatedURL(baseURL: baseURL, path: "/auth/login", token: nil)
         let data = try await sendPublic(baseURL: baseURL, path: "/auth/login", route: "auth_login", method: "POST", body: body, traceId: traceId)
-        return try JSONDecoder().decode(ServerAuthSession.self, from: data)
+        let session = try JSONDecoder().decode(ServerAuthSession.self, from: data)
+        bindToken(session.token, toOrigin: origin)
+        return session
     }
 
     public func logout(baseURL: String, token: String, traceId: String? = nil) async throws {
@@ -293,12 +365,10 @@ public actor AnyReadAPIClient {
         token: String,
         traceId: String? = nil
     ) async throws -> ReadArticle {
-        let cleanBase = baseURL.trimmingCharacters(in: CharacterSet(charactersIn: "/ "))
         let cleanToken = token.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !cleanBase.isEmpty, !cleanToken.isEmpty else { throw AnyReadAPIError.notConfigured }
         let safeId = try Self.encodePathSegment(articleId)
         let path = "/articles/\(safeId)/audio"
-        guard let url = URL(string: cleanBase + path) else { throw AnyReadAPIError.invalidURL(cleanBase + path) }
+        let (url, cleanBase, _) = try verifyValidatedURL(baseURL: baseURL, path: path, token: cleanToken)
 
         var req = URLRequest(url: url)
         req.httpMethod = "PUT"
@@ -637,9 +707,7 @@ public actor AnyReadAPIClient {
     }
 
     private func sendPublic(baseURL: String, path: String, route: String, method: String, body: Data?, traceId: String?) async throws -> Data {
-        let cleanBase = baseURL.trimmingCharacters(in: CharacterSet(charactersIn: "/ "))
-        guard !cleanBase.isEmpty else { throw AnyReadAPIError.notConfigured }
-        guard let url = URL(string: cleanBase + path) else { throw AnyReadAPIError.invalidURL(cleanBase + path) }
+        let (url, cleanBase, _) = try verifyValidatedURL(baseURL: baseURL, path: path, token: nil)
         var req = URLRequest(url: url)
         req.httpMethod = method
         req.setValue("application/json", forHTTPHeaderField: "Accept")
@@ -651,10 +719,8 @@ public actor AnyReadAPIClient {
     }
 
     private func send(baseURL: String, token: String, path: String, route: String, method: String, body: Data?, traceId: String?) async throws -> Data {
-        let cleanBase = baseURL.trimmingCharacters(in: CharacterSet(charactersIn: "/ "))
         let cleanToken = token.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !cleanBase.isEmpty, !cleanToken.isEmpty else { throw AnyReadAPIError.notConfigured }
-        guard let url = URL(string: cleanBase + path) else { throw AnyReadAPIError.invalidURL(cleanBase + path) }
+        let (url, cleanBase, _) = try verifyValidatedURL(baseURL: baseURL, path: path, token: cleanToken)
         var req = URLRequest(url: url)
         req.httpMethod = method
         req.setValue("Bearer \(cleanToken)", forHTTPHeaderField: "Authorization")

@@ -356,6 +356,9 @@ public struct AccountSyncSettingsView: View {
     @State private var username: String = ""
     @State private var password: String = ""
     @State private var confirmPassword: String = ""
+    @State private var setupToken: String = ""
+    @State private var setupTokenRequired: Bool = false
+    @State private var draftServerBaseURL: String = ""
     @State private var serverInitialized: Bool = true
     @State private var isCheckingStatus: Bool = false
     @State private var isSubmitting: Bool = false
@@ -410,6 +413,19 @@ public struct AccountSyncSettingsView: View {
                         }
                     } else {
                         UnifiedGroupSection(serverInitialized ? "账号登录" : "首次创建个人账号") {
+                            if !serverInitialized && setupTokenRequired {
+                                UnifiedLabeledFieldRow(
+                                    label: "初始口令",
+                                    placeholder: "输入服务端启动口令 (arsetup_...)",
+                                    text: $setupToken,
+                                    isSecure: true,
+                                    isCode: true,
+                                    submitLabel: .next
+                                )
+
+                                UnifiedRowDivider(leadingInset: 16)
+                            }
+
                             UnifiedLabeledFieldRow(
                                 label: "用户名",
                                 placeholder: "输入用户名",
@@ -442,8 +458,18 @@ public struct AccountSyncSettingsView: View {
                             }
                         }
 
-                        let hasServerURL = !store.preferences.serverBaseURL.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-                        let canSubmit = !isSubmitting && hasServerURL && !username.trimmingCharacters(in: .whitespaces).isEmpty && password.count >= 8
+                        if !serverInitialized && setupTokenRequired {
+                            Text("公网或容器首次初始化需验证初始安装口令，请粘贴环境变量 READ_SETUP_TOKEN 或服务端启动日志打印的 arsetup_... 口令。")
+                                .font(.system(size: 12.5))
+                                .lineSpacing(3)
+                                .foregroundStyle(.secondary)
+                                .padding(.horizontal, 6)
+                        }
+
+                        let effectiveBaseURL = draftServerBaseURL.trimmingCharacters(in: .whitespacesAndNewlines)
+                        let hasServerURL = !effectiveBaseURL.isEmpty
+                        let hasRequiredSetupToken = serverInitialized || !setupTokenRequired || !setupToken.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                        let canSubmit = !isSubmitting && hasServerURL && hasRequiredSetupToken && !username.trimmingCharacters(in: .whitespaces).isEmpty && password.count >= 8
                         Button {
                             submitAuth()
                         } label: {
@@ -491,7 +517,7 @@ public struct AccountSyncSettingsView: View {
                                     .font(AppFont.rowTitle)
                                     .foregroundStyle(.primary)
                                 Spacer(minLength: 8)
-                                let trimmedBase = store.preferences.serverBaseURL.trimmingCharacters(in: .whitespacesAndNewlines)
+                                let trimmedBase = draftServerBaseURL.trimmingCharacters(in: .whitespacesAndNewlines)
                                 Text(trimmedBase.isEmpty ? "未配置" : (URL(string: trimmedBase)?.host ?? "自定义"))
                                     .font(AppFont.rowValue)
                                     .foregroundStyle(.secondary)
@@ -511,15 +537,24 @@ public struct AccountSyncSettingsView: View {
                             UnifiedLabeledFieldRow(
                                 label: "API 地址",
                                 placeholder: "https://read.example.com/v1",
-                                text: $store.preferences.serverBaseURL,
+                                text: $draftServerBaseURL,
                                 isURL: true,
                                 isCode: true,
                                 onSubmit: {
-                                    AppTheme.hideKeyboard()
-                                    store.savePreferences()
-                                    Task { await probeServerStatus() }
+                                    commitDraftServerURLAndProbe()
                                 }
                             )
+
+                            if draftServerBaseURL.trimmingCharacters(in: .whitespacesAndNewlines) != store.preferences.serverBaseURL {
+                                UnifiedRowDivider(leadingInset: 16)
+                                Button {
+                                    AppHaptics.selection()
+                                    commitDraftServerURLAndProbe()
+                                } label: {
+                                    UnifiedActionRow(icon: "checkmark.circle", title: "保存并检测同步地址", isLoading: isCheckingStatus)
+                                }
+                                .buttonStyle(.plain)
+                            }
                         }
                     }
                 }
@@ -539,7 +574,8 @@ public struct AccountSyncSettingsView: View {
             }
         }
         .task {
-            if store.preferences.serverBaseURL.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            draftServerBaseURL = store.preferences.serverBaseURL
+            if draftServerBaseURL.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                 showServerEditor = true
                 statusMessage = "请先填写你的自建服务端地址（未配置时仍可离线精读、查词、拍照 OCR 与复习生词）"
             } else {
@@ -548,19 +584,34 @@ public struct AccountSyncSettingsView: View {
         }
     }
 
+    private func commitDraftServerURLAndProbe() {
+        AppTheme.hideKeyboard()
+        let cleaned = draftServerBaseURL.trimmingCharacters(in: .whitespacesAndNewlines)
+        draftServerBaseURL = cleaned
+        store.applyServerBaseURL(cleaned)
+        statusMessage = ""
+        Task { await probeServerStatus() }
+    }
+
     private func probeServerStatus() async {
-        let trimmedBase = store.preferences.serverBaseURL.trimmingCharacters(in: .whitespacesAndNewlines)
+        let trimmedBase = draftServerBaseURL.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmedBase.isEmpty else {
+            setupTokenRequired = false
             statusMessage = "请先填写你的自建服务端地址（如 https://read.example.com/v1）"
             return
+        }
+        if store.preferences.serverBaseURL != trimmedBase {
+            store.applyServerBaseURL(trimmedBase)
         }
         isCheckingStatus = true
         defer { isCheckingStatus = false }
         let start = AppDiagnostics.nowMonotonic()
-        let epKind = AppDiagnostics.endpointKind(store.preferences.serverBaseURL)
+        let epKind = AppDiagnostics.endpointKind(trimmedBase)
         do {
-            let st = try await AnyReadAPIClient.shared.fetchAuthStatus(baseURL: store.preferences.serverBaseURL)
+            let st = try await AnyReadAPIClient.shared.fetchAuthStatus(baseURL: trimmedBase)
+            guard draftServerBaseURL.trimmingCharacters(in: .whitespacesAndNewlines) == trimmedBase else { return }
             serverInitialized = st.initialized
+            setupTokenRequired = !st.initialized && st.setupTokenRequired
             AppDiagnostics.logger.log(
                 .debug,
                 module: "settings",
@@ -568,10 +619,14 @@ public struct AccountSyncSettingsView: View {
                 fields: [
                     "endpoint_kind": .string(epKind),
                     "initialized": .bool(st.initialized),
+                    "setup_gate": .bool(st.setupTokenRequired),
                     "elapsed_ms": .integer(AppDiagnostics.elapsedMS(since: start)),
                 ]
             )
         } catch {
+            if draftServerBaseURL.trimmingCharacters(in: .whitespacesAndNewlines) == trimmedBase {
+                statusMessage = error.localizedDescription
+            }
             AppDiagnostics.logger.log(
                 .warning,
                 module: "settings",
@@ -586,19 +641,34 @@ public struct AccountSyncSettingsView: View {
 
     private func submitAuth() {
         AppTheme.hideKeyboard()
+        let cleanedURL = draftServerBaseURL.trimmingCharacters(in: .whitespacesAndNewlines)
+        if store.preferences.serverBaseURL != cleanedURL {
+            store.applyServerBaseURL(cleanedURL)
+        }
         let u = username.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !u.isEmpty, password.count >= 8 else { return }
+        guard !cleanedURL.isEmpty, !u.isEmpty, password.count >= 8 else { return }
         if !serverInitialized && password != confirmPassword {
             statusMessage = "两次输入的密码不一致"
+            return
+        }
+        let trimmedSetup = setupToken.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !serverInitialized && setupTokenRequired && trimmedSetup.isEmpty {
+            statusMessage = "请输入服务端初始安装口令"
             return
         }
         isSubmitting = true
         statusMessage = ""
         Task {
             do {
-                try await store.signInAccount(username: u, password: password, isRegister: !serverInitialized)
+                try await store.signInAccount(
+                    username: u,
+                    password: password,
+                    isRegister: !serverInitialized,
+                    setupToken: !serverInitialized ? trimmedSetup : nil
+                )
                 password = ""
                 confirmPassword = ""
+                setupToken = ""
                 statusMessage = store.syncStatusMessage
                 AppHaptics.success()
             } catch {

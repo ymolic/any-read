@@ -19,6 +19,7 @@ import {
   copyFileSync,
   createWriteStream,
   existsSync,
+  lstatSync,
   mkdirSync,
   readdirSync,
   readFileSync,
@@ -150,6 +151,7 @@ function isPublicIPv4Octets([a, b, c]) {
   if (a === 169 && b === 254) return false; // 169.254.0.0/16 Link-local & Cloud IMDS
   if (a === 172 && b >= 16 && b <= 31) return false; // 172.16.0.0/12 RFC1918 (incl. Docker bridges)
   if (a === 192 && b === 0 && (c === 0 || c === 2)) return false; // 192.0.0.0/24, 192.0.2.0/24
+  if (a === 192 && b === 88 && c === 99) return false; // 192.88.99.0/24 6to4 Relay Anycast
   if (a === 192 && b === 168) return false; // 192.168.0.0/16 RFC1918
   if (a === 198 && (b === 18 || b === 19)) return false; // 198.18.0.0/15 Benchmarking
   if (a === 198 && b === 51 && c === 100) return false; // 198.51.100.0/24 TEST-NET-2
@@ -201,12 +203,25 @@ export function isPublicRoutableIp(ip) {
       const octets = [(g[6] >> 8) & 0xff, g[6] & 0xff, (g[7] >> 8) & 0xff, g[7] & 0xff];
       return isPublicIPv4Octets(octets);
     }
+    // SIIT IPv4-translated ::ffff:0:a.b.c.d (RFC 2765)
+    if (g[0] === 0 && g[1] === 0 && g[2] === 0 && g[3] === 0 && g[4] === 0xffff && g[5] === 0) {
+      const octets = [(g[6] >> 8) & 0xff, g[6] & 0xff, (g[7] >> 8) & 0xff, g[7] & 0xff];
+      return isPublicIPv4Octets(octets);
+    }
     // NAT64 Well-Known Prefix 64:ff9b::/96 or 64:ff9b:1::/48
     if (g[0] === 0x0064 && g[1] === 0xff9b) {
       const octets = [(g[6] >> 8) & 0xff, g[6] & 0xff, (g[7] >> 8) & 0xff, g[7] & 0xff];
       return isPublicIPv4Octets(octets);
     }
+    // 6to4 2002::/16 embeds IPv4 in groups 1..2
+    if (g[0] === 0x2002) {
+      const octets = [(g[1] >> 8) & 0xff, g[1] & 0xff, (g[2] >> 8) & 0xff, g[2] & 0xff];
+      return isPublicIPv4Octets(octets);
+    }
     if (g[0] === 0x0100 && g[1] === 0 && g[2] === 0 && g[3] === 0) return false; // 100::/64 Discard-Only
+    if (g[0] === 0x2001 && g[1] === 0x0000) return false; // 2001:0000::/32 Teredo
+    if (g[0] === 0x2001 && g[1] === 0x0002 && g[2] === 0x0000) return false; // 2001:2::/48 Benchmarking
+    if (g[0] === 0x2001 && ((g[1] & 0xfff0) === 0x0010 || (g[1] & 0xfff0) === 0x0020)) return false; // ORCHID / ORCHIDv2
     if (g[0] === 0x2001 && g[1] === 0x0db8) return false; // 2001:db8::/32 Documentation
     if ((g[0] & 0xfe00) === 0xfc00) return false; // fc00::/7 Unique Local
     if ((g[0] & 0xffc0) === 0xfe80) return false; // fe80::/10 Link-Local
@@ -214,6 +229,42 @@ export function isPublicRoutableIp(ip) {
     return true;
   }
   return false;
+}
+
+export function isAllowedPlaintextHttpHost(rawHost) {
+  const clean = String(rawHost ?? '').trim().toLowerCase().replace(/^\[|\]$/g, '');
+  if (!clean) return false;
+  if (clean === 'localhost' || clean.endsWith('.localhost') || clean.endsWith('.local') || clean.endsWith('.internal') || clean.endsWith('.home.arpa')) {
+    return true;
+  }
+  const fam = isIP(clean.split('%')[0]);
+  if (fam === 4) {
+    const octets = parseIPv4Octets(clean);
+    if (!octets) return false;
+    const [a, b] = octets;
+    return (
+      a === 127
+      || a === 10
+      || (a === 172 && b >= 16 && b <= 31)
+      || (a === 192 && b === 168)
+      || (a === 169 && b === 254)
+      || (a === 100 && b >= 64 && b <= 127)
+    );
+  }
+  if (fam === 6) {
+    const g = expandIPv6Groups(clean);
+    if (!g) return false;
+    const allZeroPrefix = g[0] === 0 && g[1] === 0 && g[2] === 0 && g[3] === 0 && g[4] === 0;
+    if (allZeroPrefix && g[5] === 0 && g[6] === 0 && g[7] === 1) return true; // ::1
+    if (allZeroPrefix && g[5] === 0xffff) {
+      const octets = [(g[6] >> 8) & 0xff, g[6] & 0xff, (g[7] >> 8) & 0xff, g[7] & 0xff];
+      const [a, b] = octets;
+      return a === 127 || a === 10 || (a === 172 && b >= 16 && b <= 31) || (a === 192 && b === 168);
+    }
+    return (g[0] & 0xfe00) === 0xfc00 || (g[0] & 0xffc0) === 0xfe80;
+  }
+  // Single-label LAN hostnames without public dots (e.g. "nas", "macmini")
+  return !clean.includes('.') && /^[a-z0-9-]+$/.test(clean);
 }
 
 function cleanHeaderValue(v, maxLen = 512) {
@@ -461,13 +512,37 @@ function runProcess(cmd, args, timeoutMs = 120_000) {
   });
 }
 
+function assertSafeLocalRegularFile(filePath) {
+  let info;
+  try {
+    info = lstatSync(filePath);
+  } catch {
+    throw pipelineError(400, '本地媒体文件不存在或不可访问', 'invalid_local_file');
+  }
+  if (!info.isFile() || info.isSymbolicLink()) {
+    throw pipelineError(400, '拒绝读取非常规文件或符号链接', 'unsafe_local_file');
+  }
+  return info;
+}
+
 export async function probeAudioDurationSec(filePath) {
+  try {
+    assertSafeLocalRegularFile(filePath);
+  } catch {
+    return null;
+  }
   const bins = detectMediaBinaries();
   if (bins.ffprobe) {
     try {
       const { stdout } = await runProcess(
         'ffprobe',
-        ['-v', 'error', '-show_entries', 'format=duration', '-of', 'default=noprint_wrappers=1:nokey=1', filePath],
+        [
+          '-v', 'error',
+          '-protocol_whitelist', 'file,pipe',
+          '-show_entries', 'format=duration',
+          '-of', 'default=noprint_wrappers=1:nokey=1',
+          '-i', filePath,
+        ],
         15_000,
       );
       const val = Number(stdout.trim());
@@ -499,6 +574,10 @@ export function sniffSupportedAudioHeader(headerBuf) {
  * Falls back cleanly to direct validated `.m4a` / `.mp3` pass-through if `ffmpeg` is absent in minimal test envs.
  */
 export async function extractNormalizedAudioTrack({ inputPath, outputDir, baseName }) {
+  assertSafeLocalRegularFile(inputPath);
+  if (!/^[A-Za-z0-9._-]{1,80}$/.test(String(baseName || ''))) {
+    throw pipelineError(400, '非法输出音轨文件名标识', 'invalid_base_name');
+  }
   const bins = detectMediaBinaries();
   if (bins.ffmpeg) {
     const pass1Path = join(outputDir, `${baseName}.p1.m4a`);
@@ -1738,7 +1817,8 @@ export async function synthesizeAuraAudio({
   let mimeType;
 
   if (bins.ffmpeg) {
-    const silencePath = join(workDir, 'silence_350ms.mp3');
+    const silenceName = 'silence_350ms.mp3';
+    const silencePath = join(workDir, silenceName);
     await runProcess('ffmpeg', [
       '-hide_banner', '-loglevel', 'error', '-nostdin', '-y',
       '-f', 'lavfi', '-i', 'anullsrc=r=24000:cl=mono',
@@ -1748,11 +1828,10 @@ export async function synthesizeAuraAudio({
     ]);
     const listLines = [];
     for (let i = 0; i < chunkFiles.length; i++) {
-      const escapedChunk = chunkFiles[i].replace(/'/g, "'\\''");
-      listLines.push(`file '${escapedChunk}'`);
+      const chunkName = `tts_chunk_${i}.mp3`;
+      listLines.push(`file '${chunkName}'`);
       if (i + 1 < chunkFiles.length) {
-        const escapedSil = silencePath.replace(/'/g, "'\\''");
-        listLines.push(`file '${escapedSil}'`);
+        listLines.push(`file '${silenceName}'`);
       }
     }
     const listPath = join(workDir, 'concat_list.txt');
@@ -1761,7 +1840,8 @@ export async function synthesizeAuraAudio({
     const outM4a = join(workDir, 'synthesized.m4a');
     await runProcess('ffmpeg', [
       '-hide_banner', '-loglevel', 'error', '-nostdin', '-y',
-      '-f', 'concat', '-safe', '0', '-i', listPath,
+      '-protocol_whitelist', 'file,pipe',
+      '-f', 'concat', '-safe', '1', '-i', listPath,
       '-ac', '1', '-ar', '24000',
       '-c:a', 'aac', '-b:a', '56k',
       '-movflags', '+faststart',

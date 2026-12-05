@@ -63,7 +63,7 @@ Most learners quit reading authentic English because jumping between video playe
 
 - **Pure Node.js Built-ins + `node:sqlite`**: Zero third-party `npm` packages to audit or maintain.
 - **Browser One-Click Consent**: Native Streamable HTTP MCP with RFC 7591 Dynamic Client Registration, OAuth 2.1 + PKCE, and `/console` web management (plus a local `mcp/server.mjs` stdio bridge).
-- **Security Hardened**: Single-owner account lock (optional `READ_SETUP_TOKEN` first-boot guard), AES-256-GCM speech key vault, DNS-pinned SSRF protection, strict `read` / `ingest` scope isolation, and per-article async audio job deduplication.
+- **Security Hardened**: Single-owner account lock with default first-boot setup token protection (`READ_SETUP_TOKEN` or one-time `arsetup_...` printed on startup), AES-256-GCM speech key vault, DNS-pinned SSRF protection, strict `read` / `ingest` scope isolation, and per-article async audio job deduplication.
 
 ---
 
@@ -99,13 +99,13 @@ Requires **Node.js >= 22.13** (**Node.js 24 LTS** recommended) and optional `ffm
 ```bash
 cd server
 cp .env.example .env && chmod 600 .env
-node server.mjs
+npm start   # or: node --env-file=.env server.mjs
 ```
 </details>
 
 ### 2. Create Owner Account & Connect AI Agent
 
-1. Visit `https://read.example.com/console` (or open **Settings → Any Read Account** in the iOS app with `https://read.example.com/v1`) to register the single owner account.
+1. Run `docker compose logs anyread-server` (or check terminal output) to copy the one-time `arsetup_...` first-boot setup token (unless `READ_SETUP_TOKEN` was explicitly set), then visit `https://read.example.com/console` or open **Settings → Any Read Account** in the iOS app (`https://read.example.com/v1`) to register the single owner account.
 2. Add the remote MCP endpoint in Claude, Cursor, Codex, or ChatGPT and click **Allow Access** in your browser:
    ```text
    https://read.example.com/mcp

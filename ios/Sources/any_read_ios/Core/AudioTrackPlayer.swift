@@ -875,10 +875,11 @@ public final class AudioTrackPlayer: NSObject, ObservableObject {
         return (scheme, host, url.port ?? defaultPort)
     }
 
-    /// Ensures the owner's `app_session` Bearer token is NEVER sent to external third-party podcast CDNs or untrusted audio URLs.
+    /// Ensures the owner's `app_session` Bearer token is NEVER sent to external third-party podcast CDNs, untrusted audio URLs, or public plaintext HTTP.
     public nonisolated static func shouldAttachServerBearer(remoteURL: URL, serverBaseURL: String) -> Bool {
         let cleanBase = serverBaseURL.trimmingCharacters(in: CharacterSet(charactersIn: "/ "))
         guard !cleanBase.isEmpty,
+              ServerOriginGuard.isTransportAllowed(for: cleanBase),
               let baseURL = URL(string: cleanBase),
               let remoteOrigin = normalizedOrigin(for: remoteURL),
               let serverOrigin = normalizedOrigin(for: baseURL) else {
@@ -888,7 +889,9 @@ public final class AudioTrackPlayer: NSObject, ObservableObject {
     }
 
     nonisolated static func audioBearer(for url: URL, articleId: String, serverBaseURL: String, token: String) -> String {
-        guard let base = URL(string: serverBaseURL),
+        let cleanBase = serverBaseURL.trimmingCharacters(in: CharacterSet(charactersIn: "/ "))
+        guard ServerOriginGuard.isTransportAllowed(for: cleanBase),
+              let base = URL(string: cleanBase),
               let expected = URLComponents(url: base.appendingPathComponent("articles").appendingPathComponent(articleId).appendingPathComponent("audio"), resolvingAgainstBaseURL: false),
               let actual = URLComponents(url: url, resolvingAgainstBaseURL: false),
               let scheme = expected.scheme?.lowercased(), ["https", "http"].contains(scheme),

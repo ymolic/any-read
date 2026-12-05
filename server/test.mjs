@@ -947,12 +947,14 @@ test('single-owner account auth + OAuth 2.1 DCR/PKCE web consent + Remote Stream
       state,
     });
 
-    // Step 8a: GET /oauth/authorize renders login page with CSRF token
+    // Step 8a: GET /oauth/authorize renders login page with CSRF token & HMAC-signed auth_req_sig
     const authPageRes = await fetch(`${origin}/oauth/authorize?${authQs.toString()}`);
     assert.equal(authPageRes.status, 200);
     const loginHtml = await authPageRes.text();
     const loginCsrf = /name="csrf_token"\s+value="([^"]+)"/.exec(loginHtml)?.[1];
+    const loginAuthSig = /name="auth_req_sig"\s+value="([^"]+)"/.exec(loginHtml)?.[1];
     assert.ok(loginCsrf, 'login page must embed csrf_token');
+    assert.ok(loginAuthSig, 'login page must embed HMAC auth_req_sig');
 
     // Step 8b: POST login on /oauth/authorize sets HttpOnly cookie & renders Consent page
     const loginForm = new URLSearchParams({
@@ -966,7 +968,8 @@ test('single-owner account auth + OAuth 2.1 DCR/PKCE web consent + Remote Stream
       state,
       code_challenge: challenge,
       code_challenge_method: 'S256',
-      scope: 'read ingest',
+      requested_scope: 'read ingest',
+      auth_req_sig: loginAuthSig,
     });
     const consentRes = await fetch(`${origin}/oauth/authorize`, {
       method: 'POST',
@@ -982,7 +985,9 @@ test('single-owner account auth + OAuth 2.1 DCR/PKCE web consent + Remote Stream
     assert.match(consentHtml, /Claude Agent/);
     assert.match(consentHtml, /允许访问/);
     const consentCsrf = /name="csrf_token"\s+value="([^"]+)"/.exec(consentHtml)?.[1];
+    const consentAuthSig = /name="auth_req_sig"\s+value="([^"]+)"/.exec(consentHtml)?.[1];
     assert.ok(consentCsrf);
+    assert.ok(consentAuthSig);
 
     // Step 8c: User clicks "允许访问" (Approve) -> 302 redirect with ?code=...&state=...
     const approveForm = new URLSearchParams({
@@ -994,10 +999,12 @@ test('single-owner account auth + OAuth 2.1 DCR/PKCE web consent + Remote Stream
       state,
       code_challenge: challenge,
       code_challenge_method: 'S256',
+      requested_scope: 'read ingest',
+      auth_req_sig: consentAuthSig,
       submitted_by: 'claude',
     });
-    approveForm.append('scope', 'read');
-    approveForm.append('scope', 'ingest');
+    approveForm.append('approved_scope', 'read');
+    approveForm.append('approved_scope', 'ingest');
     const approveRes = await fetch(`${origin}/oauth/authorize`, {
       method: 'POST',
       headers: { 'content-type': 'application/x-www-form-urlencoded', cookie: cookieHeader },
@@ -1190,28 +1197,58 @@ test('single-owner account auth + OAuth 2.1 DCR/PKCE web consent + Remote Stream
     assert.match(consoleHtml, /iPhone 16 Pro Max/);
     assert.match(consoleHtml, /语音与音轨引擎/);
 
-    // 13. Single-use armed web password reset preserves user_id & auto-locks immediately after 1 submit
+    // 13. Single-use armed web password reset requires high-entropy CLI reset_token, stores only SHA-256,
+    //     atomically consumes token, and revokes ALL previous web_sessions AND app_session tokens!
     const armProc = spawnSync(process.execPath, [
       join(__dirname, 'token-cli.mjs'),
       'arm-reset',
       '--minutes', '15',
       '--db', join(workDir, 'oauth.sqlite'),
-    ]);
+    ], { encoding: 'utf8' });
     assert.equal(armProc.status, 0);
+    const armData = JSON.parse(armProc.stdout.trim());
+    assert.ok(armData.reset_token && armData.reset_token.startsWith('arrst_') && armData.reset_token.length >= 48);
+
+    const checkMetaDb = new DatabaseSync(join(workDir, 'oauth.sqlite'));
+    const storedResetHash = checkMetaDb.prepare("SELECT value FROM server_meta WHERE key = 'owner_password_reset_token_hash'").get()?.value;
+    checkMetaDb.close();
+    assert.equal(storedResetHash, createHash('sha256').update(armData.reset_token).digest('hex'));
+    assert.notEqual(storedResetHash, armData.reset_token, 'server_meta must NEVER store plaintext reset_token');
 
     const resetPageRes = await fetch(`${origin}/console`);
     assert.equal(resetPageRes.status, 200);
     const resetPageHtml = await resetPageRes.text();
     assert.match(resetPageHtml, /重设主账号密码/);
+    assert.match(resetPageHtml, /name="reset_token"/);
     const resetCsrf = /name="csrf_token"\s+value="([^"]+)"/.exec(resetPageHtml)?.[1];
     assert.ok(resetCsrf);
 
-    const doResetRes = await fetch(`${origin}/console/auth`, {
+    // Submitting without reset_token or with wrong reset_token must fail with 403!
+    const missingTokenReset = await fetch(`${origin}/console/auth`, {
       method: 'POST',
       headers: { 'content-type': 'application/x-www-form-urlencoded' },
       body: new URLSearchParams({
         csrf_token: resetCsrf,
         auth_action: 'reset',
+        username: 'alex',
+        password: 'HijackedPassword!9',
+        password_confirm: 'HijackedPassword!9',
+      }).toString(),
+      redirect: 'manual',
+    });
+    assert.equal(missingTokenReset.status, 403);
+
+    const retryResetHtml = await missingTokenReset.text();
+    const retryResetCsrf = /name="csrf_token"\s+value="([^"]+)"/.exec(retryResetHtml)?.[1];
+    assert.ok(retryResetCsrf);
+
+    const doResetRes = await fetch(`${origin}/console/auth`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/x-www-form-urlencoded' },
+      body: new URLSearchParams({
+        csrf_token: retryResetCsrf,
+        auth_action: 'reset',
+        reset_token: armData.reset_token,
         username: 'alex',
         password: 'BrandNewTestPassword!9',
         password_confirm: 'BrandNewTestPassword!9',
@@ -1226,9 +1263,13 @@ test('single-owner account auth + OAuth 2.1 DCR/PKCE web consent + Remote Stream
     assert.doesNotMatch(afterLockHtml, /重设主账号密码/);
     assert.match(afterLockHtml, /登录 Any Read/);
 
-    // Existing non-revoked token (`reg.data.token`) remains 100% valid & iOS login works with new password
-    const sessionStillWorks = await req(apiBase, '/whoami', { token: reg.data.token });
-    assert.equal(sessionStillWorks.status, 200);
+    // Previous web session cookie AND previous app_session token (`reg.data.token`) MUST both be revoked!
+    const oldConsoleAfterReset = await fetch(`${origin}/console`, { headers: { cookie: cookieHeader } });
+    assert.match(await oldConsoleAfterReset.text(), /登录 Any Read/, 'Old web_session cookie must be invalidated on password reset');
+
+    const oldAppSessionAfterReset = await req(apiBase, '/whoami', { token: reg.data.token });
+    assert.equal(oldAppSessionAfterReset.status, 401, 'Old app_session Bearer token must be revoked on password reset');
+
     const newAppLogin = await req(apiBase, '/auth/login', {
       method: 'POST',
       body: { username: 'alex', password: 'BrandNewTestPassword!9', device_name: 'iPhone Reset Check' },
@@ -1264,6 +1305,14 @@ test('MCP speech pipeline: AES-256-GCM vault, SSRF guard, video-link extraction,
   assert.equal(isPublicRoutableIp('fe80::1'), false);
   assert.equal(isPublicRoutableIp('fd12:3456::1'), false);
   assert.equal(isPublicRoutableIp('64:ff9b::a00:1'), false);
+  assert.equal(isPublicRoutableIp('192.88.99.1'), false);
+  assert.equal(isPublicRoutableIp('::ffff:0:127.0.0.1'), false);
+  assert.equal(isPublicRoutableIp('2002:7f00:0001::1'), false);
+  assert.equal(isPublicRoutableIp('2002:0a00:0001::1'), false);
+  assert.equal(isPublicRoutableIp('2001:0000:4136:e378::1'), false);
+  assert.equal(isPublicRoutableIp('2001:0002:0000::1'), false);
+  assert.equal(isPublicRoutableIp('2001:0020::1'), false);
+  assert.equal(isPublicRoutableIp('2002:0808:0808::1'), true);
   assert.equal(isPublicRoutableIp('1.1.1.1'), true);
   assert.equal(isPublicRoutableIp('8.8.8.8'), true);
   assert.equal(isPublicRoutableIp('2606:4700:4700::1111'), true);
@@ -2007,6 +2056,402 @@ test('security hardening: READ_SETUP_TOKEN anti-takeover & Host header poisoning
     const st1 = await req(v1Base, '/auth/status');
     assert.equal(st1.data.initialized, true);
     assert.equal(st1.data.setup_token_required, false);
+  } finally {
+    child.kill('SIGTERM');
+    await new Promise(r => setTimeout(r, 150));
+    rmSync(workDir, { recursive: true, force: true });
+  }
+});
+
+test('remediation regressions: OAuth scope boundaries, confidential client auth, reset brute-force burn, default 0.0.0.0 setup gate, XFF spoofing & .env start', async () => {
+  const workDir = mkdtempSync(join(tmpdir(), 'anyread-remediation-'));
+  const port = 20810 + Math.floor(Math.random() * 250);
+  const originUrl = `http://127.0.0.1:${port}`;
+  const v1Base = `${originUrl}/v1`;
+  const dbPath = join(workDir, 'remediation.sqlite');
+
+  // 1. Verify default anti-takeover on non-loopback bind (READ_HOST=0.0.0.0, NO READ_SETUP_TOKEN env!)
+  //    AND verify --env-file-if-exists=.env loads bare-metal .env variables cleanly!
+  const envFilePath = join(workDir, '.env');
+  const fileFromEnvContent = [
+    `READ_HOST=0.0.0.0`,
+    `READ_PORT=${port}`,
+    `READ_DB=${dbPath}`,
+    `READ_SEED_DEMO=0`,
+    `READ_TRUST_PROXY=1`,
+  ].join('\n');
+  spawnSync(process.execPath, ['-e', `require('node:fs').writeFileSync(${JSON.stringify(envFilePath)}, ${JSON.stringify(fileFromEnvContent)}, { mode: 0o600 })`]);
+
+  let startupOutput = '';
+  const child = await new Promise((resolvePromise, reject) => {
+    const cleanEnv = { ...process.env };
+    delete cleanEnv.READ_HOST;
+    delete cleanEnv.READ_PORT;
+    delete cleanEnv.READ_DB;
+    delete cleanEnv.READ_SETUP_TOKEN;
+    delete cleanEnv.READ_TRUST_PROXY;
+    delete cleanEnv.READ_PUBLIC_ORIGIN;
+
+    const proc = spawn(process.execPath, ['--env-file-if-exists=.env', join(__dirname, 'server.mjs')], {
+      cwd: workDir,
+      env: cleanEnv,
+      stdio: ['ignore', 'pipe', 'pipe'],
+    });
+    let stderr = '';
+    proc.stderr.on('data', d => { stderr += d.toString(); });
+    proc.stdout.on('data', d => {
+      startupOutput += d.toString();
+      if (startupOutput.includes('listening on')) {
+        resolvePromise(proc);
+      }
+    });
+    proc.on('exit', code => reject(new Error(`Server exited early (${code}): ${stderr}`)));
+  });
+
+  try {
+    const printedSetupToken = /First-boot setup token[^:]*:\s*(arsetup_[A-Za-z0-9_-]+)/.exec(startupOutput)?.[1];
+    assert.ok(printedSetupToken && printedSetupToken.length >= 48, 'Non-loopback first boot must print auto-generated arsetup_ token');
+
+    // Status reports setup_token_required: true by default even without READ_SETUP_TOKEN!
+    const st0 = await req(v1Base, '/auth/status');
+    assert.equal(st0.status, 200);
+    assert.equal(st0.data.initialized, false);
+    assert.equal(st0.data.setup_token_required, true);
+
+    // Unauthenticated registration takeover attempt is strictly blocked (403)
+    const blockedReg = await req(v1Base, '/auth/register', {
+      method: 'POST',
+      body: { username: 'bot_hijacker', password: 'HijackPassword!123' },
+    });
+    assert.equal(blockedReg.status, 403);
+
+    // X-Forwarded-For spoofing resistance: rotating fake leftmost XFF IPs while real rightmost untrusted IP stays 203.0.113.77
+    for (let i = 0; i < 12; i++) {
+      const r = await fetch(`${v1Base}/auth/register`, {
+        method: 'POST',
+        headers: {
+          'content-type': 'application/json',
+          'x-forwarded-for': `198.51.100.${i + 1}, 203.0.113.77`,
+        },
+        body: JSON.stringify({ username: 'bot_hijacker', password: 'HijackPassword!123', setup_token: 'bad_token' }),
+      });
+      assert.equal(r.status, 403);
+    }
+    const rateLimitedDespiteFakeLeftXff = await fetch(`${v1Base}/auth/register`, {
+      method: 'POST',
+      headers: {
+        'content-type': 'application/json',
+        'x-forwarded-for': '198.51.100.250, 203.0.113.77',
+      },
+      body: JSON.stringify({ username: 'bot_hijacker', password: 'HijackPassword!123', setup_token: printedSetupToken }),
+    });
+    assert.equal(rateLimitedDespiteFakeLeftXff.status, 429, 'Spoofed leftmost X-Forwarded-For must not bypass IP rate limiting');
+
+    // Legitimate owner from clean IP registers with printed arsetup_... token
+    const ownerReg = await req(v1Base, '/auth/register', {
+      method: 'POST',
+      body: { username: 'owner', password: 'OwnerStrongPassword!1', setup_token: printedSetupToken },
+    });
+    assert.equal(ownerReg.status, 201);
+
+    const roDb = new DatabaseSync(dbPath);
+    const setupHashAfterInit = roDb.prepare("SELECT value FROM server_meta WHERE key = 'owner_setup_token_hash'").get();
+    roDb.close();
+    assert.equal(setupHashAfterInit, undefined, 'Bootstrap setup token hash must be erased once owner registers');
+
+    // 2. Password reset brute-force auto-burn after 5 failed token guesses
+    const armOut = JSON.parse(spawnSync(process.execPath, [
+      join(__dirname, 'token-cli.mjs'),
+      'arm-reset',
+      '--minutes', '10',
+      '--db', dbPath,
+    ], { encoding: 'utf8' }).stdout.trim());
+    assert.ok(armOut.reset_token.startsWith('arrst_'));
+
+    for (let attempt = 1; attempt <= 5; attempt++) {
+      const pageHtml = await (await fetch(`${originUrl}/console`)).text();
+      assert.match(pageHtml, /重设主账号密码/);
+      const csrf = /name="csrf_token"\s+value="([^"]+)"/.exec(pageHtml)?.[1];
+      const badRes = await fetch(`${originUrl}/console/auth`, {
+        method: 'POST',
+        headers: {
+          'content-type': 'application/x-www-form-urlencoded',
+          'x-forwarded-for': `203.0.113.${100 + attempt}`,
+        },
+        body: new URLSearchParams({
+          csrf_token: csrf,
+          auth_action: 'reset',
+          reset_token: `wrong_guess_${attempt}`,
+          username: 'owner',
+          password: 'AttemptPassword!123',
+          password_confirm: 'AttemptPassword!123',
+        }).toString(),
+        redirect: 'manual',
+      });
+      assert.equal(badRes.status, 403);
+    }
+    const burnedPageHtml = await (await fetch(`${originUrl}/console`)).text();
+    assert.doesNotMatch(burnedPageHtml, /重设主账号密码/, 'Reset token must auto-burn after 5 failed attempts');
+
+    // 3. OAuth 2.1 scope privilege escalation & protocol compliance regressions
+    // Register a public client AND a confidential client_secret_basic client
+    const pubClient = await (await fetch(`${originUrl}/oauth/register`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({
+        client_name: 'ReadOnly Reader Agent',
+        redirect_uris: ['http://127.0.0.1:51234/cb'],
+        token_endpoint_auth_method: 'none',
+      }),
+    })).json();
+
+    const confClient = await (await fetch(`${originUrl}/oauth/register`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({
+        client_name: 'Confidential Sync Agent',
+        redirect_uris: ['https://agent.example.com/oauth/cb'],
+        token_endpoint_auth_method: 'client_secret_basic',
+      }),
+    })).json();
+    assert.ok(confClient.client_secret && confClient.client_secret.startsWith('ar_sec_'));
+
+    const verifier = randomBytes(32).toString('base64url');
+    const challenge = createHash('sha256').update(verifier).digest('base64url');
+    const cbUri = 'http://127.0.0.1:51234/cb';
+
+    // 3a. Unknown scope (`scope=admin`) and empty scope (`scope=`) must redirect with error=invalid_scope (never fallback to read+ingest!)
+    for (const badScope of ['admin', 'unknown_perm', '   ']) {
+      const badScopeRes = await fetch(`${originUrl}/oauth/authorize?` + new URLSearchParams({
+        response_type: 'code',
+        client_id: pubClient.client_id,
+        redirect_uri: cbUri,
+        code_challenge: challenge,
+        code_challenge_method: 'S256',
+        scope: badScope,
+        state: 'st_bad',
+      }).toString(), { redirect: 'manual' });
+      assert.equal(badScopeRes.status, 302);
+      const errUrl = new URL(badScopeRes.headers.get('location') || '');
+      assert.equal(errUrl.searchParams.get('error'), 'invalid_scope');
+    }
+
+    // Obtain web session cookie by logging in on /console
+    const consoleLoginHtml = await (await fetch(`${originUrl}/console`)).text();
+    const consoleLoginCsrf = /name="csrf_token"\s+value="([^"]+)"/.exec(consoleLoginHtml)?.[1];
+    const consoleLoginRes = await fetch(`${originUrl}/console/auth`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/x-www-form-urlencoded' },
+      body: new URLSearchParams({
+        csrf_token: consoleLoginCsrf,
+        auth_action: 'login',
+        username: 'owner',
+        password: 'OwnerStrongPassword!1',
+      }).toString(),
+      redirect: 'manual',
+    });
+    assert.equal(consoleLoginRes.status, 302);
+    const webCookie = (consoleLoginRes.headers.get('set-cookie') || '').split(';')[0];
+
+    // 3b. Client requests ONLY `scope=read`: consent page must NOT show `ingest` checkbox
+    const narrowGet = await fetch(`${originUrl}/oauth/authorize?` + new URLSearchParams({
+      response_type: 'code',
+      client_id: pubClient.client_id,
+      redirect_uri: cbUri,
+      code_challenge: challenge,
+      code_challenge_method: 'S256',
+      scope: 'read',
+      state: 'st_narrow',
+    }).toString(), { headers: { cookie: webCookie } });
+    assert.equal(narrowGet.status, 200);
+    const narrowHtml = await narrowGet.text();
+    assert.match(narrowHtml, /name="approved_scope"\s+value="read"/);
+    assert.doesNotMatch(narrowHtml, /name="approved_scope"\s+value="ingest"/, 'Consent UI must not offer unrequested ingest scope');
+    const narrowCsrf = /name="csrf_token"\s+value="([^"]+)"/.exec(narrowHtml)?.[1];
+    const narrowSig = /name="auth_req_sig"\s+value="([^"]+)"/.exec(narrowHtml)?.[1];
+
+    // 3c. Unchecking ALL checkboxes (`decision=approve` with zero `approved_scope`) MUST fail with 400 (NEVER grant read+ingest!)
+    const emptyApproveRes = await fetch(`${originUrl}/oauth/authorize`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/x-www-form-urlencoded', cookie: webCookie },
+      body: new URLSearchParams({
+        csrf_token: narrowCsrf,
+        decision: 'approve',
+        client_id: pubClient.client_id,
+        redirect_uri: cbUri,
+        response_type: 'code',
+        state: 'st_narrow',
+        code_challenge: challenge,
+        code_challenge_method: 'S256',
+        requested_scope: 'read',
+        auth_req_sig: narrowSig,
+      }).toString(),
+      redirect: 'manual',
+    });
+    assert.equal(emptyApproveRes.status, 400, 'Approving with zero checked scopes must return 400, never issue a code');
+
+    // 3d. Tampering POST to approve `ingest` when client only requested `read` MUST fail with 400!
+    const escalatedApproveRes = await fetch(`${originUrl}/oauth/authorize`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/x-www-form-urlencoded', cookie: webCookie },
+      body: new URLSearchParams({
+        csrf_token: narrowCsrf,
+        decision: 'approve',
+        client_id: pubClient.client_id,
+        redirect_uri: cbUri,
+        response_type: 'code',
+        state: 'st_narrow',
+        code_challenge: challenge,
+        code_challenge_method: 'S256',
+        requested_scope: 'read',
+        auth_req_sig: narrowSig,
+        approved_scope: 'ingest',
+      }).toString(),
+      redirect: 'manual',
+    });
+    assert.equal(escalatedApproveRes.status, 400, 'Approving scope outside requested_scope must be rejected');
+
+    // 3e. Tampering `requested_scope` without valid HMAC `auth_req_sig` MUST fail with 403!
+    const forgedReqScopeRes = await fetch(`${originUrl}/oauth/authorize`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/x-www-form-urlencoded', cookie: webCookie },
+      body: new URLSearchParams({
+        csrf_token: narrowCsrf,
+        decision: 'approve',
+        client_id: pubClient.client_id,
+        redirect_uri: cbUri,
+        response_type: 'code',
+        state: 'st_narrow',
+        code_challenge: challenge,
+        code_challenge_method: 'S256',
+        requested_scope: 'read ingest',
+        auth_req_sig: narrowSig,
+        approved_scope: 'ingest',
+      }).toString(),
+      redirect: 'manual',
+    });
+    assert.equal(forgedReqScopeRes.status, 403, 'Forged requested_scope must fail HMAC verification');
+
+    // 3f. Client requests `read ingest`, user unchecks `ingest` and approves ONLY `read` -> token is strictly read-only!
+    const fullGetHtml = await (await fetch(`${originUrl}/oauth/authorize?` + new URLSearchParams({
+      response_type: 'code',
+      client_id: confClient.client_id,
+      redirect_uri: 'https://agent.example.com/oauth/cb',
+      code_challenge: challenge,
+      code_challenge_method: 'S256',
+      scope: 'read ingest',
+      state: 'st_conf',
+    }).toString(), { headers: { cookie: webCookie } })).text();
+    const confCsrf = /name="csrf_token"\s+value="([^"]+)"/.exec(fullGetHtml)?.[1];
+    const confSig = /name="auth_req_sig"\s+value="([^"]+)"/.exec(fullGetHtml)?.[1];
+
+    const partialApproveRes = await fetch(`${originUrl}/oauth/authorize`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/x-www-form-urlencoded', cookie: webCookie },
+      body: new URLSearchParams({
+        csrf_token: confCsrf,
+        decision: 'approve',
+        client_id: confClient.client_id,
+        redirect_uri: 'https://agent.example.com/oauth/cb',
+        response_type: 'code',
+        state: 'st_conf',
+        code_challenge: challenge,
+        code_challenge_method: 'S256',
+        requested_scope: 'read ingest',
+        auth_req_sig: confSig,
+        approved_scope: 'read',
+      }).toString(),
+      redirect: 'manual',
+    });
+    assert.equal(partialApproveRes.status, 302);
+    const confCode = new URL(partialApproveRes.headers.get('location') || '').searchParams.get('code');
+    assert.ok(confCode);
+
+    const basicHeader = 'Basic ' + Buffer.from(`${encodeURIComponent(confClient.client_id)}:${encodeURIComponent(confClient.client_secret)}`).toString('base64');
+
+    // Missing confidential client secret -> 401 with WWW-Authenticate: Basic (and MUST NOT burn single-use code!)
+    const unauthExchange = await fetch(`${originUrl}/oauth/token`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/x-www-form-urlencoded' },
+      body: new URLSearchParams({
+        grant_type: 'authorization_code',
+        client_id: confClient.client_id,
+        redirect_uri: 'https://agent.example.com/oauth/cb',
+        code: confCode,
+        code_verifier: verifier,
+      }).toString(),
+    });
+    assert.equal(unauthExchange.status, 401);
+    assert.match(unauthExchange.headers.get('www-authenticate') || '', /^Basic /);
+
+    // Missing redirect_uri on token exchange -> 400 invalid_request (MUST NOT burn code!)
+    const noRedirExchange = await fetch(`${originUrl}/oauth/token`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/x-www-form-urlencoded', authorization: basicHeader },
+      body: new URLSearchParams({
+        grant_type: 'authorization_code',
+        code: confCode,
+        code_verifier: verifier,
+      }).toString(),
+    });
+    assert.equal(noRedirExchange.status, 400);
+
+    // Valid confidential exchange -> granted scope is strictly 'read' (not 'read ingest'!)
+    const validConfExchange = await fetch(`${originUrl}/oauth/token`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/x-www-form-urlencoded', authorization: basicHeader },
+      body: new URLSearchParams({
+        grant_type: 'authorization_code',
+        redirect_uri: 'https://agent.example.com/oauth/cb',
+        code: confCode,
+        code_verifier: verifier,
+      }).toString(),
+    });
+    assert.equal(validConfExchange.status, 200);
+    const confTokens = await validConfExchange.json();
+    assert.equal(confTokens.scope, 'read');
+
+    const whoConf = await req(v1Base, '/whoami', { token: confTokens.access_token });
+    assert.deepEqual(whoConf.data.scopes, ['read']);
+    const deniedWrite = await req(v1Base, '/articles', {
+      method: 'POST',
+      token: confTokens.access_token,
+      body: { title: 'Should Fail' },
+    });
+    assert.equal(deniedWrite.status, 403, 'User-narrowed read-only OAuth token must be forbidden from ingest');
+
+    // Refresh token scope escalation attempt (`scope=read ingest` on `read` refresh_token) -> 400 invalid_scope without burning refresh token!
+    const escalatedRefresh = await fetch(`${originUrl}/oauth/token`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/x-www-form-urlencoded', authorization: basicHeader },
+      body: new URLSearchParams({
+        grant_type: 'refresh_token',
+        refresh_token: confTokens.refresh_token,
+        scope: 'read ingest',
+      }).toString(),
+    });
+    assert.equal(escalatedRefresh.status, 400);
+    assert.equal((await escalatedRefresh.json()).error, 'invalid_scope');
+
+    // Unauthenticated /oauth/revoke on confidential client's token -> 401 invalid_client
+    const unauthRevoke = await fetch(`${originUrl}/oauth/revoke`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/x-www-form-urlencoded' },
+      body: new URLSearchParams({ token: confTokens.refresh_token }).toString(),
+    });
+    assert.equal(unauthRevoke.status, 401);
+
+    // Legitimate refresh still succeeds because neither invalid_scope nor unauthenticated revoke burned it
+    const okRefresh = await fetch(`${originUrl}/oauth/token`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/x-www-form-urlencoded', authorization: basicHeader },
+      body: new URLSearchParams({
+        grant_type: 'refresh_token',
+        refresh_token: confTokens.refresh_token,
+      }).toString(),
+    });
+    assert.equal(okRefresh.status, 200);
+    assert.equal((await okRefresh.json()).scope, 'read');
   } finally {
     child.kill('SIGTERM');
     await new Promise(r => setTimeout(r, 150));

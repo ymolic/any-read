@@ -2,7 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import http from 'node:http';
 import { spawn, spawnSync } from 'node:child_process';
-import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdtempSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -300,6 +300,60 @@ test('anyread-mcp stdio protocol: handshake, access check, validation, upload & 
     });
     assert.ok(!jobIdle.result.isError);
     assert.equal(JSON.parse(jobIdle.result.content[0].text).status, 'idle');
+
+    // 10. Security regressions: non-media local file & symlink rejection + plaintext public HTTP refusal
+    const secretEnvPath = join(workDir, 'fake_secret.env');
+    writeFileSync(secretEnvPath, 'TOP_SECRET_VALUE=12345');
+    const nonMediaAttempt = await mcp.call('tools/call', {
+      name: 'anyread_transcribe_media',
+      arguments: { file_path: secretEnvPath },
+    });
+    assert.equal(nonMediaAttempt.result.isError, true);
+    assert.match(nonMediaAttempt.result.content[0].text, /扩展名/);
+
+    if (process.platform !== 'win32') {
+      const symlinkMp3 = join(workDir, 'symlink_trick.mp3');
+      symlinkSync(secretEnvPath, symlinkMp3);
+      const symlinkAttempt = await mcp.call('tools/call', {
+        name: 'anyread_transcribe_media',
+        arguments: { file_path: symlinkMp3 },
+      });
+      assert.equal(symlinkAttempt.result.isError, true);
+      assert.match(symlinkAttempt.result.content[0].text, /符号链接/);
+    }
+
+    const mediaJailDir = join(workDir, 'allowed_media');
+    const jailedMcp = new McpTestClient({
+      ANYREAD_API_URL: apiUrl,
+      ANYREAD_ACCESS_TOKEN: token,
+      ANYREAD_MCP_MEDIA_ROOT: mediaJailDir,
+    });
+    spawnSync(process.execPath, ['-e', `require('node:fs').mkdirSync(${JSON.stringify(mediaJailDir)}, { recursive: true })`]);
+    try {
+      const outsideJailAttempt = await jailedMcp.call('tools/call', {
+        name: 'anyread_transcribe_media',
+        arguments: { file_path: localMediaPath },
+      });
+      assert.equal(outsideJailAttempt.result.isError, true);
+      assert.match(outsideJailAttempt.result.content[0].text, /ANYREAD_MCP_MEDIA_ROOT/);
+    } finally {
+      jailedMcp.close();
+    }
+
+    const insecureHttpMcp = new McpTestClient({
+      ANYREAD_API_URL: 'http://read.example.com/v1',
+      ANYREAD_ACCESS_TOKEN: token,
+    });
+    try {
+      const insecureCheck = await insecureHttpMcp.call('tools/call', {
+        name: 'anyread_check_access',
+        arguments: {},
+      });
+      assert.equal(insecureCheck.result.isError, true);
+      assert.match(insecureCheck.result.content[0].text, /plaintext http:\/\//i);
+    } finally {
+      insecureHttpMcp.close();
+    }
   } finally {
     mcp.close();
     mockGroq.close();

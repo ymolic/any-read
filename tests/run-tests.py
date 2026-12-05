@@ -16,7 +16,23 @@ VENDOR_DIR = ROOT / "ios" / "Vendor" / "AnyDiagnostics"
 
 def check_dictionary() -> None:
     assert DB_PATH.is_file(), f"Missing bundled dictionary: {DB_PATH}"
+    expected_sqlite_sha = "e3dcb952605d1b903db485a4619712bc374613eebead6b23f0753ff8dca4b393"
+    expected_commit = "39cfb9672c0906b63569e0453c2e6abfb9ab182a"
+    expected_csv_sha = "d1ecbdf9ee2b920afb6f430ca6b6bb9f559588cf0dff86e04bd255f9390843cc"
+    actual_sqlite_sha = hashlib.sha256(DB_PATH.read_bytes()).hexdigest()
+    assert actual_sqlite_sha == expected_sqlite_sha, (
+        f"Bundled ecdict_core.sqlite SHA-256 mismatch: expected {expected_sqlite_sha}, got {actual_sqlite_sha}"
+    )
+
+    builder_src = (ROOT / "dict" / "build_ecdict.py").read_text(encoding="utf-8")
+    notices_src = (ROOT / "THIRD_PARTY_NOTICES.md").read_text(encoding="utf-8")
+    for token in (expected_commit, expected_csv_sha, expected_sqlite_sha):
+        assert token in builder_src, f"Missing pinned ECDICT digest/commit {token} in dict/build_ecdict.py"
+        assert token in notices_src, f"Missing pinned ECDICT digest/commit {token} in THIRD_PARTY_NOTICES.md"
+
     conn = sqlite3.connect(f"file:{DB_PATH}?mode=ro", uri=True)
+    freelist = conn.execute("PRAGMA freelist_count").fetchone()[0]
+    assert freelist == 0, f"Expected VACUUMed dictionary with freelist_count == 0, got {freelist}"
     meta = dict(conn.execute("SELECT key, value FROM meta").fetchall())
     entries = int(meta.get("entries_count", "0"))
     lemmas = int(meta.get("lemmas_count", "0"))
@@ -73,10 +89,12 @@ def check_dictionary() -> None:
 def check_vendor_diagnostics_integrity() -> None:
     upstream_file = VENDOR_DIR / "UPSTREAM.json"
     assert upstream_file.is_file(), f"Missing AnyDiagnostics UPSTREAM.json: {upstream_file}"
+    assert (VENDOR_DIR / "LICENSE").is_file(), "Missing AnyDiagnostics LICENSE file"
     manifest = json.loads(upstream_file.read_text(encoding="utf-8"))
     assert manifest.get("component") == "AnyDiagnostics", f"Unexpected component: {manifest}"
+    assert manifest.get("license") == "MIT", f"Expected MIT license in UPSTREAM.json: {manifest}"
     files = manifest.get("files", {})
-    assert len(files) >= 6, "Expected vendored AnyDiagnostics file manifest"
+    assert "LICENSE" in files and len(files) >= 8, "Expected LICENSE & full AnyDiagnostics file manifest"
     for rel_path, expected_sha in files.items():
         fpath = VENDOR_DIR / rel_path
         assert fpath.is_file(), f"Missing vendored file: {fpath}"
@@ -222,6 +240,7 @@ assert(AppDiagnostics.endpointKind("not a url") == "invalid")
 assert(AppDiagnostics.keychainCategory(for: "speech_key_groq") == "speech_groq")
 assert(AppDiagnostics.keychainCategory(for: "speech_key_deepgram") == "speech_deepgram")
 assert(AppDiagnostics.keychainCategory(for: "anyread_server_access_token") == "server_session")
+assert(AppDiagnostics.keychainCategory(for: "anyread_server_access_token::0123456789abcdef0123456789abcdef") == "server_session")
 
 // safeLabel must cap long identifiers strictly < 32 chars and scrub accidental URLs
 let longModel = AppDiagnostics.safeLabel("custom_ultra_long_model_identifier_exceeding_thirty_two_chars_v2")
@@ -259,6 +278,7 @@ print("[PASS] Swift 6 AppDiagnostics privacy, trace & error classification tests
 
 def check_fsrs_vocab_and_widget_swift6() -> None:
     fsrs_swift = (SWIFT_DIR / "Core" / "FSRSEngine.swift").read_text(encoding="utf-8")
+    origin_guard_swift = (SWIFT_DIR / "Core" / "ServerOriginGuard.swift").read_text(encoding="utf-8")
     models_raw = (SWIFT_DIR / "Core" / "Models.swift").read_text(encoding="utf-8")
     models_core = models_raw.split("public enum LookupScope:")[0].replace("import CoreGraphics", "")
     widget_swift = (SWIFT_DIR / "Core" / "WidgetSnapshotStore.swift").read_text(encoding="utf-8")
@@ -567,7 +587,7 @@ for origin in ["https://podcast.example", "http://reader.example", "https://read
 assert(Probe.audioBearer(for: URL(string: "https://reader.example" + path)!, articleId: "abcd", serverBaseURL: base, token: "test") == "test")
 assert(Probe.audioBearer(for: URL(string: "https://reader.example/other")!, articleId: "abcd", serverBaseURL: base, token: "test") == "")
 '''
-    combined = "\n".join([app_theme_stub, fsrs_swift, models_core, m_prefs.group(1), widget_swift, test_swift, regression])
+    combined = "\n".join([app_theme_stub, fsrs_swift, origin_guard_swift, models_core, m_prefs.group(1), widget_swift, test_swift, regression])
     res = subprocess.run(["swift", "-swift-version", "6", "-"], input=combined, text=True, capture_output=True)
     if res.returncode != 0:
         sys.stderr.write(res.stdout + res.stderr)
@@ -943,6 +963,7 @@ print("[PASS] Swift 6 OCR, stub inflection, POS formatting, compound lookup, unr
 
 def check_audio_alignment_chunker_cache_and_player_swift6() -> None:
     fsrs_swift = (SWIFT_DIR / "Core" / "FSRSEngine.swift").read_text(encoding="utf-8")
+    origin_guard_swift = (SWIFT_DIR / "Core" / "ServerOriginGuard.swift").read_text(encoding="utf-8")
     models_raw = (SWIFT_DIR / "Core" / "Models.swift").read_text(encoding="utf-8")
     models_core = models_raw.split("public enum LookupScope:")[0].replace("import CoreGraphics", "")
     aligner_swift = (SWIFT_DIR / "Core" / "TranscriptAligner.swift").read_text(encoding="utf-8")
@@ -1289,6 +1310,10 @@ assert(AudioTrackOriginProbe.shouldAttachServerBearer(remoteURL: externalPodcast
 assert(AudioTrackOriginProbe.shouldAttachServerBearer(remoteURL: downgradedHTTPURL, serverBaseURL: "https://read.example.com/v1") == false, "Must NEVER send HTTPS Bearer token over downgraded HTTP!")
 assert(AudioTrackOriginProbe.shouldAttachServerBearer(remoteURL: differentPortURL, serverBaseURL: "https://read.example.com/v1") == false)
 assert(AudioTrackOriginProbe.shouldAttachServerBearer(remoteURL: hostedAudioURL, serverBaseURL: "") == false)
+let publicPlainAudioURL = URL(string: "http://read.example.com/v1/articles/art_01/audio")!
+assert(AudioTrackOriginProbe.shouldAttachServerBearer(remoteURL: publicPlainAudioURL, serverBaseURL: "http://read.example.com/v1") == false, "Must NEVER send Bearer token over public plaintext HTTP!")
+let lanPlainAudioURL = URL(string: "http://192.168.1.20:9620/v1/articles/art_01/audio")!
+assert(AudioTrackOriginProbe.shouldAttachServerBearer(remoteURL: lanPlainAudioURL, serverBaseURL: "http://192.168.1.20:9620/v1") == true)
 
 assert((try? APISegmentProbe.encodePathSegment("550e8400-e29b-41d4-a716-446655440000")) == "550e8400-e29b-41d4-a716-446655440000")
 assert((try? APISegmentProbe.encodePathSegment("..")) == nil, "Must reject dot-dot path traversal")
@@ -1297,11 +1322,109 @@ assert((try? APISegmentProbe.encodePathSegment("   ")) == nil)
 
 print("[PASS] Swift 6 TranscriptAligner, TTSChunkPlanner, ASR parsers, AudioDiskCache LRU, SameOrigin guard & AudioSentenceTimelineEngine tests passed")
 '''
-    combined = "\n".join([fsrs_swift, models_core, aligner_swift, stubs_and_probes, test_swift])
+    combined = "\n".join([fsrs_swift, origin_guard_swift, models_core, aligner_swift, stubs_and_probes, test_swift])
     res = subprocess.run(["swift", "-swift-version", "6", "-"], input=combined, text=True, capture_output=True)
     if res.returncode != 0:
         sys.stderr.write(res.stdout + res.stderr)
         raise SystemExit(f"Audio/Alignment Swift 6 test failed ({res.returncode})")
+    print(res.stdout.strip())
+
+
+def check_server_origin_guard_and_sync_isolation_swift6() -> None:
+    origin_guard_swift = (SWIFT_DIR / "Core" / "ServerOriginGuard.swift").read_text(encoding="utf-8")
+    api_raw = (SWIFT_DIR / "Services" / "AnyReadAPIClient.swift").read_text(encoding="utf-8")
+    m_status = re.search(
+        r"(public struct ServerAuthStatus: Decodable, Sendable \{.*?\n\})",
+        api_raw,
+        re.DOTALL,
+    )
+    assert m_status, "Could not locate ServerAuthStatus in AnyReadAPIClient.swift"
+
+    test_swift = r'''
+// 1. Canonical origin normalization & strict scheme/host/port equivalence
+assert(ServerOriginGuard.canonicalOrigin(for: "https://Read.Example.com/read/v1/") == "https://read.example.com:443")
+assert(ServerOriginGuard.canonicalOrigin(for: "https://read.example.com:443/v1") == "https://read.example.com:443")
+assert(ServerOriginGuard.canonicalOrigin(for: "https://read.example.com:8443/v1") == "https://read.example.com:8443")
+assert(ServerOriginGuard.canonicalOrigin(for: "http://127.0.0.1:9620/v1") == "http://127.0.0.1:9620")
+assert(ServerOriginGuard.canonicalOrigin(for: "http://[::1]:9620/v1") == "http://[::1]:9620")
+assert(ServerOriginGuard.canonicalOrigin(for: "https://user:pass@read.example.com/v1") == nil, "Must reject embedded userinfo")
+assert(ServerOriginGuard.canonicalOrigin(for: "https://read.example.com/v1#frag") == nil, "Must reject URL fragments")
+assert(ServerOriginGuard.canonicalOrigin(for: "javascript://alert(1)") == nil)
+
+// 2. Plaintext HTTP transport security: allow loopback/private LAN, strictly block public HTTP
+assert(ServerOriginGuard.isTransportAllowed(for: "https://read.example.com/v1") == true)
+assert(ServerOriginGuard.isTransportAllowed(for: "http://read.example.com/v1") == false, "Must block public domain over plaintext HTTP")
+assert(ServerOriginGuard.isTransportAllowed(for: "http://8.8.8.8:9620/v1") == false, "Must block public IP over plaintext HTTP")
+assert(ServerOriginGuard.isTransportAllowed(for: "http://127.0.0.1:9620/v1") == true)
+assert(ServerOriginGuard.isTransportAllowed(for: "http://localhost:9620/v1") == true)
+assert(ServerOriginGuard.isTransportAllowed(for: "http://[::1]:9620/v1") == true)
+assert(ServerOriginGuard.isTransportAllowed(for: "http://192.168.1.25:9620/v1") == true)
+assert(ServerOriginGuard.isTransportAllowed(for: "http://10.0.0.8:9620/v1") == true)
+assert(ServerOriginGuard.isTransportAllowed(for: "http://172.20.0.3:9620/v1") == true)
+assert(ServerOriginGuard.isTransportAllowed(for: "http://100.88.12.4:9620/v1") == true)
+assert(ServerOriginGuard.isTransportAllowed(for: "http://macmini.local:9620/v1") == true)
+
+// 3. Per-origin Keychain account isolation across host, scheme, and port switches
+let originA = ServerOriginGuard.canonicalOrigin(for: "https://a.example.com/v1")!
+let originB = ServerOriginGuard.canonicalOrigin(for: "https://b.example.com/v1")!
+let originAPort = ServerOriginGuard.canonicalOrigin(for: "https://a.example.com:8443/v1")!
+let kcA = ServerOriginGuard.keychainAccount(forOrigin: originA)
+let kcB = ServerOriginGuard.keychainAccount(forOrigin: originB)
+let kcAPort = ServerOriginGuard.keychainAccount(forOrigin: originAPort)
+assert(kcA != kcB && kcA != kcAPort && kcB != kcAPort, "Distinct origins must map to distinct Keychain accounts")
+assert(kcA == ServerOriginGuard.keychainAccount(forOrigin: "https://A.EXAMPLE.COM:443"))
+
+// 4. Async race guard: BoundServerSession rejects stale epoch OR switched origin after await
+let sessA = BoundServerSession(epoch: 3, origin: originA, baseURL: "https://a.example.com/v1", token: "tok_a")
+assert(sessA.matches(currentEpoch: 3, currentOrigin: originA) == true)
+assert(sessA.matches(currentEpoch: 4, currentOrigin: originA) == false, "Incremented epoch after re-login/logout must invalidate in-flight await")
+assert(sessA.matches(currentEpoch: 3, currentOrigin: originB) == false, "Switched server origin must invalidate in-flight await")
+assert(sessA.matches(currentEpoch: 3, currentOrigin: nil) == false)
+
+// 5. Offline sync queue isolation + lossless migration from legacy flat JSON
+let legacyVocabData = #"{"pendingUpsertTerms":["resonate","agency"],"pendingDeleteIds":["del_a1"]}"#.data(using: .utf8)!
+var vocabLedger = try JSONDecoder().decode(ScopedPendingVocabSyncLedger.self, from: legacyVocabData)
+assert(vocabLedger.assignLegacyIfNeeded(to: originA) == true)
+assert(vocabLedger.bucket(for: originA).pendingUpsertTerms == ["resonate", "agency"])
+assert(vocabLedger.bucket(for: originA).pendingDeleteIds == ["del_a1"])
+assert(vocabLedger.bucket(for: originB).isEmpty, "Server A pending vocab mutations must NEVER leak into Server B!")
+
+vocabLedger.updateBucket(for: ServerOriginGuard.localUnboundBucketKey) { $0.pendingUpsertTerms.insert("serendipity") }
+assert(vocabLedger.promoteLocalUnboundUpserts(to: originB) == true)
+assert(vocabLedger.bucket(for: originB).pendingUpsertTerms == ["serendipity"])
+assert(vocabLedger.bucket(for: originA).pendingUpsertTerms == ["resonate", "agency"])
+let reencodedVocab = try JSONEncoder().encode(vocabLedger)
+let roundtripVocab = try JSONDecoder().decode(ScopedPendingVocabSyncLedger.self, from: reencodedVocab)
+assert(roundtripVocab.bucket(for: originA) == vocabLedger.bucket(for: originA))
+assert(roundtripVocab.bucket(for: originB) == vocabLedger.bucket(for: originB))
+
+let legacyDeletesData = #"["art_a_1","art_a_2"]"#.data(using: .utf8)!
+var deletesLedger = try JSONDecoder().decode(ScopedPendingArticleDeletes.self, from: legacyDeletesData)
+assert(deletesLedger.assignLegacyIfNeeded(to: originA) == true)
+assert(deletesLedger.ids(for: originA) == ["art_a_1", "art_a_2"])
+assert(deletesLedger.ids(for: originB).isEmpty, "Server A pending article deletes must NEVER replay against Server B!")
+deletesLedger.subtract(["art_a_1"], for: originA)
+assert(deletesLedger.ids(for: originA) == ["art_a_2"])
+
+// 6. ServerAuthStatus setup_token_required decoding + backward compatibility
+let statusGateOn = try JSONDecoder().decode(
+    ServerAuthStatus.self,
+    from: #"{"ok":true,"initialized":false,"setup_token_required":true,"remote_mcp_url":"https://a.example.com/mcp"}"#.data(using: .utf8)!
+)
+assert(statusGateOn.initialized == false && statusGateOn.setupTokenRequired == true)
+let statusLegacy = try JSONDecoder().decode(
+    ServerAuthStatus.self,
+    from: #"{"ok":true,"initialized":true}"#.data(using: .utf8)!
+)
+assert(statusLegacy.initialized == true && statusLegacy.setupTokenRequired == false)
+
+print("[PASS] Swift 6 ServerOriginGuard, transport guard, BoundServerSession race guard, scoped offline queues & setup_token_required tests passed")
+'''
+    combined = "\n".join([origin_guard_swift, m_status.group(1), test_swift])
+    res = subprocess.run(["swift", "-swift-version", "6", "-"], input=combined, text=True, capture_output=True)
+    if res.returncode != 0:
+        sys.stderr.write(res.stdout + res.stderr)
+        raise SystemExit(f"ServerOriginGuard Swift 6 test failed ({res.returncode})")
     print(res.stdout.strip())
 
 
@@ -1319,6 +1442,29 @@ def check_open_source_hygiene() -> None:
     """Verify required open-source files exist and zero private/host paths or real credentials appear."""
     for required in ("LICENSE", "THIRD_PARTY_NOTICES.md", "README.md", "Dockerfile", "docker-compose.yml"):
         assert (ROOT / required).is_file(), f"Missing open-source scaffold file: {required}"
+
+    ci_yml = (ROOT / ".github" / "workflows" / "ci.yml").read_text(encoding="utf-8")
+    assert "github.event.repository.visibility == 'public'" in ci_yml, "CI must check github.event.repository.visibility"
+    assert "github.repository_visibility" not in ci_yml, "Invalid github.repository_visibility expression must not be used"
+
+    srv_pkg = json.loads((ROOT / "server" / "package.json").read_text(encoding="utf-8"))
+    assert "--env-file-if-exists=.env" in srv_pkg.get("scripts", {}).get("start", ""), (
+        "server/package.json start script must load .env via --env-file-if-exists=.env"
+    )
+
+    info_plist = (ROOT / "ios" / "Info.plist").read_text(encoding="utf-8")
+    assert "NSAllowsLocalNetworking" in info_plist and "NSAllowsArbitraryLoads" not in info_plist, (
+        "ios/Info.plist must use NSAllowsLocalNetworking without NSAllowsArbitraryLoads"
+    )
+
+    widget_plist = (ROOT / "ios" / "WidgetExtension" / "Info.plist").read_text(encoding="utf-8")
+    project_yml = (ROOT / "ios" / "project.yml").read_text(encoding="utf-8")
+    assert "<string>0.5.4</string>" in widget_plist and "<string>19</string>" in widget_plist, (
+        "WidgetExtension/Info.plist version must match main app Info.plist (0.5.4 / 19)"
+    )
+    assert "AnyReadWidgetExtension:" in project_yml and "app.anyread.ios.widget" in project_yml, (
+        "ios/project.yml must define AnyReadWidgetExtension target"
+    )
 
     secret_re = re.compile(
         r"(sk-[A-Za-z0-9_-]{20,}|gsk_[A-Za-z0-9]{20,}|AIza[0-9A-Za-z_-]{30,}|BEGIN [A-Z ]*PRIVATE KEY|ghp_[A-Za-z0-9]{20,})"
@@ -1356,6 +1502,7 @@ def main() -> None:
     check_fsrs_vocab_and_widget_swift6()
     check_ocr_and_inflection_swift6()
     check_audio_alignment_chunker_cache_and_player_swift6()
+    check_server_origin_guard_and_sync_isolation_swift6()
     run_node_tests()
     print("[ALL PASS] Any Read offline verification suite succeeded.")
 

@@ -63,7 +63,7 @@
 
 - **纯 Node.js 原生内置模块 + `node:sqlite`**：零第三方 `npm` 依赖，轻量透明、易于审计。
 - **网页一键点按授权**：完整实现 Streamable HTTP MCP、动态客户端注册（RFC 7591）、OAuth 2.1 + PKCE 与 `/console` 授权管理台，同时保留本地 `mcp/server.mjs` stdio 兼容桥。
-- **默认安全加固**：单人实例主账号锁定（可选 `READ_SETUP_TOKEN` 首启防抢注口令）、AES-256-GCM 语音密钥加密库、DNS 绑定防 SSRF、严格 `read` / `ingest` 权限隔离与异步音轨并发去重。
+- **默认安全加固**：单人实例主账号锁定与公网/容器首启默认防抢注口令（支持自定义 `READ_SETUP_TOKEN` 或自动打印一次性 `arsetup_...`）、AES-256-GCM 语音密钥加密库、DNS 绑定防 SSRF、严格 `read` / `ingest` 权限隔离与异步音轨并发去重。
 
 ---
 
@@ -99,13 +99,13 @@ read.example.com {
 ```bash
 cd server
 cp .env.example .env && chmod 600 .env
-node server.mjs
+npm start   # 或直接执行: node --env-file=.env server.mjs
 ```
 </details>
 
 ### 2. 初始化主账号与连接 AI Agent
 
-1. 浏览器打开 `https://read.example.com/console`（或在 iOS App「设置 → Any Read 账号」填入 `https://read.example.com/v1`），首次注册即自动锁定为该实例唯一主账号。
+1. 通过 `docker compose logs anyread-server`（或终端启动日志）复制首次初始化口令 `arsetup_...`（若已配置 `READ_SETUP_TOKEN` 则使用自定义口令），随后在浏览器打开 `https://read.example.com/console` 或在 iOS App「设置 → Any Read 账号」填入 `https://read.example.com/v1` 完成唯一主账号初始化。
 2. 在 Claude、Cursor、Codex 或 ChatGPT 中添加远程 MCP 地址并在浏览器点击 **「允许访问」**：
    ```text
    https://read.example.com/mcp

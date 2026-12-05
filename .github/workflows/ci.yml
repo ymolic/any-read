@@ -41,7 +41,7 @@ jobs:
 
   ios-simulator-build:
     name: iOS Simulator Build (XcodeGen)
-    if: github.repository_visibility == 'public' || github.event_name == 'workflow_dispatch'
+    if: github.event.repository.visibility == 'public' || github.event_name == 'workflow_dispatch'
     runs-on: macos-15
     timeout-minutes: 15
     steps:

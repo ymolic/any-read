@@ -40,13 +40,12 @@ enum AppDiagnostics {
         endpoint: configuredCollectorEndpoint ?? URL(string: "https://diagnostics.invalid/v1/batches")!,
         credentials: {
             guard let collectorURL = configuredCollectorEndpoint,
-                  let collectorHost = collectorURL.host?.lowercased() else {
+                  let collectorOrigin = ServerOriginGuard.canonicalOrigin(for: collectorURL.absoluteString) else {
                 return nil
             }
             let store = ReadLibraryStore.shared
             // Only forward a credential when the user is signed into the exact same self-hosted origin.
-            guard let syncHost = URL(string: store.preferences.serverBaseURL.trimmingCharacters(in: .whitespacesAndNewlines))?.host?.lowercased(),
-                  syncHost == collectorHost,
+            guard store.currentServerOrigin == collectorOrigin,
                   !store.preferences.loggedInUsername.isEmpty,
                   !store.serverToken.isEmpty else { return nil }
             return DiagnosticCredentials(scope: store.preferences.loggedInUsername, bearer: store.serverToken)
@@ -146,7 +145,7 @@ enum AppDiagnostics {
     }
 
     static func keychainCategory(for account: String) -> String {
-        if account == "anyread_server_access_token" { return "server_session" }
+        if account == "anyread_server_access_token" || account.hasPrefix("anyread_server_access_token::") { return "server_session" }
         if account == "speech_key_groq" { return "speech_groq" }
         if account == "speech_key_deepgram" { return "speech_deepgram" }
         if account.hasPrefix("translator_key_") { return "translator" }

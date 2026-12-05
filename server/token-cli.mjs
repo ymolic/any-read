@@ -7,6 +7,8 @@
  *   node token-cli.mjs create --label claude-agent --scopes ingest,read --submitted-by claude [--db ./data/anyread.sqlite]
  *   node token-cli.mjs list [--db ./data/anyread.sqlite]
  *   node token-cli.mjs revoke --id <token-id> [--db ./data/anyread.sqlite]
+ *   node token-cli.mjs arm-reset [--minutes 20] [--db ./data/anyread.sqlite]
+ *   node token-cli.mjs arm-setup [--db ./data/anyread.sqlite]
  */
 import { DatabaseSync } from 'node:sqlite';
 import { createHash, randomBytes, randomUUID } from 'node:crypto';
@@ -110,11 +112,44 @@ if (cmd === 'create') {
 } else if (cmd === 'arm-reset') {
   const minutes = Math.max(1, Math.min(60, Number(flags.minutes || 20)));
   const expiresAt = Date.now() + Math.round(minutes * 60 * 1000);
+  const rawResetToken = `arrst_${randomBytes(32).toString('base64url')}`;
+  const tokenHash = createHash('sha256').update(rawResetToken).digest('hex');
+  db.exec('BEGIN IMMEDIATE');
+  try {
+    const upsertMeta = db.prepare(`
+      INSERT INTO server_meta (key, value) VALUES (?, ?)
+      ON CONFLICT(key) DO UPDATE SET value = excluded.value
+    `);
+    upsertMeta.run('owner_password_reset_expires_at', String(expiresAt));
+    upsertMeta.run('owner_password_reset_token_hash', tokenHash);
+    upsertMeta.run('owner_password_reset_attempts', '0');
+    db.exec('COMMIT');
+  } catch (err) {
+    try { db.exec('ROLLBACK'); } catch {}
+    throw err;
+  }
+  console.log(JSON.stringify({
+    ok: true,
+    mode: 'single_use_web_reset',
+    expires_at: expiresAt,
+    minutes,
+    reset_token: rawResetToken,
+  }));
+} else if (cmd === 'arm-setup') {
+  const rawSetupToken = `arsetup_${randomBytes(32).toString('base64url')}`;
+  const tokenHash = createHash('sha256').update(rawSetupToken).digest('hex');
   db.prepare(`
-    INSERT INTO server_meta (key, value) VALUES ('owner_password_reset_expires_at', ?)
+    INSERT INTO server_meta (key, value) VALUES ('owner_setup_token_hash', ?)
     ON CONFLICT(key) DO UPDATE SET value = excluded.value
-  `).run(String(expiresAt));
-  console.log(JSON.stringify({ ok: true, mode: 'single_use_web_reset', expires_at: expiresAt, minutes }));
+  `).run(tokenHash);
+  console.log(JSON.stringify({
+    ok: true,
+    mode: 'first_boot_setup_token',
+    setup_token: rawSetupToken,
+  }));
+} else {
+  console.error('Unknown command. Expected: create | list | revoke | arm-reset | arm-setup');
+  process.exit(1);
 }
 
 db.close();

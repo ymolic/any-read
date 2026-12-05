@@ -18,6 +18,7 @@ Filtering keeps:
 from __future__ import annotations
 
 import csv
+import hashlib
 import os
 import re
 import sqlite3
@@ -31,7 +32,12 @@ CACHE_DIR = ROOT / "dict" / "cache"
 CSV_PATH = CACHE_DIR / "ecdict.csv"
 OUT_DB = ROOT / "ios" / "Sources" / "any_read_ios" / "Resources" / "ecdict_core.sqlite"
 
-ECDICT_CSV_URL = "https://raw.githubusercontent.com/skywind3000/ECDICT/master/ecdict.csv"
+ECDICT_UPSTREAM_REPO = "https://github.com/skywind3000/ECDICT"
+ECDICT_UPSTREAM_COMMIT = "39cfb9672c0906b63569e0453c2e6abfb9ab182a"
+ECDICT_CSV_URL = f"https://raw.githubusercontent.com/skywind3000/ECDICT/{ECDICT_UPSTREAM_COMMIT}/ecdict.csv"
+ECDICT_CSV_SHA256 = "d1ecbdf9ee2b920afb6f430ca6b6bb9f559588cf0dff86e04bd255f9390843cc"
+PINNED_BUILT_AT = "2026-11-27T06:44:33Z"
+BUNDLED_SQLITE_SHA256 = "e3dcb952605d1b903db485a4619712bc374613eebead6b23f0753ff8dca4b393"
 
 # Curated high-frequency spoken English / Douyin / YouTube / podcast idioms & phrasal verbs
 # Merged with ECDICT phrases so everyday conversational expressions always hit offline.
@@ -109,12 +115,33 @@ VALID_WORD_RE = re.compile(r"^[A-Za-z][A-Za-z'\-\.]{0,38}$")
 VALID_PHRASE_RE = re.compile(r"^[A-Za-z][A-Za-z0-9'\- ]{2,60}$")
 
 
+def sha256_file(path: Path) -> str:
+    h = hashlib.sha256()
+    with open(path, "rb") as f:
+        while True:
+            chunk = f.read(1024 * 1024)
+            if not chunk:
+                break
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def verify_csv_sha256(path: Path) -> None:
+    actual = sha256_file(path)
+    if actual != ECDICT_CSV_SHA256:
+        raise RuntimeError(
+            f"[dict] SHA-256 mismatch for {path}: expected {ECDICT_CSV_SHA256} "
+            f"(commit {ECDICT_UPSTREAM_COMMIT}), got {actual}"
+        )
+
+
 def download_csv() -> Path:
     CACHE_DIR.mkdir(parents=True, exist_ok=True)
     if CSV_PATH.exists() and CSV_PATH.stat().st_size > 10_000_000:
-        print(f"[dict] Using cached {CSV_PATH} ({CSV_PATH.stat().st_size:,} bytes)")
+        verify_csv_sha256(CSV_PATH)
+        print(f"[dict] Verified cached {CSV_PATH} ({CSV_PATH.stat().st_size:,} bytes, sha256={ECDICT_CSV_SHA256[:16]}...)")
         return CSV_PATH
-    print(f"[dict] Downloading ECDICT CSV from {ECDICT_CSV_URL} ...")
+    print(f"[dict] Downloading pinned ECDICT CSV ({ECDICT_UPSTREAM_COMMIT[:12]}) from {ECDICT_CSV_URL} ...")
     tmp = CSV_PATH.with_suffix(".csv.tmp")
     t0 = time.time()
     req = urllib.request.Request(ECDICT_CSV_URL, headers={"User-Agent": "AnyRead-DictBuilder/1.0"})
@@ -126,8 +153,9 @@ def download_csv() -> Path:
                 break
             out.write(chunk)
             total += len(chunk)
+    verify_csv_sha256(tmp)
     tmp.replace(CSV_PATH)
-    print(f"[dict] Downloaded {total:,} bytes in {time.time() - t0:.1f}s")
+    print(f"[dict] Downloaded & SHA-256 verified {total:,} bytes in {time.time() - t0:.1f}s")
     return CSV_PATH
 
 
@@ -361,7 +389,7 @@ def build_db(csv_path: Path) -> None:
                 ("entries_count", str(len(entries_batch))),
                 ("lemmas_count", str(len(valid_lemmas))),
                 ("phrases_count", str(len(sorted_phrases))),
-                ("built_at", time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())),
+                ("built_at", os.environ.get("ANYREAD_DICT_BUILT_AT", PINNED_BUILT_AT)),
             ],
         )
 
@@ -370,10 +398,11 @@ def build_db(csv_path: Path) -> None:
     tmp_db.replace(OUT_DB)
 
     size_mb = OUT_DB.stat().st_size / (1024 * 1024)
+    out_sha = sha256_file(OUT_DB)
     print(
         f"[dict] Built {OUT_DB} in {time.time() - t0:.1f}s "
         f"(scanned={scanned:,}, entries={len(entries_batch):,}, lemmas={len(valid_lemmas):,}, "
-        f"phrases={len(sorted_phrases):,}, size={size_mb:.2f} MB)"
+        f"phrases={len(sorted_phrases):,}, size={size_mb:.2f} MB, sha256={out_sha})"
     )
 
 

@@ -14,9 +14,9 @@
  *   ANYREAD_SUBMITTED_BY   Default submitter tag (e.g. "claude", "codex", "cursor")
  *   ANYREAD_TIMEOUT_MS     HTTP timeout in milliseconds (default 15000)
  */
-import { existsSync, lstatSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { existsSync, lstatSync, mkdtempSync, readFileSync, realpathSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join, resolve } from 'node:path';
+import { extname, join, relative, resolve, sep } from 'node:path';
 import {
   ALLOWED_CEFR,
   ALLOWED_PLATFORMS,
@@ -27,7 +27,10 @@ import {
   DEEPGRAM_VOICE_PRESETS,
   detectMediaBinaries,
   extractNormalizedAudioTrack,
+  isAllowedPlaintextHttpHost,
+  MAX_HOSTED_AUDIO_BYTES,
   MAX_REMOTE_MEDIA_DOWNLOAD_BYTES,
+  sniffSupportedAudioHeader,
 } from '../server/speech-pipeline.mjs';
 
 const SERVER_INFO = {
@@ -38,7 +41,32 @@ const SERVER_INFO = {
 const API_URL = (process.env.ANYREAD_API_URL || '').trim().replace(/\/+$/, '');
 const ACCESS_TOKEN = (process.env.ANYREAD_ACCESS_TOKEN || '').trim();
 const DEFAULT_SUBMITTED_BY = (process.env.ANYREAD_SUBMITTED_BY || '').trim();
+const MEDIA_ROOT = (process.env.ANYREAD_MCP_MEDIA_ROOT || '').trim();
 const TIMEOUT_MS = Math.max(2000, Math.min(60000, Number(process.env.ANYREAD_TIMEOUT_MS || 15000)));
+
+const ALLOWED_LOCAL_MEDIA_EXTS = new Set([
+  '.mp3', '.m4a', '.mp4', '.mov', '.mkv', '.webm', '.wav', '.aac', '.flac', '.ogg', '.opus', '.mpeg', '.mpg', '.ts', '.m4v',
+]);
+
+function validateApiBaseUrl(rawUrl) {
+  let u;
+  try {
+    u = new URL(rawUrl);
+  } catch {
+    throw new Error(`Invalid ANYREAD_API_URL: ${rawUrl}`);
+  }
+  if (u.username || u.password) {
+    throw new Error('ANYREAD_API_URL must not embed credentials in URL userinfo.');
+  }
+  const proto = u.protocol.toLowerCase();
+  if (proto === 'https:') return u;
+  if (proto === 'http:' && isAllowedPlaintextHttpHost(u.hostname)) {
+    return u;
+  }
+  throw new Error(
+    'Refusing to transmit ANYREAD_ACCESS_TOKEN over plaintext http:// to non-local host. Configure an https:// ANYREAD_API_URL (plaintext http:// is restricted to loopback and private LAN).',
+  );
+}
 
 const TOOLS = [
   {
@@ -362,6 +390,7 @@ async function apiRequest(path, { method = 'GET', body, rawBuffer, contentType, 
   if (!ACCESS_TOKEN) {
     throw new Error('MCP server missing environment variable ANYREAD_ACCESS_TOKEN. Configure a scoped Bearer Access Token in MCP env.');
   }
+  validateApiBaseUrl(API_URL);
 
   const effectiveTimeout = timeoutMs || TIMEOUT_MS;
   const controller = new AbortController();
@@ -404,15 +433,36 @@ async function apiRequest(path, { method = 'GET', body, rawBuffer, contentType, 
 }
 
 async function prepareLocalFileUpload(rawFilePath) {
-  const fullPath = resolve(String(rawFilePath || '').trim());
+  const trimmedInput = String(rawFilePath || '').trim();
+  if (!trimmedInput || trimmedInput.includes('\0')) {
+    throw new Error('file_path 不能为空或包含非法字符');
+  }
+  const fullPath = resolve(trimmedInput);
   if (!existsSync(fullPath)) {
     throw new Error(`本地媒体文件不存在：${fullPath}`);
   }
   const info = lstatSync(fullPath);
   if (!info.isFile() || info.isSymbolicLink()) {
-    throw new Error('file_path 必须是常规本地文件（拒绝目录与符号链接）');
+    throw new Error('file_path 必须是常规本地媒体文件（拒绝目录与符号链接）');
   }
-  if (info.size > MAX_REMOTE_MEDIA_DOWNLOAD_BYTES) {
+  const realPath = realpathSync(fullPath);
+  const realInfo = lstatSync(realPath);
+  if (!realInfo.isFile() || realInfo.isSymbolicLink()) {
+    throw new Error('file_path 真实路径必须是常规本地媒体文件');
+  }
+  if (MEDIA_ROOT) {
+    const allowedRoot = realpathSync(resolve(MEDIA_ROOT));
+    const rel = relative(allowedRoot, realPath);
+    if (!rel || rel.startsWith('..') || rel.includes(`..${sep}`) || resolve(allowedRoot, rel) !== realPath) {
+      throw new Error('file_path 超出 ANYREAD_MCP_MEDIA_ROOT 允许目录边界');
+    }
+  }
+  const ext = extname(realPath).toLowerCase();
+  const reqExt = extname(fullPath).toLowerCase();
+  if (!ALLOWED_LOCAL_MEDIA_EXTS.has(ext) || !ALLOWED_LOCAL_MEDIA_EXTS.has(reqExt)) {
+    throw new Error(`file_path 仅允许音视频媒体扩展名（不支持 ${reqExt || ext || '无扩展名'}）`);
+  }
+  if (realInfo.size > MAX_REMOTE_MEDIA_DOWNLOAD_BYTES) {
     throw new Error('本地媒体文件超过 200 MiB 上限');
   }
 
@@ -421,7 +471,7 @@ async function prepareLocalFileUpload(rawFilePath) {
     const tmpDir = mkdtempSync(join(tmpdir(), 'anyread-mcp-extract-'));
     try {
       const extracted = await extractNormalizedAudioTrack({
-        inputPath: fullPath,
+        inputPath: realPath,
         outputDir: tmpDir,
         baseName: 'local_audio',
       });
@@ -434,12 +484,17 @@ async function prepareLocalFileUpload(rawFilePath) {
     }
   }
 
-  if (info.size > 120 * 1024 * 1024) {
-    throw new Error('本机未检测到 ffmpeg 且文件超过 120 MiB 直传上限');
+  if (realInfo.size > MAX_HOSTED_AUDIO_BYTES) {
+    throw new Error('本机未检测到 ffmpeg，直接上传音频不得超过 25 MiB');
+  }
+  const buf = readFileSync(realPath);
+  const sniffed = sniffSupportedAudioHeader(buf.subarray(0, 32));
+  if (!sniffed) {
+    throw new Error('本机未检测到 ffmpeg，仅支持直接上传合法的 .m4a 或 .mp3 音频文件');
   }
   return {
-    buffer: readFileSync(fullPath),
-    contentType: 'application/octet-stream',
+    buffer: buf,
+    contentType: sniffed.mimeType,
   };
 }
 

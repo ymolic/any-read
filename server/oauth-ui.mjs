@@ -272,8 +272,12 @@ export function renderAuthPage({ initialized, isReset = false, setupTokenRequire
       <input type="hidden" name="auth_action" value="${authAction}">
       ${hiddenInputs(hiddenFields)}
       ${(isSetup && setupTokenRequired) ? `<div class="field">
-        <label for="setup_token">初始安装口令（READ_SETUP_TOKEN）</label>
-        <input id="setup_token" name="setup_token" type="password" autocomplete="off" required maxlength="160" placeholder="输入服务端环境变量配置的安装口令">
+        <label for="setup_token">初始安装口令（Setup Token）</label>
+        <input id="setup_token" name="setup_token" type="password" autocomplete="off" required maxlength="160" placeholder="输入 READ_SETUP_TOKEN 或服务端启动日志输出的 arsetup_... 口令">
+      </div>` : ''}
+      ${isReset ? `<div class="field">
+        <label for="reset_token">一次性重设凭证（CLI 输出的 reset_token）</label>
+        <input id="reset_token" name="reset_token" type="password" autocomplete="off" required maxlength="160" placeholder="粘贴 token-cli.mjs arm-reset 输出的一次性凭证">
       </div>` : ''}
       <div class="field">
         <label for="username">用户名</label>
@@ -306,7 +310,7 @@ export function renderConsentPage({
   csrfToken,
   error,
 }) {
-  const scopeSet = new Set(requestedScopes && requestedScopes.length ? requestedScopes : ['read', 'ingest']);
+  const scopeSet = new Set(Array.isArray(requestedScopes) ? requestedScopes : []);
   const bodyHtml = `<div class="wrap">
   <div class="brand">
     <div class="brand-title">Any Read <span class="badge">MCP OAuth</span></div>
@@ -324,20 +328,20 @@ export function renderConsentPage({
       <input type="hidden" name="csrf_token" value="${escHtml(csrfToken)}">
       ${hiddenInputs(hiddenFields)}
       <div class="scope-list">
-        <label class="scope-item">
-          <input type="checkbox" name="scope" value="ingest" ${scopeSet.has('ingest') ? 'checked' : ''}>
+        ${scopeSet.has('ingest') ? `<label class="scope-item">
+          <input type="checkbox" name="approved_scope" value="ingest" checked>
           <div>
             <div class="scope-title">上传与更新文章（ingest）</div>
             <div class="scope-desc">允许按规范写入抖音 / YouTube / 播客英文字幕</div>
           </div>
-        </label>
-        <label class="scope-item">
-          <input type="checkbox" name="scope" value="read" ${scopeSet.has('read') ? 'checked' : ''}>
+        </label>` : ''}
+        ${scopeSet.has('read') ? `<label class="scope-item">
+          <input type="checkbox" name="approved_scope" value="read" checked>
           <div>
             <div class="scope-title">读取文库与去重检索（read）</div>
             <div class="scope-desc">允许查看已有文章列表与详情，避免重复上传</div>
           </div>
-        </label>
+        </label>` : ''}
       </div>
       <div class="field">
         <label for="submitted_by">默认提交署名</label>

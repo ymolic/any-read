@@ -49,9 +49,38 @@ const file = resolve(process.env.READ_DB || './data/anyread.sqlite');
 const audioDir = resolve(process.env.READ_AUDIO_DIR || join(dirname(file), 'audio'));
 const prefix = '/read/v1';
 const trustProxy = process.env.READ_TRUST_PROXY === '1';
+const rawTrustedProxies = (process.env.READ_TRUSTED_PROXIES || '')
+  .split(',')
+  .map(s => s.trim().replace(/^::ffff:/i, ''))
+  .filter(Boolean);
 const seedDemo = process.env.READ_SEED_DEMO === '1';
-const configuredPublicOrigin = (process.env.READ_PUBLIC_ORIGIN || '').trim().replace(/\/+$/, '');
+const rawConfiguredPublicOrigin = (process.env.READ_PUBLIC_ORIGIN || '').trim().replace(/\/+$/, '');
 const setupToken = (process.env.READ_SETUP_TOKEN || '').trim();
+
+function isLoopbackHostname(rawHost) {
+  const clean = String(rawHost || '').trim().toLowerCase().replace(/^\[|\]$/g, '');
+  return clean === 'localhost' || clean === '::1' || clean === '127.0.0.1' || /^127\.\d{1,3}\.\d{1,3}\.\d{1,3}$/.test(clean);
+}
+
+function normalizeConfiguredPublicOrigin(rawOrigin) {
+  if (!rawOrigin) return '';
+  let parsed;
+  try {
+    parsed = new URL(rawOrigin);
+  } catch {
+    throw new Error('Invalid READ_PUBLIC_ORIGIN: must be a valid https:// (or loopback http://) origin');
+  }
+  const proto = parsed.protocol.toLowerCase();
+  if (proto !== 'https:' && !(proto === 'http:' && isLoopbackHostname(parsed.hostname))) {
+    throw new Error('Invalid READ_PUBLIC_ORIGIN: non-loopback public origin must use https://');
+  }
+  if (parsed.username || parsed.password || parsed.search || parsed.hash || (parsed.pathname && parsed.pathname !== '/')) {
+    throw new Error('Invalid READ_PUBLIC_ORIGIN: must be a bare origin without path, query, or credentials');
+  }
+  return parsed.origin;
+}
+
+const configuredPublicOrigin = normalizeConfiguredPublicOrigin(rawConfiguredPublicOrigin);
 const MAX_CONCURRENT_AUDIO_JOBS = Math.max(1, Math.min(8, Number(process.env.READ_MAX_AUDIO_JOBS || 2)));
 const MAX_BODY_BYTES = 4 * 1024 * 1024;
 const MAX_AUDIO_BYTES = 25 * 1024 * 1024;
@@ -585,46 +614,99 @@ function isOwnerInitialized() {
   return Number(row?.cnt || 0) > 0;
 }
 
+const MAX_PASSWORD_RESET_ATTEMPTS = 5;
+
+function clearArmedPasswordReset() {
+  stmt(`
+    DELETE FROM server_meta
+    WHERE key IN (
+      'owner_password_reset_expires_at',
+      'owner_password_reset_token_hash',
+      'owner_password_reset_attempts'
+    )
+  `).run();
+}
+
 function isOwnerPasswordResetArmed() {
-  const row = stmt("SELECT value FROM server_meta WHERE key = 'owner_password_reset_expires_at'").get();
-  if (!row) return false;
-  const exp = Number(row.value || 0);
-  if (!Number.isFinite(exp) || exp <= Date.now()) {
-    stmt("DELETE FROM server_meta WHERE key = 'owner_password_reset_expires_at'").run();
+  const expRow = stmt("SELECT value FROM server_meta WHERE key = 'owner_password_reset_expires_at'").get();
+  const hashRow = stmt("SELECT value FROM server_meta WHERE key = 'owner_password_reset_token_hash'").get();
+  const attRow = stmt("SELECT value FROM server_meta WHERE key = 'owner_password_reset_attempts'").get();
+  if (!expRow || !hashRow) {
+    if (expRow || hashRow || attRow) clearArmedPasswordReset();
+    return false;
+  }
+  const exp = Number(expRow.value || 0);
+  const attempts = Number(attRow?.value || 0);
+  if (!Number.isFinite(exp) || exp <= Date.now() || !/^[0-9a-f]{64}$/.test(String(hashRow.value || '')) || attempts >= MAX_PASSWORD_RESET_ATTEMPTS) {
+    clearArmedPasswordReset();
     return false;
   }
   return true;
 }
 
-function resetArmedOwnerPassword(username, newPassword, ip) {
+function resetArmedOwnerPassword(username, newPassword, providedResetToken, ip) {
   if (isRateLimited(ip, 8)) {
     throw httpError(429, '尝试次数过多，请 10 分钟后再试');
   }
   const err = validateCredentials(username, newPassword);
   if (err) throw httpError(400, err);
+  const cleanResetToken = String(providedResetToken || '').trim();
+  const candHashBuf = Buffer.from(sha256(cleanResetToken || '__missing_reset_token__'), 'hex');
   const pwHash = hashPassword(newPassword);
   const now = Date.now();
   db.exec('BEGIN IMMEDIATE');
   let committed = false;
   try {
-    const meta = stmt("SELECT value FROM server_meta WHERE key = 'owner_password_reset_expires_at'").get();
-    const exp = Number(meta?.value || 0);
-    if (!Number.isFinite(exp) || exp <= now) {
-      stmt("DELETE FROM server_meta WHERE key = 'owner_password_reset_expires_at'").run();
+    const expRow = stmt("SELECT value FROM server_meta WHERE key = 'owner_password_reset_expires_at'").get();
+    const hashRow = stmt("SELECT value FROM server_meta WHERE key = 'owner_password_reset_token_hash'").get();
+    const attRow = stmt("SELECT value FROM server_meta WHERE key = 'owner_password_reset_attempts'").get();
+    const exp = Number(expRow?.value || 0);
+    const storedHex = String(hashRow?.value || '');
+    const attempts = Number(attRow?.value || 0);
+    if (!Number.isFinite(exp) || exp <= now || !/^[0-9a-f]{64}$/.test(storedHex) || attempts >= MAX_PASSWORD_RESET_ATTEMPTS) {
+      clearArmedPasswordReset();
       db.exec('COMMIT');
       committed = true;
-      throw httpError(403, '单次密码重设窗口已过期或已使用，请直接用新密码登录');
+      throw httpError(403, '单次密码重设窗口已过期或已使用，请重新执行 arm-reset');
     }
+
+    const storedBuf = Buffer.from(storedHex, 'hex');
+    const tokenValid = cleanResetToken.length > 0 && cleanResetToken.length <= 200
+      && candHashBuf.length === storedBuf.length
+      && timingSafeEqual(candHashBuf, storedBuf);
     const user = stmt('SELECT id, username FROM users WHERE LOWER(username) = LOWER(?)').get(username);
-    if (!user) {
-      db.exec('ROLLBACK');
+
+    if (!tokenValid || !user) {
+      const nextAttempts = attempts + 1;
+      if (nextAttempts >= MAX_PASSWORD_RESET_ATTEMPTS) {
+        clearArmedPasswordReset();
+      } else {
+        stmt(`
+          INSERT INTO server_meta (key, value) VALUES ('owner_password_reset_attempts', ?)
+          ON CONFLICT(key) DO UPDATE SET value = excluded.value
+        `).run(String(nextAttempts));
+      }
+      db.exec('COMMIT');
       committed = true;
       recordAuthFailure(ip);
-      throw httpError(401, '主账号用户名不匹配');
+      throw httpError(403, '一次性重设凭证无效或主账号用户名不匹配');
     }
-    stmt("DELETE FROM server_meta WHERE key = 'owner_password_reset_expires_at'").run();
+
+    const consumed = stmt("DELETE FROM server_meta WHERE key = 'owner_password_reset_token_hash' AND value = ?").run(storedHex);
+    clearArmedPasswordReset();
+    if (consumed.changes !== 1) {
+      db.exec('ROLLBACK');
+      committed = true;
+      throw httpError(403, '单次密码重设凭证已被消费');
+    }
+
     stmt('UPDATE users SET password_hash = ?, updated_at = ? WHERE id = ?').run(pwHash, now, user.id);
     stmt('DELETE FROM web_sessions WHERE user_id = ?').run(user.id);
+    stmt(`
+      UPDATE access_tokens
+      SET revoked_at = ?
+      WHERE kind = 'app_session' AND (user_id = ? OR user_id IS NULL) AND revoked_at IS NULL
+    `).run(now, user.id);
     db.exec('COMMIT');
     committed = true;
     return { id: user.id, username: user.username };
@@ -636,16 +718,103 @@ function resetArmedOwnerPassword(username, newPassword, ip) {
   }
 }
 
-function registerOwnerUser(username, password, providedSetupToken = '', ip = 'unknown') {
+function isPrivateOrLoopbackIp(rawIp) {
+  const clean = String(rawIp || '').trim().replace(/^::ffff:/i, '').split('%')[0];
+  const fam = isIP(clean);
+  if (fam === 4) {
+    const parts = clean.split('.').map(Number);
+    if (parts.length !== 4 || parts.some(n => !Number.isInteger(n) || n < 0 || n > 255)) return false;
+    const [a, b] = parts;
+    return a === 127 || a === 10 || (a === 172 && b >= 16 && b <= 31) || (a === 192 && b === 168);
+  }
+  if (fam === 6) {
+    const lower = clean.toLowerCase();
+    return lower === '::1' || lower.startsWith('fc') || lower.startsWith('fd') || lower.startsWith('fe8') || lower.startsWith('fe9') || lower.startsWith('fea') || lower.startsWith('feb');
+  }
+  return false;
+}
+
+function isLoopbackSocketAddress(rawIp) {
+  const clean = String(rawIp || '').trim().replace(/^::ffff:/i, '').split('%')[0];
+  if (clean === '::1') return true;
+  if (isIP(clean) === 4) {
+    return clean.startsWith('127.');
+  }
+  return false;
+}
+
+function isTrustedProxyPeer(rawIp) {
+  const clean = String(rawIp || '').trim().replace(/^::ffff:/i, '').split('%')[0];
+  if (!clean) return false;
+  if (rawTrustedProxies.length > 0) {
+    return rawTrustedProxies.includes(clean);
+  }
+  return isPrivateOrLoopbackIp(clean);
+}
+
+function shouldTrustProxyHeaders(req) {
+  return trustProxy && isTrustedProxyPeer(req.socket?.remoteAddress);
+}
+
+function isLoopbackHostHeader(rawHostHeader) {
+  const trimmed = String(rawHostHeader || '').trim();
+  if (!trimmed) return false;
+  try {
+    const u = new URL(`http://${trimmed}`);
+    return isLoopbackHostname(u.hostname);
+  } catch {
+    return false;
+  }
+}
+
+function hasForwardingHeaders(req) {
+  return Boolean(
+    req.headers['x-forwarded-for']
+      || req.headers['x-forwarded-host']
+      || req.headers['x-forwarded-proto']
+      || req.headers.forwarded
+      || req.headers['cf-connecting-ip']
+      || req.headers['x-real-ip'],
+  );
+}
+
+function isDirectLocalLoopbackRequest(req) {
+  if (!isLoopbackHostname(host)) return false;
+  if (trustProxy) return false;
+  if (configuredPublicOrigin) {
+    try {
+      if (!isLoopbackHostname(new URL(configuredPublicOrigin).hostname)) return false;
+    } catch {
+      return false;
+    }
+  }
+  if (!isLoopbackSocketAddress(req.socket?.remoteAddress)) return false;
+  if (!isLoopbackHostHeader(req.headers.host)) return false;
+  if (hasForwardingHeaders(req)) return false;
+  return true;
+}
+
+function isSetupTokenRequiredFor(req) {
+  if (isOwnerInitialized()) return false;
+  if (setupToken) return true;
+  return !isDirectLocalLoopbackRequest(req);
+}
+
+function registerOwnerUser(username, password, providedSetupToken = '', ip = 'unknown', requireSetupToken = true) {
   if (isRateLimited(ip, 12)) {
     throw httpError(429, '尝试次数过多，请 10 分钟后再试');
   }
-  if (setupToken) {
-    const a = Buffer.from(sha256(String(providedSetupToken || '').trim()));
-    const b = Buffer.from(sha256(setupToken));
-    if (a.length !== b.length || !timingSafeEqual(a, b)) {
+  const cleanProvided = String(providedSetupToken || '').trim();
+  const mustVerifySetupToken = Boolean(setupToken) || Boolean(requireSetupToken) || cleanProvided.length > 0;
+  if (mustVerifySetupToken) {
+    const expectedHex = setupToken
+      ? sha256(setupToken)
+      : String(stmt("SELECT value FROM server_meta WHERE key = 'owner_setup_token_hash'").get()?.value || '');
+    const candBuf = Buffer.from(sha256(cleanProvided || '__missing_setup_token__'), 'hex');
+    const expBuf = /^[0-9a-f]{64}$/.test(expectedHex) ? Buffer.from(expectedHex, 'hex') : null;
+    if (!cleanProvided || !expBuf || candBuf.length !== expBuf.length || !timingSafeEqual(candBuf, expBuf)) {
       recordAuthFailure(ip);
-      throw httpError(403, '需要正确的初始安装口令 (READ_SETUP_TOKEN)');
+      throw httpError(403, '需要正确的初始安装口令（Setup Token），请查看服务端启动日志或 READ_SETUP_TOKEN');
     }
   }
   const err = validateCredentials(username, password);
@@ -654,18 +823,24 @@ function registerOwnerUser(username, password, providedSetupToken = '', ip = 'un
   const id = randomUUID();
   const pwHash = hashPassword(password);
   db.exec('BEGIN IMMEDIATE');
+  let committed = false;
   try {
     const cnt = Number(stmt('SELECT COUNT(*) AS cnt FROM users').get()?.cnt || 0);
     if (cnt > 0) {
       db.exec('ROLLBACK');
+      committed = true;
       throw httpError(403, '主账号已存在（单人私有模式），请直接登录');
     }
     stmt('INSERT INTO users (id, username, password_hash, created_at, updated_at) VALUES (?, ?, ?, ?, ?)').run(
       id, username, pwHash, now, now,
     );
+    stmt("DELETE FROM server_meta WHERE key = 'owner_setup_token_hash'").run();
     db.exec('COMMIT');
+    committed = true;
   } catch (e) {
-    try { db.exec('ROLLBACK'); } catch {}
+    if (!committed) {
+      try { db.exec('ROLLBACK'); } catch {}
+    }
     throw e;
   }
   return { id, username };
@@ -752,12 +927,13 @@ const SAFE_ORIGIN_HOST_RE = /^(?:\[[0-9a-fA-F:]+\]|[A-Za-z0-9.-]{1,253})(?::\d{1
 
 function publicOriginFor(req) {
   if (configuredPublicOrigin) return configuredPublicOrigin;
-  const rawProto = trustProxy
+  const trusted = shouldTrustProxyHeaders(req);
+  const rawProto = trusted
     ? String(req.headers['x-forwarded-proto'] || '').split(',')[0].trim().toLowerCase()
     : 'http';
   const proto = rawProto === 'https' ? 'https' : 'http';
   const fallbackHost = `${host === '0.0.0.0' || host === '::' ? '127.0.0.1' : host}:${port}`;
-  const candidateHost = trustProxy
+  const candidateHost = trusted
     ? (String(req.headers['x-forwarded-host'] || '').split(',')[0].trim() || String(req.headers.host || '').trim())
     : String(req.headers.host || '').trim();
   const safeHost = SAFE_ORIGIN_HOST_RE.test(candidateHost) ? candidateHost : fallbackHost;
@@ -938,20 +1114,58 @@ function seedDemoArticlesIfEmpty() {
   }
 }
 
+let startupBootstrapSetupToken = '';
+function prepareRuntimeSetupTokenIfNeeded() {
+  if (isOwnerInitialized()) {
+    stmt("DELETE FROM server_meta WHERE key = 'owner_setup_token_hash'").run();
+    return;
+  }
+  if (setupToken) return;
+  const generated = randomToken('arsetup_', 32);
+  stmt(`
+    INSERT INTO server_meta (key, value) VALUES ('owner_setup_token_hash', ?)
+    ON CONFLICT(key) DO UPDATE SET value = excluded.value
+  `).run(sha256(generated));
+  startupBootstrapSetupToken = generated;
+}
+
 bootstrapTokensFromEnv();
 seedDemoArticlesIfEmpty();
+prepareRuntimeSetupTokenIfNeeded();
 
 // --- Rate limiters ---
 const authFailBuckets = new Map();
 const dcrBuckets = new Map();
 
-function clientIp(req) {
-  const raw = (trustProxy ? String(req.headers['x-forwarded-for'] || '').split(',')[0].trim() : '') || req.socket.remoteAddress || 'unknown';
-  const cleaned = raw.replace(/^::ffff:/, '');
-  if (isIP(cleaned) === 6) {
-    return cleaned.split(':').slice(0, 4).join(':') + '::/64';
+function normalizeRateLimitIp(rawIp) {
+  const cleaned = String(rawIp || '').trim().replace(/^::ffff:/i, '').split('%')[0];
+  const fam = isIP(cleaned);
+  if (fam === 6) {
+    return cleaned.toLowerCase().split(':').slice(0, 4).join(':') + '::/64';
   }
-  return cleaned;
+  if (fam === 4) {
+    return cleaned;
+  }
+  return 'unknown';
+}
+
+function clientIp(req) {
+  if (shouldTrustProxyHeaders(req)) {
+    const xff = String(req.headers['x-forwarded-for'] || '');
+    const hops = xff
+      .split(',')
+      .map(s => s.trim().replace(/^::ffff:/i, '').split('%')[0])
+      .filter(s => isIP(s) !== 0);
+    if (hops.length > 0) {
+      for (let i = hops.length - 1; i >= 0; i--) {
+        if (!isTrustedProxyPeer(hops[i])) {
+          return normalizeRateLimitIp(hops[i]);
+        }
+      }
+      return normalizeRateLimitIp(hops[hops.length - 1]);
+    }
+  }
+  return normalizeRateLimitIp(req.socket?.remoteAddress);
 }
 
 function isRateLimited(ip, limit = 30) {
@@ -2461,9 +2675,14 @@ const processMcpJsonRpc = createMcpRpcProcessor({
 });
 
 // --- OAuth 2.1 Helpers ---
+const OAUTH_ALLOWED_SCOPES = new Set(['read', 'ingest']);
+const PKCE_S256_CHALLENGE_RE = /^[A-Za-z0-9_-]{43}$/;
+const PKCE_VERIFIER_RE = /^[A-Za-z0-9._~-]{43,128}$/;
+
 function isAllowedRedirectUri(uriStr) {
   let u;
   try { u = new URL(uriStr); } catch { return false; }
+  if (u.hash || u.username || u.password) return false;
   const proto = u.protocol.toLowerCase();
   if (['javascript:', 'data:', 'vbscript:', 'file:', 'blob:'].includes(proto)) return false;
   if (proto === 'https:') return Boolean(u.hostname);
@@ -2480,6 +2699,7 @@ function redirectUriMatches(registeredList, candidate) {
   // RFC 8252 Section 7.3: loopback redirect URIs may vary port number
   let cand;
   try { cand = new URL(candidate); } catch { return false; }
+  if (cand.hash || cand.username || cand.password) return false;
   const isLoopback = cand.protocol === 'http:' && ['localhost', '127.0.0.1', '[::1]'].includes(cand.hostname.toLowerCase());
   if (!isLoopback) return false;
   return registeredList.some(reg => {
@@ -2497,11 +2717,69 @@ function deriveSubmittedBy(clientName) {
   return cleaned || 'agent';
 }
 
-function parseScopes(raw) {
-  const items = Array.isArray(raw) ? raw : String(raw || '').split(/[\s,]+/);
-  const allowed = new Set(['read', 'ingest']);
-  const out = [...new Set(items.map(s => String(s).trim().toLowerCase()).filter(s => allowed.has(s)))];
-  return out.length ? out : ['read', 'ingest'];
+function parseRequestedOAuthScopes(raw) {
+  if (raw === undefined || raw === null) {
+    return { ok: true, scopes: ['read', 'ingest'] };
+  }
+  const joined = Array.isArray(raw) ? raw.join(' ') : String(raw);
+  const trimmed = joined.trim();
+  if (!trimmed) {
+    return { ok: false, error: 'invalid_scope', description: 'Requested scope must not be empty' };
+  }
+  const tokens = trimmed.split(/[\s,]+/).map(s => s.trim().toLowerCase()).filter(Boolean);
+  if (tokens.length === 0 || tokens.some(t => !OAUTH_ALLOWED_SCOPES.has(t))) {
+    return { ok: false, error: 'invalid_scope', description: 'Unsupported scope; supported scopes are read and ingest' };
+  }
+  return { ok: true, scopes: [...new Set(tokens)] };
+}
+
+function parseApprovedOAuthScopes(rawApproved, requestedScopes) {
+  if (rawApproved === undefined || rawApproved === null) {
+    return { ok: false, reason: 'empty' };
+  }
+  const list = Array.isArray(rawApproved) ? rawApproved : [rawApproved];
+  const tokens = list
+    .flatMap(v => String(v).split(/[\s,]+/))
+    .map(s => s.trim().toLowerCase())
+    .filter(Boolean);
+  if (tokens.length === 0) {
+    return { ok: false, reason: 'empty' };
+  }
+  const allowedByRequest = new Set(requestedScopes);
+  if (tokens.some(t => !OAUTH_ALLOWED_SCOPES.has(t) || !allowedByRequest.has(t))) {
+    return { ok: false, reason: 'exceeds_requested' };
+  }
+  return { ok: true, scopes: [...new Set(tokens)] };
+}
+
+function parseStoredOAuthScopesStrict(rawJson) {
+  const arr = parseJsonSafe(rawJson, null);
+  if (!Array.isArray(arr) || arr.length === 0) return null;
+  const normalized = [...new Set(arr.map(v => String(v || '').trim().toLowerCase()).filter(Boolean))];
+  if (normalized.length === 0 || normalized.some(s => !OAUTH_ALLOWED_SCOPES.has(s))) return null;
+  return normalized;
+}
+
+function signOAuthAuthRequest(fields) {
+  const canonical = JSON.stringify([
+    fields.clientId,
+    fields.redirectUri,
+    fields.responseType,
+    fields.state,
+    fields.codeChallenge,
+    fields.codeChallengeMethod,
+    fields.requestedScopes.join(' '),
+    fields.resource,
+  ]);
+  return createHmac('sha256', CSRF_SECRET).update(canonical).digest('base64url');
+}
+
+function verifyOAuthAuthRequestSig(sig, fields) {
+  if (!sig || typeof sig !== 'string') return false;
+  const expected = signOAuthAuthRequest(fields);
+  const a = Buffer.from(sig);
+  const b = Buffer.from(expected);
+  return a.length === b.length && timingSafeEqual(a, b);
 }
 
 function appendQuery(uriStr, params) {
@@ -2514,22 +2792,60 @@ function appendQuery(uriStr, params) {
 
 function extractClientAuth(req, body) {
   const auth = String(req.headers.authorization || '');
-  if (auth.startsWith('Basic ')) {
+  const hasBasic = auth.startsWith('Basic ');
+  const hasBodySecret = body.client_secret !== undefined && body.client_secret !== '';
+  if (hasBasic && hasBodySecret) {
+    return { conflict: true, methodUsed: 'conflict', clientId: '', clientSecret: '' };
+  }
+  if (hasBasic) {
     try {
-      const decoded = Buffer.from(auth.slice(6).trim(), 'base64').toString('utf8');
+      const b64 = auth.slice(6).trim();
+      if (!b64 || !/^[A-Za-z0-9+/=]+$/.test(b64)) {
+        return { malformedBasic: true, methodUsed: 'client_secret_basic', clientId: '', clientSecret: '' };
+      }
+      const decoded = Buffer.from(b64, 'base64').toString('utf8');
       const idx = decoded.indexOf(':');
       if (idx >= 0) {
+        const basicClientId = decodeURIComponent(decoded.slice(0, idx));
+        const bodyClientId = String(body.client_id || '').trim();
+        if (bodyClientId && bodyClientId !== basicClientId) {
+          return { conflict: true, methodUsed: 'conflict', clientId: '', clientSecret: '' };
+        }
         return {
-          clientId: decodeURIComponent(decoded.slice(0, idx)),
+          methodUsed: 'client_secret_basic',
+          clientId: basicClientId,
           clientSecret: decodeURIComponent(decoded.slice(idx + 1)),
         };
       }
     } catch {}
+    return { malformedBasic: true, methodUsed: 'client_secret_basic', clientId: '', clientSecret: '' };
   }
   return {
+    methodUsed: hasBodySecret ? 'client_secret_post' : 'none',
     clientId: String(body.client_id || '').trim(),
-    clientSecret: typeof body.client_secret === 'string' ? body.client_secret : '',
+    clientSecret: hasBodySecret ? String(body.client_secret) : '',
   };
+}
+
+function verifyRegisteredOAuthClient(cid, authInfo) {
+  if (!cid || authInfo?.conflict || authInfo?.malformedBasic) return null;
+  const client = stmt('SELECT * FROM oauth_clients WHERE client_id = ?').get(cid);
+  if (!client) return null;
+  if (authInfo.clientId && authInfo.clientId !== client.client_id) return null;
+
+  if (client.token_endpoint_auth_method === 'none') {
+    if (client.client_secret_hash || authInfo.methodUsed !== 'none' || authInfo.clientSecret) {
+      return null;
+    }
+    return client;
+  }
+
+  if (authInfo.methodUsed !== client.token_endpoint_auth_method) return null;
+  if (!client.client_secret_hash || !authInfo.clientSecret) return null;
+  const cand = Buffer.from(sha256(authInfo.clientSecret), 'hex');
+  const stored = Buffer.from(String(client.client_secret_hash), 'hex');
+  if (cand.length !== stored.length || !timingSafeEqual(cand, stored)) return null;
+  return client;
 }
 
 // --- OAuth Discovery, DCR, Consent, Token, Remote MCP & Web Console Handlers ---
@@ -2668,12 +2984,11 @@ async function handleOAuthAndMcp(req, res, url, rawPath, method) {
     const params = method === 'GET' ? Object.fromEntries(url.searchParams.entries()) : await readFormOrJSON(req, 32 * 1024);
     const clientId = String(params.client_id || '').trim();
     const redirectUri = String(params.redirect_uri || '').trim();
-    const responseType = String(params.response_type || 'code').trim();
+    const responseType = String(params.response_type || '').trim();
     const state = String(params.state || '');
     const codeChallenge = String(params.code_challenge || '').trim();
-    const codeChallengeMethod = String(params.code_challenge_method || 'S256').trim();
+    const codeChallengeMethod = String(params.code_challenge_method || '').trim();
     const resource = String(params.resource || '').trim();
-    const requestedScopes = parseScopes(params.scope);
 
     const client = clientId ? stmt('SELECT * FROM oauth_clients WHERE client_id = ?').get(clientId) : null;
     if (!client) {
@@ -2689,10 +3004,40 @@ async function handleOAuthAndMcp(req, res, url, rawPath, method) {
       redirect(res, appendQuery(redirectUri, { error: 'unsupported_response_type', state }));
       return true;
     }
-    if (!codeChallenge || codeChallenge.length < 32 || codeChallengeMethod !== 'S256') {
-      redirect(res, appendQuery(redirectUri, { error: 'invalid_request', error_description: 'PKCE S256 required', state }));
+    if (!PKCE_S256_CHALLENGE_RE.test(codeChallenge) || codeChallengeMethod !== 'S256') {
+      redirect(res, appendQuery(redirectUri, { error: 'invalid_request', error_description: 'PKCE S256 (43-char base64url challenge) required', state }));
       return true;
     }
+
+    const rawRequestedScope = method === 'GET'
+      ? params.scope
+      : (params.requested_scope !== undefined ? params.requested_scope : params.scope);
+    const parsedRequested = parseRequestedOAuthScopes(rawRequestedScope);
+    if (!parsedRequested.ok) {
+      redirect(res, appendQuery(redirectUri, {
+        error: parsedRequested.error,
+        error_description: parsedRequested.description,
+        state,
+      }));
+      return true;
+    }
+    const requestedScopes = parsedRequested.scopes;
+
+    const sigFields = {
+      clientId,
+      redirectUri,
+      responseType,
+      state,
+      codeChallenge,
+      codeChallengeMethod,
+      requestedScopes,
+      resource,
+    };
+    if (method === 'POST' && !verifyOAuthAuthRequestSig(params.auth_req_sig, sigFields)) {
+      html(res, 403, renderErrorPage({ title: '授权请求校验失败', message: '授权上下文签名无效或已被篡改，请返回客户端重新发起授权。' }));
+      return true;
+    }
+    const authReqSig = signOAuthAuthRequest(sigFields);
 
     const oauthHidden = {
       client_id: clientId,
@@ -2701,20 +3046,28 @@ async function handleOAuthAndMcp(req, res, url, rawPath, method) {
       state,
       code_challenge: codeChallenge,
       code_challenge_method: codeChallengeMethod,
-      scope: requestedScopes.join(' '),
+      requested_scope: requestedScopes.join(' '),
+      auth_req_sig: authReqSig,
       resource,
     };
+
+    let redirectHost = redirectUri;
+    try {
+      const u = new URL(redirectUri);
+      redirectHost = `${u.protocol}//${u.host}${u.pathname}`;
+    } catch {}
 
     let session = getWebSession(req);
     let setCookieHeader = null;
 
     // Handle inline setup/login submission on /read/oauth/authorize
     if (method === 'POST' && (params.auth_action === 'login' || params.auth_action === 'setup')) {
+      const needSetupToken = isSetupTokenRequiredFor(req);
       const ownerReady = isOwnerInitialized();
       if (!verifyAnonCsrf(params.csrf_token)) {
         html(res, 403, renderAuthPage({
           initialized: ownerReady,
-          setupTokenRequired: Boolean(setupToken) && !ownerReady,
+          setupTokenRequired: needSetupToken,
           actionPath: '/oauth/authorize',
           hiddenFields: oauthHidden,
           csrfToken: mintAnonCsrf(),
@@ -2731,7 +3084,7 @@ async function handleOAuthAndMcp(req, res, url, rawPath, method) {
           if (password !== String(params.password_confirm || '')) {
             throw httpError(400, '两次输入的密码不一致');
           }
-          user = registerOwnerUser(username, password, params.setup_token, clientIp(req));
+          user = registerOwnerUser(username, password, params.setup_token, clientIp(req), needSetupToken);
         } else {
           user = authenticateOwnerUser(username, password, clientIp(req));
         }
@@ -2742,7 +3095,7 @@ async function handleOAuthAndMcp(req, res, url, rawPath, method) {
         const nowInit = isOwnerInitialized();
         html(res, e?.status || 400, renderAuthPage({
           initialized: nowInit,
-          setupTokenRequired: Boolean(setupToken) && !nowInit,
+          setupTokenRequired: isSetupTokenRequiredFor(req),
           actionPath: '/oauth/authorize',
           hiddenFields: oauthHidden,
           csrfToken: mintAnonCsrf(),
@@ -2758,7 +3111,7 @@ async function handleOAuthAndMcp(req, res, url, rawPath, method) {
       const ownerReady = isOwnerInitialized();
       html(res, 200, renderAuthPage({
         initialized: ownerReady,
-        setupTokenRequired: Boolean(setupToken) && !ownerReady,
+        setupTokenRequired: isSetupTokenRequiredFor(req),
         actionPath: '/oauth/authorize',
         hiddenFields: oauthHidden,
         csrfToken: mintAnonCsrf(),
@@ -2779,7 +3132,25 @@ async function handleOAuthAndMcp(req, res, url, rawPath, method) {
         redirect(res, appendQuery(redirectUri, { error: 'access_denied', error_description: 'User denied access', state }));
         return true;
       }
-      const grantedScopes = parseScopes(params.scope);
+      const approvedCheck = parseApprovedOAuthScopes(params.approved_scope, requestedScopes);
+      if (!approvedCheck.ok) {
+        if (approvedCheck.reason === 'empty') {
+          html(res, 400, renderConsentPage({
+            username: session.username,
+            clientName: client.client_name,
+            redirectHost,
+            requestedScopes,
+            defaultSubmittedBy: String(params.submitted_by || '').trim().slice(0, 40) || deriveSubmittedBy(client.client_name),
+            hiddenFields: oauthHidden,
+            csrfToken: session.csrfToken,
+            error: '请至少勾选一项要授予的权限，或点击「拒绝」取消授权。',
+          }));
+          return true;
+        }
+        html(res, 400, renderErrorPage({ title: '授权范围非法', message: '批准的权限超出了客户端申请的范围，已拒绝授权。' }));
+        return true;
+      }
+      const grantedScopes = approvedCheck.scopes;
       const submittedBy = String(params.submitted_by || '').trim().slice(0, 40) || deriveSubmittedBy(client.client_name);
       const rawCode = randomToken('ar_code_', 24);
       const now = Date.now();
@@ -2799,13 +3170,6 @@ async function handleOAuthAndMcp(req, res, url, rawPath, method) {
     }
 
     // Render Consent Page
-    let redirectHost = redirectUri;
-    try {
-      const u = new URL(redirectUri);
-      redirectHost = `${u.protocol}//${u.host}${u.pathname}`;
-    } catch {}
-    const consentHidden = { ...oauthHidden };
-    delete consentHidden.scope;
     const headers = setCookieHeader ? { 'set-cookie': setCookieHeader } : {};
     html(res, 200, renderConsentPage({
       username: session.username,
@@ -2813,7 +3177,7 @@ async function handleOAuthAndMcp(req, res, url, rawPath, method) {
       redirectHost,
       requestedScopes,
       defaultSubmittedBy: deriveSubmittedBy(client.client_name),
-      hiddenFields: consentHidden,
+      hiddenFields: oauthHidden,
       csrfToken: session.csrfToken,
     }), headers);
     return true;
@@ -2828,25 +3192,36 @@ async function handleOAuthAndMcp(req, res, url, rawPath, method) {
     }
     const body = await readFormOrJSON(req, 64 * 1024);
     const grantType = String(body.grant_type || '').trim();
-    const { clientId, clientSecret } = extractClientAuth(req, body);
+    const authInfo = extractClientAuth(req, body);
+    if (authInfo.conflict) {
+      json(res, 400, { error: 'invalid_request', error_description: 'Multiple or conflicting client authentication parameters' }, corsHeaders());
+      return true;
+    }
+    if (authInfo.malformedBasic) {
+      recordAuthFailure(ip);
+      json(
+        res,
+        401,
+        { error: 'invalid_client', error_description: 'Malformed HTTP Basic authentication header' },
+        corsHeaders({ 'www-authenticate': 'Basic realm="Any Read OAuth"' }),
+      );
+      return true;
+    }
 
-    const verifyClient = cid => {
-      const client = cid ? stmt('SELECT * FROM oauth_clients WHERE client_id = ?').get(cid) : null;
-      if (!client) return null;
-      if (client.token_endpoint_auth_method !== 'none' && client.client_secret_hash) {
-        const a = Buffer.from(sha256(clientSecret));
-        const b = Buffer.from(client.client_secret_hash);
-        if (a.length !== b.length || !timingSafeEqual(a, b)) return null;
-      }
-      return client;
+    const sendInvalidClient = expectedMethod => {
+      recordAuthFailure(ip);
+      const extra = expectedMethod === 'client_secret_basic' || authInfo.methodUsed === 'client_secret_basic'
+        ? { 'www-authenticate': 'Basic realm="Any Read OAuth"' }
+        : {};
+      json(res, 401, { error: 'invalid_client', error_description: 'Client authentication failed' }, corsHeaders(extra));
     };
 
     if (grantType === 'authorization_code') {
       const code = String(body.code || '').trim();
       const redirectUri = String(body.redirect_uri || '').trim();
       const codeVerifier = String(body.code_verifier || '').trim();
-      if (!code || !codeVerifier) {
-        json(res, 400, { error: 'invalid_request', error_description: 'Missing code or code_verifier' }, corsHeaders());
+      if (!code || !redirectUri || !PKCE_VERIFIER_RE.test(codeVerifier)) {
+        json(res, 400, { error: 'invalid_request', error_description: 'Missing or invalid code, redirect_uri, or PKCE code_verifier' }, corsHeaders());
         return true;
       }
 
@@ -2858,19 +3233,19 @@ async function handleOAuthAndMcp(req, res, url, rawPath, method) {
         return true;
       }
 
-      const effectiveClientId = clientId || row.client_id;
+      const effectiveClientId = authInfo.clientId || row.client_id;
       if (effectiveClientId !== row.client_id) {
         recordAuthFailure(ip);
         json(res, 400, { error: 'invalid_grant', error_description: 'client_id mismatch' }, corsHeaders());
         return true;
       }
-      const client = verifyClient(effectiveClientId);
+      const clientRow = stmt('SELECT token_endpoint_auth_method FROM oauth_clients WHERE client_id = ?').get(effectiveClientId);
+      const client = verifyRegisteredOAuthClient(effectiveClientId, authInfo);
       if (!client) {
-        recordAuthFailure(ip);
-        json(res, 401, { error: 'invalid_client', error_description: 'Client authentication failed' }, corsHeaders());
+        sendInvalidClient(clientRow?.token_endpoint_auth_method);
         return true;
       }
-      if (redirectUri && redirectUri !== row.redirect_uri) {
+      if (redirectUri !== row.redirect_uri) {
         recordAuthFailure(ip);
         json(res, 400, { error: 'invalid_grant', error_description: 'redirect_uri mismatch' }, corsHeaders());
         return true;
@@ -2886,6 +3261,12 @@ async function handleOAuthAndMcp(req, res, url, rawPath, method) {
         return true;
       }
 
+      const scopes = parseStoredOAuthScopesStrict(row.scopes_json);
+      if (!scopes) {
+        json(res, 400, { error: 'invalid_grant', error_description: 'Stored authorization scopes invalid' }, corsHeaders());
+        return true;
+      }
+
       // Atomically consume single-use code
       const now = Date.now();
       const consumed = stmt('UPDATE oauth_codes SET used_at = ? WHERE code_hash = ? AND used_at IS NULL').run(now, codeHash);
@@ -2894,7 +3275,6 @@ async function handleOAuthAndMcp(req, res, url, rawPath, method) {
         return true;
       }
 
-      const scopes = parseJsonSafe(row.scopes_json, ['read', 'ingest']);
       const access = issueAccessToken({
         kind: 'oauth_agent',
         label: client.client_name,
@@ -2939,11 +3319,27 @@ async function handleOAuthAndMcp(req, res, url, rawPath, method) {
         json(res, 400, { error: 'invalid_grant', error_description: 'Refresh token invalid or expired' }, corsHeaders());
         return true;
       }
-      const effectiveClientId = clientId || rt.client_id;
-      if (effectiveClientId !== rt.client_id || !verifyClient(effectiveClientId)) {
-        recordAuthFailure(ip);
-        json(res, 401, { error: 'invalid_client', error_description: 'Client authentication failed' }, corsHeaders());
+      const effectiveClientId = authInfo.clientId || rt.client_id;
+      const clientRow = stmt('SELECT token_endpoint_auth_method FROM oauth_clients WHERE client_id = ?').get(rt.client_id);
+      if (effectiveClientId !== rt.client_id || !verifyRegisteredOAuthClient(rt.client_id, authInfo)) {
+        sendInvalidClient(clientRow?.token_endpoint_auth_method);
         return true;
+      }
+
+      const grantedScopes = parseStoredOAuthScopesStrict(rt.scopes_json);
+      if (!grantedScopes) {
+        json(res, 400, { error: 'invalid_grant', error_description: 'Refresh token scopes invalid' }, corsHeaders());
+        return true;
+      }
+
+      let effectiveScopes = grantedScopes;
+      if (body.scope !== undefined) {
+        const downscopeCheck = parseRequestedOAuthScopes(body.scope);
+        if (!downscopeCheck.ok || downscopeCheck.scopes.some(s => !grantedScopes.includes(s))) {
+          json(res, 400, { error: 'invalid_scope', error_description: 'Requested scope exceeds originally granted scope' }, corsHeaders());
+          return true;
+        }
+        effectiveScopes = downscopeCheck.scopes;
       }
 
       const now = Date.now();
@@ -2956,11 +3352,10 @@ async function handleOAuthAndMcp(req, res, url, rawPath, method) {
         stmt('UPDATE access_tokens SET revoked_at = ? WHERE id = ? AND revoked_at IS NULL').run(now, rt.access_token_id);
       }
 
-      const scopes = parseJsonSafe(rt.scopes_json, ['read', 'ingest']);
       const access = issueAccessToken({
         kind: 'oauth_agent',
         label: rt.label,
-        scopes,
+        scopes: effectiveScopes,
         defaultSubmittedBy: rt.default_submitted_by,
         clientId: rt.client_id,
         userId: rt.user_id,
@@ -2974,7 +3369,7 @@ async function handleOAuthAndMcp(req, res, url, rawPath, method) {
         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
       `).run(
         randomUUID(), sha256(nextRefresh), access.id, rt.client_id, rt.user_id, rt.label,
-        JSON.stringify(scopes), rt.default_submitted_by, now, now + OAUTH_REFRESH_TTL_MS,
+        JSON.stringify(effectiveScopes), rt.default_submitted_by, now, now + OAUTH_REFRESH_TTL_MS,
       );
 
       json(res, 200, {
@@ -2982,7 +3377,7 @@ async function handleOAuthAndMcp(req, res, url, rawPath, method) {
         token_type: 'Bearer',
         expires_in: OAUTH_ACCESS_TTL_SEC,
         refresh_token: nextRefresh,
-        scope: scopes.join(' '),
+        scope: effectiveScopes.join(' '),
       }, corsHeaders());
       return true;
     }
@@ -2994,16 +3389,47 @@ async function handleOAuthAndMcp(req, res, url, rawPath, method) {
   // 6. RFC 7009 Token Revocation
   if (method === 'POST' && path === '/oauth/revoke') {
     const body = await readFormOrJSON(req, 16 * 1024);
+    const authInfo = extractClientAuth(req, body);
+    if (authInfo.conflict) {
+      json(res, 400, { error: 'invalid_request', error_description: 'Multiple client authentication parameters' }, corsHeaders());
+      return true;
+    }
+    if (authInfo.malformedBasic) {
+      json(
+        res,
+        401,
+        { error: 'invalid_client', error_description: 'Malformed HTTP Basic authentication header' },
+        corsHeaders({ 'www-authenticate': 'Basic realm="Any Read OAuth"' }),
+      );
+      return true;
+    }
     const token = String(body.token || '').trim();
     if (token) {
       const h = sha256(token);
       const now = Date.now();
-      const at = stmt('SELECT id FROM access_tokens WHERE token_hash = ?').get(h);
+      const at = stmt('SELECT id, client_id FROM access_tokens WHERE token_hash = ?').get(h);
+      const rt = stmt('SELECT id, access_token_id, client_id FROM oauth_refresh_tokens WHERE token_hash = ?').get(h);
+      const ownerClientId = at?.client_id || rt?.client_id || null;
+      if (ownerClientId) {
+        const clientRow = stmt('SELECT token_endpoint_auth_method FROM oauth_clients WHERE client_id = ?').get(ownerClientId);
+        if (clientRow && clientRow.token_endpoint_auth_method !== 'none') {
+          if (!verifyRegisteredOAuthClient(ownerClientId, authInfo)) {
+            const extra = clientRow.token_endpoint_auth_method === 'client_secret_basic'
+              ? { 'www-authenticate': 'Basic realm="Any Read OAuth"' }
+              : {};
+            json(res, 401, { error: 'invalid_client', error_description: 'Client authentication failed' }, corsHeaders(extra));
+            return true;
+          }
+        } else if (authInfo.clientId && authInfo.clientId !== ownerClientId) {
+          res.writeHead(200, corsHeaders({ 'cache-control': 'no-store' }));
+          res.end();
+          return true;
+        }
+      }
       if (at) {
         stmt('UPDATE access_tokens SET revoked_at = ? WHERE id = ? AND revoked_at IS NULL').run(now, at.id);
         stmt('UPDATE oauth_refresh_tokens SET revoked_at = ? WHERE access_token_id = ? AND revoked_at IS NULL').run(now, at.id);
       }
-      const rt = stmt('SELECT id, access_token_id FROM oauth_refresh_tokens WHERE token_hash = ?').get(h);
       if (rt) {
         stmt('UPDATE oauth_refresh_tokens SET revoked_at = ? WHERE id = ? AND revoked_at IS NULL').run(now, rt.id);
         if (rt.access_token_id) {
@@ -3084,11 +3510,12 @@ async function handleOAuthAndMcp(req, res, url, rawPath, method) {
       const body = await readFormOrJSON(req, 16 * 1024);
       const resetArmed = isOwnerPasswordResetArmed();
       const ownerReady = isOwnerInitialized();
+      const needSetupToken = isSetupTokenRequiredFor(req);
       if (!verifyAnonCsrf(body.csrf_token)) {
         html(res, 403, renderAuthPage({
           initialized: ownerReady,
           isReset: resetArmed,
-          setupTokenRequired: Boolean(setupToken) && !ownerReady,
+          setupTokenRequired: needSetupToken,
           actionPath: '/console/auth',
           csrfToken: mintAnonCsrf(),
           error: '页面已过期，请重试。',
@@ -3102,11 +3529,11 @@ async function handleOAuthAndMcp(req, res, url, rawPath, method) {
         let targetUrl = '/console';
         if (body.auth_action === 'setup') {
           if (password !== String(body.password_confirm || '')) throw httpError(400, '两次输入的密码不一致');
-          user = registerOwnerUser(username, password, body.setup_token, clientIp(req));
+          user = registerOwnerUser(username, password, body.setup_token, clientIp(req), needSetupToken);
         } else if (body.auth_action === 'reset') {
           if (password !== String(body.password_confirm || '')) throw httpError(400, '两次输入的新密码不一致');
-          user = resetArmedOwnerPassword(username, password, clientIp(req));
-          targetUrl = '/console?msg=' + encodeURIComponent('主账号密码已更新，单次重设入口已自动锁定');
+          user = resetArmedOwnerPassword(username, password, body.reset_token, clientIp(req));
+          targetUrl = '/console?msg=' + encodeURIComponent('主账号密码已更新，所有旧设备登录会话已吊销');
         } else {
           user = authenticateOwnerUser(username, password, clientIp(req));
         }
@@ -3118,7 +3545,7 @@ async function handleOAuthAndMcp(req, res, url, rawPath, method) {
         html(res, e?.status || 400, renderAuthPage({
           initialized: nowInit,
           isReset: isOwnerPasswordResetArmed(),
-          setupTokenRequired: Boolean(setupToken) && !nowInit,
+          setupTokenRequired: isSetupTokenRequiredFor(req),
           actionPath: '/console/auth',
           csrfToken: mintAnonCsrf(),
           error: e?.message || '认证失败',
@@ -3134,11 +3561,11 @@ async function handleOAuthAndMcp(req, res, url, rawPath, method) {
       html(res, 200, renderAuthPage({
         initialized: ownerReady,
         isReset: resetArmed,
-        setupTokenRequired: Boolean(setupToken) && !ownerReady,
+        setupTokenRequired: isSetupTokenRequiredFor(req),
         actionPath: '/console/auth',
         csrfToken: mintAnonCsrf(),
         subtitle: resetArmed
-          ? '单次密码重设模式已开启（提交一次后立即自动锁定，不会断开已有 Agent 授权）。'
+          ? '单次密码重设模式已开启（需输入 CLI 输出的一次性重设凭证，成功后立即锁定并吊销所有旧设备登录会话）。'
           : '登录后可查看 Remote MCP 接入地址，管理或吊销已授权的 Agent 与客户端设备。',
       }));
       return true;
@@ -3296,7 +3723,7 @@ async function handleRequest(req, res) {
     return json(res, 200, {
       ok: true,
       initialized,
-      setup_token_required: Boolean(setupToken) && !initialized,
+      setup_token_required: isSetupTokenRequiredFor(req),
       remote_mcp_url: `${origin}/mcp`,
       console_url: `${origin}/console`,
     });
@@ -3307,7 +3734,7 @@ async function handleRequest(req, res) {
     const username = normalizeUsername(body.username);
     const password = String(body.password || '');
     const deviceLabel = String(body.device_name || 'Any Read App').trim().slice(0, 60) || 'Any Read App';
-    const user = registerOwnerUser(username, password, body.setup_token, clientIp(req));
+    const user = registerOwnerUser(username, password, body.setup_token, clientIp(req), isSetupTokenRequiredFor(req));
     const session = issueAccessToken({
       kind: 'app_session',
       label: deviceLabel,
@@ -4213,6 +4640,12 @@ server.requestTimeout = 300_000;
 server.keepAliveTimeout = 5_000;
 
 server.listen(port, host, () => {
+  if (startupBootstrapSetupToken) {
+    process.stdout.write(
+      `[anyread-server] First-boot setup token (required for non-loopback / Docker / reverse-proxy setup): ${startupBootstrapSetupToken}\n`,
+    );
+    startupBootstrapSetupToken = '';
+  }
   process.stdout.write(`[anyread-server] listening on http://${host}:${port}${prefix} (mcp=/read/mcp, db=${file})\n`);
 });
 

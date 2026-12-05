@@ -1,8 +1,10 @@
 {
   "component": "AnyDiagnostics",
   "version": "1.0.0",
+  "license": "MIT",
   "files": {
     ".gitignore": "a93f37bf5bfe297a6aa4ff5d3aa09a4841a6692fa2a5e9ed3849439446ac4b64",
+    "LICENSE": "28b93898be78a818584e461525b50e6422f89a06e855aea3e19a052540ca1854",
     "Package.swift": "ba27dfb4e3f335020c547ebf488b30429b2070afa5d748608fbfc13cf4d40acd",
     "Sources/AnyDiagnostics/Diagnostics.swift": "c40377902339f422b7f43fe2b4f45dbc7ebc9741baa1145b90139b1b75b717eb",
     "Sources/AnyDiagnostics/Lifecycle.swift": "4fff065911c4597a16f453f61958028011739cfe35cea5c1343df15c88a1b277",

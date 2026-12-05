@@ -39,7 +39,14 @@ public struct AnyReadTimelineEntry: TimelineEntry {
 }
 
 public struct AnyReadTimelineProvider: TimelineProvider {
-    private static let appGroupId = "group.app.anyread.ios"
+    private static let appGroupId: String = {
+        let bid = Bundle.main.bundleIdentifier?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        if bid.hasSuffix(".widget") {
+            let host = String(bid.dropLast(".widget".count))
+            if !host.isEmpty { return "group.\(host)" }
+        }
+        return "group.app.anyread.ios"
+    }()
     private static let fileName = "widget_snapshot.json"
 
     public init() {}
@@ -147,6 +154,7 @@ private struct AnyReadWidgetEntryView: View {
             }
         }
         .widgetURL(deepLinkURL)
+        .compatibleWidgetContainerBackground(isDark: colorScheme == .dark, family: family)
     }
 
     private var homeSmallView: some View {
@@ -197,7 +205,6 @@ private struct AnyReadWidgetEntryView: View {
         }
         .padding(14)
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .leading)
-        .background(isDark ? Color.black : Color.white)
     }
 
     private var homeMediumView: some View {
@@ -254,7 +261,6 @@ private struct AnyReadWidgetEntryView: View {
         }
         .padding(15)
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .leading)
-        .background(isDark ? Color.black : Color.white)
     }
 
     @available(iOS 16.0, *)
@@ -321,5 +327,35 @@ public struct AnyReadWidgetBundle: Widget {
         .configurationDisplayName("Any Read 记忆卡")
         .description("极简黑白生词与 FSRS 今日到期提醒，轻触直达复习。")
         .supportedFamilies(supportedFamilies)
+        .compatibleContentMarginsDisabled()
+    }
+}
+
+private extension View {
+    @ViewBuilder
+    func compatibleWidgetContainerBackground(isDark: Bool, family: WidgetFamily) -> some View {
+        let surface = isDark ? Color.black : Color.white
+        if #available(iOS 17.0, *) {
+            if family == .accessoryCircular || family == .accessoryRectangular {
+                self.containerBackground(.clear, for: .widget)
+            } else {
+                self.containerBackground(surface, for: .widget)
+            }
+        } else {
+            if #available(iOS 16.0, *), (family == .accessoryCircular || family == .accessoryRectangular) {
+                self
+            } else {
+                self.background(surface)
+            }
+        }
+    }
+}
+
+private extension WidgetConfiguration {
+    func compatibleContentMarginsDisabled() -> some WidgetConfiguration {
+        if #available(iOS 17.0, *) {
+            return self.contentMarginsDisabled()
+        }
+        return self
     }
 }
