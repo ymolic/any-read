@@ -78,6 +78,7 @@ git clone https://github.com/ymolic/any-read.git
 cd any-read
 
 # 默认监听 127.0.0.1:9620，数据持久化在命名卷 anyread-data
+# 可选：通过 READ_TRUSTED_PROXIES=127.0.0.1,172.16.0.0/12 限定可信反向代理 IP 或 CIDR 网段
 READ_PUBLIC_ORIGIN=https://read.example.com READ_TRUST_PROXY=1 docker compose up -d
 
 curl http://127.0.0.1:9620/read/v1/health
@@ -124,12 +125,14 @@ cd ios && xcodegen generate
 open AnyRead.xcodeproj
 ```
 
-在 Xcode 中选中 **`AnyRead`** Target → **Signing & Capabilities**，改为你自己的 Apple **Team** 与 **Bundle Identifier**（默认 `app.anyread.ios`）即可编译运行。
+在 Xcode 中为 **`AnyRead`** 与 **`AnyReadWidgetExtension`** 配置你的 Apple **Team**。真机自定义签名与桌面小组件数据共享已通过 `ios/AnyRead.entitlements` 与 `ios/WidgetExtension/AnyReadWidget.entitlements` 统一参数化：只需在 `ios/project.yml` 或 `xcodebuild` 参数中指定 `ANYREAD_BUNDLE_ID_BASE=com.yourname.anyread`（自动联动主包、`.widget` 扩展及 `ANYREAD_APP_GROUP_ID=group.com.yourname.anyread`），并在 Apple Developer 后台为两个 App ID 勾选同名 App Group 即可。
 
 ### Linux / WSL / macOS 命令行（通过 `xtool`）
 
 ```bash
 cd ios
+# 可选：修改 ios/xtool.yml 中的 bundleID（Keychain 与本地存储自动跟随运行时 Bundle ID；
+# xtool 仅打包主应用以兼容免费个人签名与无显式 App Group 的通配符描述文件）
 xtool dev build -c release
 python3 ../scripts/package-ipa.py
 ```

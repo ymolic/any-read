@@ -422,6 +422,12 @@ public struct SpeechAudioSettingsView: View {
 
     private var cloudMcpStatusLabel: String {
         guard store.hasServerToken else { return "未登录账号" }
+        if !store.isCurrentOriginSpeechSyncAuthorized {
+            if let caps = store.serverSpeechCapabilities, (caps.groqConfigured || caps.deepgramConfigured) {
+                return "云端已配（未授权本机自动覆盖）"
+            }
+            return "未授权当前服务端"
+        }
         guard let caps = store.serverSpeechCapabilities else { return "待检测" }
         if caps.groqConfigured && caps.deepgramConfigured {
             return "已同步就绪"
@@ -430,6 +436,21 @@ public struct SpeechAudioSettingsView: View {
             return "部分就绪"
         }
         return "尚未配置"
+    }
+
+    private var currentOriginSyncBinding: Binding<Bool> {
+        Binding(
+            get: { store.isCurrentOriginSpeechSyncAuthorized },
+            set: { enabled in
+                AppHaptics.selection()
+                store.setSpeechSyncAuthorizedForCurrentOrigin(enabled)
+                if enabled {
+                    syncSpeechToCloudNow()
+                } else {
+                    cloudSpeechStatusText = "已关闭向当前服务端自动同步语音密钥"
+                }
+            }
+        )
     }
 
     private var cloudMcpSyncSection: some View {
@@ -443,6 +464,14 @@ public struct SpeechAudioSettingsView: View {
                 )
 
                 if store.hasServerToken {
+                    UnifiedRowDivider(leadingInset: 16)
+                    UnifiedToggleRow(
+                        icon: "lock.shield",
+                        title: "允许同步密钥至当前服务端",
+                        isOn: currentOriginSyncBinding,
+                        accessibilityId: "settings.speech.originSyncConsentToggle"
+                    )
+
                     UnifiedRowDivider()
                     Button {
                         AppTheme.hideKeyboard()
@@ -450,7 +479,7 @@ public struct SpeechAudioSettingsView: View {
                     } label: {
                         UnifiedActionRow(
                             icon: "arrow.triangle.2.circlepath",
-                            title: "立即同步密钥至云端 MCP",
+                            title: store.isCurrentOriginSpeechSyncAuthorized ? "立即同步密钥至云端 MCP" : "授权并同步密钥至当前服务端",
                             isLoading: isSyncingCloudSpeech
                         )
                     }
@@ -471,7 +500,7 @@ public struct SpeechAudioSettingsView: View {
                 }
             }
 
-            Text("保存后自动以 AES-256-GCM 单向同步至你的个人服务端（Agent 无法读取密钥），让 AI 直接处理不进相册的视频链接抽轨对齐与拟真新轨合成。")
+            Text("按服务器 Origin 独立管理密钥同步授权：首次登录新服务器默认不会上传 Groq/Deepgram 密钥；显式开启授权后，以 AES-256-GCM 单向同步至该服务端（Agent 无法读取明文）。")
                 .font(.system(size: 12.5))
                 .lineSpacing(3)
                 .foregroundStyle(.secondary)
@@ -530,7 +559,7 @@ public struct SpeechAudioSettingsView: View {
     private func persistNonSecretConfig() {
         store.speechAudioConfig.deepgramVoiceId = SpeechAudioConfig.sanitizedVoiceId(store.speechAudioConfig.deepgramVoiceId)
         store.saveSpeechAudioConfig()
-        if store.hasServerToken {
+        if store.hasServerToken && store.isCurrentOriginSpeechSyncAuthorized {
             Task { await store.syncSpeechConfigToServer() }
         }
     }
@@ -539,7 +568,7 @@ public struct SpeechAudioSettingsView: View {
         isSyncingCloudSpeech = true
         cloudSpeechStatusText = ""
         Task {
-            let ok = await store.syncSpeechConfigToServer()
+            let ok = await store.syncSpeechConfigToServer(authorizeCurrentOrigin: true)
             isSyncingCloudSpeech = false
             if ok {
                 AppHaptics.success()

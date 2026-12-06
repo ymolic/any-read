@@ -1107,7 +1107,7 @@ public struct ReaderView: View {
     private var hasPlayableAudioTrack: Bool {
         article.hasRemoteAudioReference
             || article.resolvedAudioSource != .none
-            || AudioDiskCache.shared.hasCachedAudio(articleId: article.audioCacheKey)
+            || AudioDiskCache.shared.hasCachedAudio(articleId: article.audioCacheKey, origin: store.currentServerOrigin)
     }
 
     private var isTrackActiveForThisArticle: Bool {
@@ -1858,7 +1858,7 @@ public struct ReaderView: View {
                 try? await Task.sleep(nanoseconds: 500_000_000)
                 showToolsSheet = true
             } else if mode == "reader_audio_tools_empty" {
-                AudioDiskCache.shared.removeCachedAudio(articleId: article.audioCacheKey)
+                AudioDiskCache.shared.removeCachedAudio(articleId: article.audioCacheKey, origin: store.currentServerOrigin)
                 article.audioSource = ""
                 article.audioUrl = ""
                 try? await Task.sleep(nanoseconds: 500_000_000)
@@ -1880,7 +1880,7 @@ public struct ReaderView: View {
                     mp3Data.append(contentsOf: silentFrame)
                 }
                 try? mp3Data.write(to: tmp, options: .atomic)
-                _ = try? AudioDiskCache.shared.storeLocalAudioFile(from: tmp, articleId: article.audioCacheKey, preferredExt: "mp3")
+                _ = try? AudioDiskCache.shared.storeLocalAudioFile(from: tmp, articleId: article.audioCacheKey, origin: store.currentServerOrigin, preferredExt: "mp3")
                 try? FileManager.default.removeItem(at: tmp)
                 startAudioTrackPlayback(fromParagraph: 0)
                 if !trackPlayer.isLoopingSentence {

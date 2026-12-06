@@ -128,7 +128,7 @@ public final class AudioDiskCache: @unchecked Sendable {
     public static func safeCacheKey(for articleId: String) -> String {
         let trimmed = articleId.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return "empty_article" }
-        let isCleanASCII = trimmed.count <= 64 && trimmed.unicodeScalars.allSatisfy {
+        let isCleanASCII = trimmed.count <= 96 && trimmed.unicodeScalars.allSatisfy {
             CharacterSet.alphanumerics.contains($0) || $0 == "-" || $0 == "_"
         }
         if isCleanASCII {
@@ -140,6 +140,35 @@ public final class AudioDiskCache: @unchecked Sendable {
             hash &*= 0x100000001b3
         }
         return String(format: "art_%016llx", hash)
+    }
+
+    /// Namespaces an article cache key by canonical server origin (`o_<16-hex>__<key>`) or `local__<key>`
+    /// so identical article IDs on different Any Read servers never share or evict each other's audio files.
+    public static func scopedCacheKey(for articleId: String, origin: String?) -> String {
+        let trimmed = articleId.trimmingCharacters(in: .whitespacesAndNewlines)
+        if origin == nil && (trimmed.hasPrefix("o_") || trimmed.hasPrefix("local__") || trimmed.hasPrefix("u__")),
+           trimmed.contains("__") {
+            return safeCacheKey(for: trimmed)
+        }
+        let baseKey = safeCacheKey(for: trimmed)
+        if trimmed.hasPrefix("local_") {
+            return "local__\(baseKey)"
+        }
+        if let rawOrigin = origin?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !rawOrigin.isEmpty,
+           rawOrigin != ServerOriginGuard.localUnboundBucketKey {
+            let canon = ServerOriginGuard.canonicalOrigin(for: rawOrigin) ?? rawOrigin.lowercased()
+            let ns = String(ServerOriginGuard.originDigestHex(canon).prefix(16))
+            return "o_\(ns)__\(baseKey)"
+        }
+        return "u__\(baseKey)"
+    }
+
+    public static func extractRawArticleCacheKey(fromScopedKey scoped: String) -> String {
+        if let range = scoped.range(of: "__") {
+            return String(scoped[range.upperBound...])
+        }
+        return scoped
     }
 
     /// Pure deterministic LRU planner: returns file names to evict (oldest `lastAccessedAt` first)
@@ -193,12 +222,12 @@ public final class AudioDiskCache: @unchecked Sendable {
         return (false, "m4a")
     }
 
-    public func hasCachedAudio(articleId: String) -> Bool {
-        cachedFileURL(for: articleId, touchAccessDate: false) != nil
+    public func hasCachedAudio(articleId: String, origin: String? = nil) -> Bool {
+        cachedFileURL(for: articleId, origin: origin, touchAccessDate: false) != nil
     }
 
-    public func cachedFileURL(for articleId: String, touchAccessDate: Bool = true) -> URL? {
-        let key = Self.safeCacheKey(for: articleId)
+    public func cachedFileURL(for articleId: String, origin: String? = nil, touchAccessDate: Bool = true) -> URL? {
+        let key = Self.scopedCacheKey(for: articleId, origin: origin)
         ioLock.lock()
         defer { ioLock.unlock() }
 
@@ -221,12 +250,13 @@ public final class AudioDiskCache: @unchecked Sendable {
     public func storeLocalAudioFile(
         from sourceURL: URL,
         articleId: String,
+        origin: String? = nil,
         preferredExt: String = "m4a",
         protectedArticleIds: Set<String> = [],
         traceId: String? = nil
     ) throws -> URL {
         ensureCacheDirectoryReady()
-        let key = Self.safeCacheKey(for: articleId)
+        let key = Self.scopedCacheKey(for: articleId, origin: origin)
         let ext = (preferredExt.lowercased() == "mp3") ? "mp3" : "m4a"
         let otherExt = (ext == "m4a") ? "mp3" : "m4a"
 
@@ -251,7 +281,10 @@ public final class AudioDiskCache: @unchecked Sendable {
         try? FileManager.default.removeItem(at: otherURL)
 
         let byteSize = Int64((try? finalURL.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? 0)
-        var protectedKeys = Set(protectedArticleIds.map(Self.safeCacheKey))
+        var protectedKeys = Set(protectedArticleIds.map { Self.scopedCacheKey(for: $0, origin: origin) })
+        for rawProtected in protectedArticleIds {
+            protectedKeys.insert(Self.scopedCacheKey(for: rawProtected, origin: nil))
+        }
         protectedKeys.insert(key)
         evictIfNeededLocked(protectedKeys: protectedKeys, traceId: traceId)
 
@@ -271,12 +304,15 @@ public final class AudioDiskCache: @unchecked Sendable {
 
     public func downloadAndCacheIfNeeded(
         articleId: String,
+        origin: String? = nil,
         remoteURL: URL,
         bearerToken: String,
         protectedArticleIds: Set<String> = [],
         traceId: String? = nil
     ) async throws -> URL {
-        if let local = cachedFileURL(for: articleId, touchAccessDate: true) {
+        let effectiveOrigin = origin ?? ServerOriginGuard.canonicalOrigin(for: remoteURL.absoluteString)
+        let scopedId = Self.scopedCacheKey(for: articleId, origin: effectiveOrigin)
+        if let local = cachedFileURL(for: scopedId, origin: nil, touchAccessDate: true) {
             AppDiagnostics.logger.log(
                 .debug,
                 module: "speech",
@@ -287,8 +323,8 @@ public final class AudioDiskCache: @unchecked Sendable {
             return local
         }
 
-        return try await downloadActor.runDeduplicated(articleId: articleId) {
-            if let already = self.cachedFileURL(for: articleId, touchAccessDate: true) {
+        return try await downloadActor.runDeduplicated(articleId: scopedId) {
+            if let already = self.cachedFileURL(for: scopedId, origin: nil, touchAccessDate: true) {
                 return already
             }
             let start = AppDiagnostics.nowMonotonic()
@@ -330,7 +366,8 @@ public final class AudioDiskCache: @unchecked Sendable {
 
             let saved = try self.storeLocalAudioFile(
                 from: downloadedTempURL,
-                articleId: articleId,
+                articleId: scopedId,
+                origin: nil,
                 preferredExt: check.preferredExt,
                 protectedArticleIds: protectedArticleIds,
                 traceId: traceId
@@ -352,8 +389,8 @@ public final class AudioDiskCache: @unchecked Sendable {
         }
     }
 
-    public func removeCachedAudio(articleId: String) {
-        let key = Self.safeCacheKey(for: articleId)
+    public func removeCachedAudio(articleId: String, origin: String? = nil) {
+        let key = Self.scopedCacheKey(for: articleId, origin: origin)
         ioLock.lock()
         defer { ioLock.unlock() }
         for ext in ["m4a", "mp3"] {
@@ -362,12 +399,34 @@ public final class AudioDiskCache: @unchecked Sendable {
         }
     }
 
-    public func removeArticleVersions(_ articleId: String) {
-        let key = Self.safeCacheKey(for: articleId)
+    public func removeArticleVersions(_ articleId: String, origin: String? = nil) {
+        let key = Self.scopedCacheKey(for: articleId, origin: origin)
         ioLock.lock()
         defer { ioLock.unlock() }
         for entry in listEntriesLocked() where entry.key == key || entry.key.hasPrefix(key + "_v") {
             try? FileManager.default.removeItem(at: cacheDir.appendingPathComponent(entry.fileName))
+        }
+    }
+
+    /// One-time upgrade helper: attributes pre-namespace flat `.m4a`/`.mp3` files to `origin`
+    /// so existing offline tracks remain available without ever leaking across distinct servers.
+    public func migrateUnscopedLegacyFilesIfNeeded(toOrigin rawOrigin: String?) {
+        ioLock.lock()
+        defer { ioLock.unlock() }
+        for entry in listEntriesLocked() {
+            if entry.key.hasPrefix("o_") || entry.key.hasPrefix("local__") || entry.key.hasPrefix("u__") {
+                continue
+            }
+            let targetKey = Self.scopedCacheKey(for: entry.key, origin: rawOrigin)
+            guard targetKey != entry.key else { continue }
+            let ext = (entry.fileName as NSString).pathExtension
+            let src = cacheDir.appendingPathComponent(entry.fileName)
+            let dst = cacheDir.appendingPathComponent("\(targetKey).\(ext)")
+            if FileManager.default.fileExists(atPath: dst.path) {
+                try? FileManager.default.removeItem(at: src)
+            } else {
+                try? FileManager.default.moveItem(at: src, to: dst)
+            }
         }
     }
 
@@ -381,7 +440,7 @@ public final class AudioDiskCache: @unchecked Sendable {
 
     @discardableResult
     public func clearAll(protectedArticleIds: Set<String> = [], traceId: String? = nil) -> AudioCacheStats {
-        let protectedKeys = Set(protectedArticleIds.map(Self.safeCacheKey))
+        let protectedKeys = Set(protectedArticleIds.map { Self.scopedCacheKey(for: $0, origin: nil) })
         ioLock.lock()
         defer { ioLock.unlock() }
 

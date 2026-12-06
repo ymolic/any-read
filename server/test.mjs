@@ -2451,9 +2451,347 @@ test('remediation regressions: OAuth scope boundaries, confidential client auth,
       }).toString(),
     });
     assert.equal(okRefresh.status, 200);
-    assert.equal((await okRefresh.json()).scope, 'read');
+    const rotatedConf = await okRefresh.json();
+    assert.equal(rotatedConf.scope, 'read');
+
+    // 4. RFC 8707 OAuth `resource` indicator validation & audience enforcement
+    for (const invalidRes of [
+      'https://evil.example/mcp',
+      `${originUrl}/mcp#frag`,
+      `${originUrl}/mcp?foo=bar`,
+      `${originUrl}/console`,
+      'javascript:alert(1)',
+    ]) {
+      const badResAuth = await fetch(`${originUrl}/oauth/authorize?` + new URLSearchParams({
+        response_type: 'code',
+        client_id: pubClient.client_id,
+        redirect_uri: cbUri,
+        code_challenge: challenge,
+        code_challenge_method: 'S256',
+        scope: 'read',
+        resource: invalidRes,
+        state: 'st_res_bad',
+      }).toString(), { redirect: 'manual' });
+      assert.equal(badResAuth.status, 302);
+      assert.equal(new URL(badResAuth.headers.get('location') || '').searchParams.get('error'), 'invalid_target');
+    }
+
+    // Authorize with explicit `resource=${originUrl}/mcp`
+    const mcpResGetHtml = await (await fetch(`${originUrl}/oauth/authorize?` + new URLSearchParams({
+      response_type: 'code',
+      client_id: pubClient.client_id,
+      redirect_uri: cbUri,
+      code_challenge: challenge,
+      code_challenge_method: 'S256',
+      scope: 'read',
+      resource: `${originUrl}/mcp/`,
+      state: 'st_res_ok',
+    }).toString(), { headers: { cookie: webCookie } })).text();
+    const mcpResCsrf = /name="csrf_token"\s+value="([^"]+)"/.exec(mcpResGetHtml)?.[1];
+    const mcpResSig = /name="auth_req_sig"\s+value="([^"]+)"/.exec(mcpResGetHtml)?.[1];
+
+    const mcpResApprove = await fetch(`${originUrl}/oauth/authorize`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/x-www-form-urlencoded', cookie: webCookie },
+      body: new URLSearchParams({
+        csrf_token: mcpResCsrf,
+        decision: 'approve',
+        client_id: pubClient.client_id,
+        redirect_uri: cbUri,
+        response_type: 'code',
+        state: 'st_res_ok',
+        code_challenge: challenge,
+        code_challenge_method: 'S256',
+        requested_scope: 'read',
+        resource: `${originUrl}/mcp`,
+        auth_req_sig: mcpResSig,
+        approved_scope: 'read',
+      }).toString(),
+      redirect: 'manual',
+    });
+    assert.equal(mcpResApprove.status, 302);
+    const mcpBoundCode = new URL(mcpResApprove.headers.get('location') || '').searchParams.get('code');
+    assert.ok(mcpBoundCode);
+
+    // Mismatched `resource=${originUrl}/v1` at /oauth/token MUST fail with 400 invalid_target without burning code!
+    const mismatchResToken = await fetch(`${originUrl}/oauth/token`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/x-www-form-urlencoded' },
+      body: new URLSearchParams({
+        grant_type: 'authorization_code',
+        client_id: pubClient.client_id,
+        redirect_uri: cbUri,
+        code: mcpBoundCode,
+        code_verifier: verifier,
+        resource: `${originUrl}/v1`,
+      }).toString(),
+    });
+    assert.equal(mismatchResToken.status, 400);
+    assert.equal((await mismatchResToken.json()).error, 'invalid_target');
+
+    // Matching `resource=${originUrl}/mcp` succeeds and binds token strictly to /mcp audience
+    const okResToken = await fetch(`${originUrl}/oauth/token`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/x-www-form-urlencoded' },
+      body: new URLSearchParams({
+        grant_type: 'authorization_code',
+        client_id: pubClient.client_id,
+        redirect_uri: cbUri,
+        code: mcpBoundCode,
+        code_verifier: verifier,
+        resource: `${originUrl}/mcp`,
+      }).toString(),
+    });
+    assert.equal(okResToken.status, 200);
+    const mcpScopedTokens = await okResToken.json();
+
+    const mcpInitOk = await fetch(`${originUrl}/mcp`, {
+      method: 'POST',
+      headers: {
+        'content-type': 'application/json',
+        authorization: `Bearer ${mcpScopedTokens.access_token}`,
+      },
+      body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'ping', params: {} }),
+    });
+    assert.equal(mcpInitOk.status, 200, 'Token bound to /mcp resource must succeed on /mcp');
+
+    const replayOnRest = await req(v1Base, '/articles', { token: mcpScopedTokens.access_token });
+    assert.equal(replayOnRest.status, 403, 'Token bound to /mcp resource MUST be rejected when replayed on /v1 REST endpoints');
+
+    // Refreshing with mismatched resource fails with invalid_target without burning refresh_token
+    const badRefreshRes = await fetch(`${originUrl}/oauth/token`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/x-www-form-urlencoded' },
+      body: new URLSearchParams({
+        grant_type: 'refresh_token',
+        client_id: pubClient.client_id,
+        refresh_token: mcpScopedTokens.refresh_token,
+        resource: `${originUrl}/v1`,
+      }).toString(),
+    });
+    assert.equal(badRefreshRes.status, 400);
+    assert.equal((await badRefreshRes.json()).error, 'invalid_target');
+
+    // 5. Password reset revokes ALL OAuth Access Tokens, Refresh Tokens, unconsumed Auth Codes, Web/App Sessions,
+    //    AND manual static API tokens by default (plus explicit `--keep-manual-tokens` host policy)
+    const appLoginBeforeReset = await req(v1Base, '/auth/login', {
+      method: 'POST',
+      body: { username: 'owner', password: 'OwnerStrongPassword!1', device_name: 'iPhone Before Reset' },
+    });
+    assert.equal(appLoginBeforeReset.status, 200);
+    const preResetAppToken = appLoginBeforeReset.data.token;
+
+    // Issue an unconsumed authorization code right before reset
+    const preResetUnconsumedApprove = await fetch(`${originUrl}/oauth/authorize`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/x-www-form-urlencoded', cookie: webCookie },
+      body: new URLSearchParams({
+        csrf_token: mcpResCsrf,
+        decision: 'approve',
+        client_id: pubClient.client_id,
+        redirect_uri: cbUri,
+        response_type: 'code',
+        state: 'st_res_ok',
+        code_challenge: challenge,
+        code_challenge_method: 'S256',
+        requested_scope: 'read',
+        resource: `${originUrl}/mcp`,
+        auth_req_sig: mcpResSig,
+        approved_scope: 'read',
+      }).toString(),
+      redirect: 'manual',
+    });
+    const unconsumedCode = new URL(preResetUnconsumedApprove.headers.get('location') || '').searchParams.get('code');
+    assert.ok(unconsumedCode);
+
+    // Mint a manual static API key via CLI
+    const manualKey1 = JSON.parse(spawnSync(process.execPath, [
+      join(__dirname, 'token-cli.mjs'),
+      'create',
+      '--label', 'cli-static-1',
+      '--scopes', 'read,ingest',
+      '--json', '1',
+      '--db', dbPath,
+    ], { encoding: 'utf8' }).stdout.trim()).token;
+    assert.equal((await req(v1Base, '/whoami', { token: manualKey1 })).status, 200);
+
+    // Execute default password reset (manual_token_policy = 'revoke')
+    const armFull = JSON.parse(spawnSync(process.execPath, [
+      join(__dirname, 'token-cli.mjs'),
+      'arm-reset',
+      '--minutes', '10',
+      '--db', dbPath,
+    ], { encoding: 'utf8' }).stdout.trim());
+    assert.equal(armFull.manual_token_policy, 'revoke');
+
+    const resetPage1 = await (await fetch(`${originUrl}/console`)).text();
+    const resetCsrf1 = /name="csrf_token"\s+value="([^"]+)"/.exec(resetPage1)?.[1];
+    const execReset1 = await fetch(`${originUrl}/console/auth`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/x-www-form-urlencoded' },
+      body: new URLSearchParams({
+        csrf_token: resetCsrf1,
+        auth_action: 'reset',
+        reset_token: armFull.reset_token,
+        username: 'owner',
+        password: 'NewOwnerPassword!2',
+        password_confirm: 'NewOwnerPassword!2',
+      }).toString(),
+      redirect: 'manual',
+    });
+    assert.equal(execReset1.status, 302);
+
+    // Verify ALL previous credentials (app_session, oauth access, oauth refresh, unconsumed oauth code, web cookie, AND manual key) are revoked!
+    assert.equal((await req(v1Base, '/whoami', { token: preResetAppToken })).status, 401, 'Old app_session must be revoked');
+    assert.equal((await req(v1Base, '/whoami', { token: rotatedConf.access_token })).status, 401, 'OAuth access_token must be revoked on password reset');
+    assert.equal((await req(v1Base, '/whoami', { token: manualKey1 })).status, 401, 'Manual API token must be revoked by default on password reset');
+    const oldWebCheck = await (await fetch(`${originUrl}/console`, { headers: { cookie: webCookie } })).text();
+    assert.match(oldWebCheck, /登录 Any Read/, 'Old web session cookie must be invalidated');
+
+    const revokedRefreshAttempt = await fetch(`${originUrl}/oauth/token`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/x-www-form-urlencoded', authorization: basicHeader },
+      body: new URLSearchParams({
+        grant_type: 'refresh_token',
+        refresh_token: rotatedConf.refresh_token,
+      }).toString(),
+    });
+    assert.equal(revokedRefreshAttempt.status, 400, 'OAuth refresh_token must be revoked on password reset');
+
+    const revokedCodeAttempt = await fetch(`${originUrl}/oauth/token`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/x-www-form-urlencoded' },
+      body: new URLSearchParams({
+        grant_type: 'authorization_code',
+        client_id: pubClient.client_id,
+        redirect_uri: cbUri,
+        code: unconsumedCode,
+        code_verifier: verifier,
+        resource: `${originUrl}/mcp`,
+      }).toString(),
+    });
+    assert.equal(revokedCodeAttempt.status, 400, 'Unconsumed OAuth authorization code must be purged on password reset');
+
+    // Verify explicit `--keep-manual-tokens` policy preserves manual CLI keys while still revoking OAuth & sessions
+    const manualKey2 = JSON.parse(spawnSync(process.execPath, [
+      join(__dirname, 'token-cli.mjs'),
+      'create',
+      '--label', 'cli-static-keep',
+      '--scopes', 'read',
+      '--json', '1',
+      '--db', dbPath,
+    ], { encoding: 'utf8' }).stdout.trim()).token;
+    const appLogin2 = await req(v1Base, '/auth/login', {
+      method: 'POST',
+      body: { username: 'owner', password: 'NewOwnerPassword!2', device_name: 'iPad Pro' },
+    });
+    assert.equal(appLogin2.status, 200);
+
+    const armKeep = JSON.parse(spawnSync(process.execPath, [
+      join(__dirname, 'token-cli.mjs'),
+      'arm-reset',
+      '--minutes', '10',
+      '--keep-manual-tokens',
+      '--db', dbPath,
+    ], { encoding: 'utf8' }).stdout.trim());
+    assert.equal(armKeep.manual_token_policy, 'keep');
+
+    const resetPage2 = await (await fetch(`${originUrl}/console`)).text();
+    const resetCsrf2 = /name="csrf_token"\s+value="([^"]+)"/.exec(resetPage2)?.[1];
+    const execReset2 = await fetch(`${originUrl}/console/auth`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/x-www-form-urlencoded' },
+      body: new URLSearchParams({
+        csrf_token: resetCsrf2,
+        auth_action: 'reset',
+        reset_token: armKeep.reset_token,
+        username: 'owner',
+        password: 'NewOwnerPassword!3',
+        password_confirm: 'NewOwnerPassword!3',
+      }).toString(),
+      redirect: 'manual',
+    });
+    assert.equal(execReset2.status, 302);
+    assert.equal((await req(v1Base, '/whoami', { token: appLogin2.data.token })).status, 401);
+    assert.equal((await req(v1Base, '/whoami', { token: manualKey2 })).status, 200, '--keep-manual-tokens must preserve manual_agent keys');
+
+    // 6. FFmpeg input container restriction: reject HLS #EXTM3U & ffconcat playlists disguised as media streams
+    const appLogin3 = await req(v1Base, '/auth/login', {
+      method: 'POST',
+      body: { username: 'owner', password: 'NewOwnerPassword!3', device_name: 'Owner Test' },
+    });
+    const activeOwnerToken = appLogin3.data.token;
+    await req(v1Base, '/speech/config', {
+      method: 'PUT',
+      token: activeOwnerToken,
+      body: {
+        groq_enabled: true,
+        groq_api_key: 'gsk_dummy_key_for_format_rejection_check',
+        groq_model: 'whisper-large-v3-turbo',
+        deepgram_enabled: false,
+        default_voice_id: 'aura-2-thalia-en',
+        alignment_priority: 'groq_first',
+      },
+    });
+    for (const evilPayload of [
+      Buffer.from('#EXTM3U\n#EXT-X-VERSION:3\n#EXTINF:1.0,\nfile:///etc/passwd\n', 'utf8'),
+      Buffer.from("ffconcat version 1.0\nfile '/etc/hostname'\n", 'utf8'),
+    ]) {
+      const evilRes = await req(v1Base, '/media/transcribe', {
+        method: 'POST',
+        token: activeOwnerToken,
+        body: { media_base64: evilPayload.toString('base64') },
+      });
+      assert.equal(evilRes.status, 422, 'Disguised HLS/ffconcat playlist must be rejected with 422 before FFmpeg demuxing');
+    }
   } finally {
     child.kill('SIGTERM');
+    await new Promise(r => setTimeout(r, 150));
+    rmSync(workDir, { recursive: true, force: true });
+  }
+});
+
+test('trusted proxy CIDR matching: READ_TRUSTED_PROXIES blocks untrusted socket peers and accepts CIDR subnets', async () => {
+  const workDir = mkdtempSync(join(tmpdir(), 'anyread-proxy-cidr-'));
+  const portUntrusted = 21100 + Math.floor(Math.random() * 150);
+  const portTrusted = portUntrusted + 160;
+
+  const srvUntrusted = await startServer({
+    READ_HOST: '127.0.0.1',
+    READ_PORT: String(portUntrusted),
+    READ_DB: join(workDir, 'u.sqlite'),
+    READ_SEED_DEMO: '0',
+    READ_TRUST_PROXY: '1',
+    READ_TRUSTED_PROXIES: '10.250.0.0/16',
+    READ_SETUP_TOKEN: 'proxy_test_setup_tok',
+  });
+  const srvTrusted = await startServer({
+    READ_HOST: '127.0.0.1',
+    READ_PORT: String(portTrusted),
+    READ_DB: join(workDir, 't.sqlite'),
+    READ_SEED_DEMO: '0',
+    READ_TRUST_PROXY: '1',
+    READ_TRUSTED_PROXIES: '127.0.0.0/8,::1/128',
+    READ_SETUP_TOKEN: 'proxy_test_setup_tok',
+  });
+
+  try {
+    const spoofHeaders = {
+      'x-forwarded-proto': 'https',
+      'x-forwarded-host': 'proxied.example.com',
+    };
+    const untrustedMeta = await (await fetch(`http://127.0.0.1:${portUntrusted}/.well-known/oauth-authorization-server`, {
+      headers: spoofHeaders,
+    })).json();
+    assert.equal(untrustedMeta.issuer, `http://127.0.0.1:${portUntrusted}`, 'Untrusted peer outside READ_TRUSTED_PROXIES CIDR must have X-Forwarded-* ignored');
+
+    const trustedMeta = await (await fetch(`http://127.0.0.1:${portTrusted}/.well-known/oauth-authorization-server`, {
+      headers: spoofHeaders,
+    })).json();
+    assert.equal(trustedMeta.issuer, 'https://proxied.example.com', 'Peer matching READ_TRUSTED_PROXIES CIDR 127.0.0.0/8 must honor X-Forwarded-*');
+  } finally {
+    srvUntrusted.kill('SIGTERM');
+    srvTrusted.kill('SIGTERM');
     await new Promise(r => setTimeout(r, 150));
     rmSync(workDir, { recursive: true, force: true });
   }

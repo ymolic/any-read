@@ -58,11 +58,6 @@ public struct ReaderPreferences: Codable, Equatable, Sendable {
     }
 }
 
-private struct PerOriginLibrarySnapshot: Codable, Sendable {
-    var remoteArticles: [ReadArticle]
-    var vocabItems: [VocabItem]
-}
-
 @MainActor
 public final class ReadLibraryStore: ObservableObject {
     public static let shared = ReadLibraryStore()
@@ -88,6 +83,7 @@ public final class ReadLibraryStore: ObservableObject {
 
     public private(set) var sessionEpoch: UInt64 = 1
     private var activeLoadedOrigin: String? = nil
+    private var diskWriteSequence: UInt64 = 1
     private var isLoadingFromDisk: Bool = false
     private var isAdjustingPreferencesInternally: Bool = false
 
@@ -130,13 +126,10 @@ public final class ReadLibraryStore: ObservableObject {
         self.storeDir = appSupport.appendingPathComponent("AnyReadStore", isDirectory: true)
         try? FileManager.default.createDirectory(at: storeDir, withIntermediateDirectories: true)
         loadFromDisk()
-        if articles.isEmpty {
-            articles = Self.builtInStarterArticles()
-            saveArticlesToDisk()
-        }
         #if DEBUG
         if ProcessInfo.processInfo.environment["ANYREAD_DEBUG_QA_SEED"] == "1" {
             injectDebugQASeedData()
+            persistActiveLibraryState(synchronously: true)
         }
         #endif
         self.startupElapsedMS = AppDiagnostics.elapsedMS(since: start)
@@ -205,6 +198,7 @@ public final class ReadLibraryStore: ObservableObject {
         guard let origin = currentServerOrigin else { return nil }
         let tok = KeychainStore.load(account: ServerOriginGuard.keychainAccount(forOrigin: origin)) ?? ""
         guard !tok.isEmpty else { return nil }
+        AnyReadAPIClient.shared.bindToken(tok, toOrigin: origin)
         return BoundServerSession(epoch: sessionEpoch, origin: origin, baseURL: rawBase, token: tok)
     }
 
@@ -212,31 +206,82 @@ public final class ReadLibraryStore: ObservableObject {
         session.matches(currentEpoch: sessionEpoch, currentOrigin: currentServerOrigin)
     }
 
-    private func originSnapshotURL(for origin: String) -> URL {
-        storeDir.appendingPathComponent("\(ServerOriginGuard.cacheFileTag(forOrigin: origin)).json")
+    public var isCurrentOriginSpeechSyncAuthorized: Bool {
+        speechAudioConfig.isCloudSyncAuthorized(forOrigin: currentServerOrigin)
+    }
+
+    public func setSpeechSyncAuthorizedForCurrentOrigin(_ authorized: Bool) {
+        guard let origin = currentServerOrigin else { return }
+        if speechAudioConfig.setCloudSyncAuthorized(authorized, forOrigin: origin) {
+            saveSpeechAudioConfig()
+            objectWillChange.send()
+        }
+    }
+
+    private func allocateDiskWriteSequence() -> UInt64 {
+        let seq = diskWriteSequence
+        diskWriteSequence &+= 1
+        return seq
+    }
+
+    public func flushPendingDiskWrites() {
+        diskQueue.sync {}
+    }
+
+    private func persistActiveLibraryState(synchronously: Bool = false) {
+        let ownerKey = OriginLibraryDiskStore.normalizeBucketOrigin(activeLoadedOrigin ?? currentServerOrigin)
+        let articlesSnap = articles
+        let vocabSnap = vocabItems
+        let seq = allocateDiskWriteSequence()
+        let dir = storeDir
+        let nowMs = Int64(Date().timeIntervalSince1970 * 1000)
+
+        let block: @Sendable () -> Void = {
+            do {
+                _ = try OriginLibraryDiskStore.persistStateSynchronously(
+                    storeDir: dir,
+                    ownerOriginKey: ownerKey,
+                    articles: articlesSnap,
+                    vocabItems: vocabSnap,
+                    sequence: seq,
+                    nowMs: nowMs
+                )
+            } catch {
+                AppDiagnostics.logger.log(
+                    .error,
+                    module: "store",
+                    event: "disk_write_failed",
+                    fields: AppDiagnostics.errorFields(error, extra: ["target": .string("origin_library"), "async_io": .bool(!synchronously)])
+                )
+            }
+        }
+        if synchronously {
+            diskQueue.sync(execute: block)
+        } else {
+            diskQueue.async(execute: block)
+        }
     }
 
     private func saveActiveOriginSnapshot() {
-        guard let origin = activeLoadedOrigin, !origin.isEmpty else { return }
-        let snap = PerOriginLibrarySnapshot(
-            remoteArticles: articles.filter { !$0.id.hasPrefix("local_") },
-            vocabItems: vocabItems
-        )
-        writeJSONAsync(snap, to: originSnapshotURL(for: origin), target: "origin_snapshot")
+        // Coalesced: saveArticlesToDisk() and saveVocabToDisk() already persist both the origin snapshot and global mirror.
     }
 
     public func applyServerBaseURL(_ newBaseURL: String) {
         let trimmed = newBaseURL.trimmingCharacters(in: .whitespacesAndNewlines)
         if preferences.serverBaseURL != trimmed {
             preferences.serverBaseURL = trimmed
+        } else {
+            savePreferences()
         }
-        savePreferences()
     }
 
     private func handleServerBaseURLChanged(from oldBase: String, to newBase: String) {
         let oldCanonical = ServerOriginGuard.canonicalOrigin(for: oldBase)
         let newCanonical = currentServerOrigin
-        guard oldCanonical != newCanonical else { return }
+        guard oldCanonical != newCanonical else {
+            savePreferences()
+            return
+        }
 
         sessionEpoch &+= 1
         isSyncing = false
@@ -248,55 +293,54 @@ public final class ReadLibraryStore: ObservableObject {
             AudioTrackPlayer.shared.stop()
         }
 
-        if let prevLoaded = activeLoadedOrigin, !prevLoaded.isEmpty, prevLoaded != newCanonical {
-            let prevSnap = PerOriginLibrarySnapshot(
-                remoteArticles: articles.filter { !$0.id.hasPrefix("local_") },
-                vocabItems: vocabItems
-            )
-            writeJSON(prevSnap, to: originSnapshotURL(for: prevLoaded), target: "origin_snapshot")
-        }
-
-        let localUserArticles = articles.filter { $0.id.hasPrefix("local_") && !$0.id.hasPrefix("local_demo_") }
-
+        isAdjustingPreferencesInternally = true
         if let nextOrigin = newCanonical {
-            let pendingDel = pendingArticleDeletes.ids(for: nextOrigin)
-            if let nextSnap: PerOriginLibrarySnapshot = readJSON(originSnapshotURL(for: nextOrigin), target: "origin_snapshot") {
-                var restored = nextSnap.remoteArticles.filter { !pendingDel.contains($0.id) }
-                for loc in localUserArticles where !restored.contains(where: { $0.id == loc.id }) {
-                    restored.append(loc)
-                }
-                articles = restored.isEmpty ? Self.builtInStarterArticles() : restored
-                vocabItems = nextSnap.vocabItems
-            } else if activeLoadedOrigin != nil {
-                articles = localUserArticles.isEmpty ? Self.builtInStarterArticles() : localUserArticles
-                vocabItems = []
-            }
-            activeLoadedOrigin = nextOrigin
-            saveArticlesToDisk()
-            saveVocabToDisk()
-
             let existingTok = KeychainStore.load(account: ServerOriginGuard.keychainAccount(forOrigin: nextOrigin)) ?? ""
-            isAdjustingPreferencesInternally = true
             if !existingTok.isEmpty {
+                AnyReadAPIClient.shared.bindToken(existingTok, toOrigin: nextOrigin)
                 preferences.serverTokenOrigin = nextOrigin
                 preferences.loggedInUsername = preferences.loggedInUsernamesByOrigin[nextOrigin] ?? ""
-                Task { await AnyReadAPIClient.shared.bindToken(existingTok, toOrigin: nextOrigin) }
             } else {
                 preferences.loggedInUsername = ""
             }
-            isAdjustingPreferencesInternally = false
         } else {
-            if activeLoadedOrigin != nil {
-                articles = localUserArticles.isEmpty ? Self.builtInStarterArticles() : localUserArticles
-                vocabItems = []
-                activeLoadedOrigin = nil
-                saveArticlesToDisk()
-                saveVocabToDisk()
-            }
-            isAdjustingPreferencesInternally = true
             preferences.loggedInUsername = ""
-            isAdjustingPreferencesInternally = false
         }
+        isAdjustingPreferencesInternally = false
+
+        let prevOriginForSwitch = activeLoadedOrigin ?? oldCanonical ?? ServerOriginGuard.localUnboundBucketKey
+        let currentArticlesSnap = articles
+        let currentVocabSnap = vocabItems
+        let pendingDel = pendingArticleDeletes.ids(for: newCanonical)
+        let dir = storeDir
+        let prefsSnap = preferences
+        let prefsTargetURL = prefsURL
+
+        let switched: (ownerOriginKey: String, articles: [ReadArticle], vocabItems: [VocabItem]) = diskQueue.sync {
+            let res = OriginLibraryDiskStore.switchOriginSynchronously(
+                storeDir: dir,
+                fromOriginKey: prevOriginForSwitch,
+                currentArticles: currentArticlesSnap,
+                currentVocabItems: currentVocabSnap,
+                toOriginKey: newCanonical,
+                pendingDeletedIdsForTarget: pendingDel,
+                starterArticlesProvider: { Self.builtInStarterArticles() },
+                allocateSequence: {
+                    let s = self.diskWriteSequence
+                    self.diskWriteSequence &+= 1
+                    return s
+                }
+            )
+            // Persist preferences.json ONLY AFTER outgoing & incoming origin snapshots + global manifest are on disk!
+            if let prefsData = try? JSONEncoder().encode(prefsSnap) {
+                try? prefsData.write(to: prefsTargetURL, options: .atomic)
+            }
+            return res
+        }
+
+        activeLoadedOrigin = (switched.ownerOriginKey == ServerOriginGuard.localUnboundBucketKey) ? nil : switched.ownerOriginKey
+        articles = switched.articles
+        vocabItems = switched.vocabItems
 
         AppDiagnostics.lifecycle.refreshIdentity()
         AppDiagnostics.logger.log(
@@ -342,7 +386,7 @@ public final class ReadLibraryStore: ObservableObject {
     public func saveServerToken(_ token: String, forOrigin explicitOrigin: String? = nil) {
         guard let origin = explicitOrigin ?? currentServerOrigin, !origin.isEmpty else { return }
         KeychainStore.save(token, account: ServerOriginGuard.keychainAccount(forOrigin: origin))
-        Task { await AnyReadAPIClient.shared.bindToken(token, toOrigin: origin) }
+        AnyReadAPIClient.shared.bindToken(token, toOrigin: origin)
         objectWillChange.send()
     }
 
@@ -398,9 +442,10 @@ public final class ReadLibraryStore: ObservableObject {
                 )
             }
             guard self.sessionEpoch == authEpoch, self.currentServerOrigin == targetOrigin else {
+                AnyReadAPIClient.shared.unbindToken(session.token)
                 throw AnyReadAPIError.originMismatch
             }
-            await AnyReadAPIClient.shared.bindToken(session.token, toOrigin: targetOrigin)
+            AnyReadAPIClient.shared.bindToken(session.token, toOrigin: targetOrigin)
             KeychainStore.save(session.token, account: ServerOriginGuard.keychainAccount(forOrigin: targetOrigin))
             isAdjustingPreferencesInternally = true
             preferences.serverTokenOrigin = targetOrigin
@@ -426,7 +471,9 @@ public final class ReadLibraryStore: ObservableObject {
             savePreferences()
             objectWillChange.send()
             await syncAllFromServer(traceId: trace, trigger: "post_login")
-            if speechAudioConfig.hasGroqKey || speechAudioConfig.hasDeepgramKey {
+            // Never auto-upload Groq/Deepgram keys on first login to a new server without per-origin user consent.
+            if speechAudioConfig.isCloudSyncAuthorized(forOrigin: targetOrigin),
+               (speechAudioConfig.hasGroqKey || speechAudioConfig.hasDeepgramKey) {
                 await syncSpeechConfigToServer(traceId: trace)
             } else {
                 await refreshServerSpeechCapabilities(traceId: trace)
@@ -480,7 +527,7 @@ public final class ReadLibraryStore: ObservableObject {
                     fields: AppDiagnostics.errorFields(error, extra: ["endpoint_kind": .string(epKind)])
                 )
             }
-            await AnyReadAPIClient.shared.unbindToken(captured.token)
+            AnyReadAPIClient.shared.unbindToken(captured.token)
         } else {
             isAdjustingPreferencesInternally = true
             preferences.loggedInUsername = ""
@@ -739,7 +786,7 @@ public final class ReadLibraryStore: ObservableObject {
         )
 
         do {
-            await AnyReadAPIClient.shared.bindToken(ctx.token, toOrigin: ctx.origin)
+            AnyReadAPIClient.shared.bindToken(ctx.token, toOrigin: ctx.origin)
             var confirmedDeletes: Set<String> = []
             for id in Array(pendingArticleDeletes.ids(for: ctx.origin)) {
                 guard isBoundSessionCurrent(ctx) else { return }
@@ -845,7 +892,7 @@ public final class ReadLibraryStore: ObservableObject {
             savePendingArticleDeletes()
             if let activeId = AudioTrackPlayer.shared.activeArticleId,
                let fresh = merged.first(where: { $0.id == activeId }),
-               fresh.audioCacheKey != AudioTrackPlayer.shared.activeCacheKey {
+               AudioDiskCache.scopedCacheKey(for: fresh.audioCacheKey, origin: ctx.origin) != AudioTrackPlayer.shared.activeCacheKey {
                 AudioTrackPlayer.shared.stop()
             }
             let currentVocabBucket = pendingVocabSync.bucket(for: ctx.origin)
@@ -857,9 +904,7 @@ public final class ReadLibraryStore: ObservableObject {
                 pendingDeletes: currentVocabBucket.pendingDeleteIds
             )
             activeLoadedOrigin = ctx.origin
-            saveArticlesToDisk()
-            saveVocabToDisk()
-            saveActiveOriginSnapshot()
+            persistActiveLibraryState()
             let remainingDeletes = pendingArticleDeletes.ids(for: ctx.origin)
             syncStatusMessage = remainingDeletes.isEmpty ? "已同步 \(remoteSummaries.count) 篇" : "有 \(remainingDeletes.count) 篇文章等待同步删除"
 
@@ -1153,10 +1198,9 @@ public final class ReadLibraryStore: ObservableObject {
             pendingArticleDeletes.insert(id, for: targetOrigin)
             savePendingArticleDeletes()
         }
-        AudioDiskCache.shared.removeArticleVersions(id)
+        AudioDiskCache.shared.removeArticleVersions(id, origin: targetOrigin)
         articles.removeAll { $0.id == id }
-        saveArticlesToDisk()
-        saveActiveOriginSnapshot()
+        persistActiveLibraryState()
         AppDiagnostics.logger.log(
             .info,
             module: "library",
@@ -1807,12 +1851,22 @@ public final class ReadLibraryStore: ObservableObject {
     public func syncSpeechConfigToServer(
         clearGroqKey: Bool = false,
         clearDeepgramKey: Bool = false,
+        authorizeCurrentOrigin: Bool = false,
         traceId: String? = nil
     ) async -> Bool {
         guard let ctx = captureBoundSession() else { return false }
+        if authorizeCurrentOrigin {
+            if speechAudioConfig.setCloudSyncAuthorized(true, forOrigin: ctx.origin) {
+                saveSpeechAudioConfig()
+            }
+        }
+        let isAuthorizedForOrigin = speechAudioConfig.isCloudSyncAuthorized(forOrigin: ctx.origin)
+        if !isAuthorizedForOrigin && !clearGroqKey && !clearDeepgramKey {
+            return false
+        }
         let trace = traceId ?? AppDiagnostics.newTraceId()
-        let groqKey = clearGroqKey ? nil : KeychainStore.load(account: SpeechAudioConfig.groqKeychainAccount)
-        let dgKey = clearDeepgramKey ? nil : KeychainStore.load(account: SpeechAudioConfig.deepgramKeychainAccount)
+        let groqKey = (clearGroqKey || !isAuthorizedForOrigin) ? nil : KeychainStore.load(account: SpeechAudioConfig.groqKeychainAccount)
+        let dgKey = (clearDeepgramKey || !isAuthorizedForOrigin) ? nil : KeychainStore.load(account: SpeechAudioConfig.deepgramKeychainAccount)
 
         do {
             let caps = try await AnyReadAPIClient.shared.updateSpeechConfig(
@@ -1874,9 +1928,10 @@ public final class ReadLibraryStore: ObservableObject {
         let nowMs = Int64(Date().timeIntervalSince1970 * 1000)
         var produced = articles[idx]
         produced.audioRevision = -nowMs
+        let cacheOrigin = currentServerOrigin ?? activeLoadedOrigin
         let protected = AudioTrackPlayer.shared.activeCacheKey.map { Set([$0]) } ?? []
         let cachedURL = try AudioDiskCache.shared.storeLocalAudioFile(
-            from: localAudioFileURL, articleId: produced.audioCacheKey, preferredExt: preferredExt,
+            from: localAudioFileURL, articleId: produced.audioCacheKey, origin: cacheOrigin, preferredExt: preferredExt,
             protectedArticleIds: protected, traceId: trace
         )
         articles[idx].audioRevision = produced.audioRevision
@@ -1888,7 +1943,7 @@ public final class ReadLibraryStore: ObservableObject {
         }
         articles[idx].updatedAt = nowMs
         var current = articles[idx]
-        saveArticlesToDisk()
+        persistActiveLibraryState()
 
         if !articleId.hasPrefix("local_"), let ctx = captureBoundSession() {
             let mimeType = (preferredExt.lowercased() == "mp3") ? "audio/mpeg" : "audio/mp4"
@@ -1916,12 +1971,17 @@ public final class ReadLibraryStore: ObservableObject {
                     if synced.audioUrl.isEmpty { synced.audioUrl = summaryAfterAudio.audioUrl }
                     if synced.audioSource.isEmpty { synced.audioSource = summaryAfterAudio.audioSource }
                     if synced.audioRevision == summaryAfterAudio.audioRevision {
-                        _ = try AudioDiskCache.shared.storeLocalAudioFile(from: cachedURL, articleId: synced.audioCacheKey, preferredExt: preferredExt, protectedArticleIds: protected)
+                        _ = try AudioDiskCache.shared.storeLocalAudioFile(
+                            from: cachedURL,
+                            articleId: synced.audioCacheKey,
+                            origin: ctx.origin,
+                            preferredExt: preferredExt,
+                            protectedArticleIds: protected
+                        )
                     }
                     articles[liveIdx] = synced
                     current = synced
-                    saveArticlesToDisk()
-                    saveActiveOriginSnapshot()
+                    persistActiveLibraryState()
                 }
             } catch {
                 AppDiagnostics.logger.log(
@@ -1989,7 +2049,7 @@ public final class ReadLibraryStore: ObservableObject {
         if AudioTrackPlayer.shared.isPlayingArticle(articleId) {
             AudioTrackPlayer.shared.stop()
         }
-        AudioDiskCache.shared.removeArticleVersions(articleId)
+        AudioDiskCache.shared.removeArticleVersions(articleId, origin: currentServerOrigin ?? activeLoadedOrigin)
 
         guard let idx = articles.firstIndex(where: { $0.id == articleId }) else { return nil }
         let clearedParagraphs: [ArticleParagraph] = articles[idx].paragraphs.map { para in
@@ -2108,9 +2168,11 @@ public final class ReadLibraryStore: ObservableObject {
 
         // Seamless one-time migration from pre-v0.5.5 global Keychain slot into origin-bound Keychain slot
         if let legacyToken = KeychainStore.load(account: ServerOriginGuard.legacyKeychainAccount), !legacyToken.isEmpty {
-            let migrationOrigin = preferences.serverTokenOrigin.isEmpty ? configuredOrigin : preferences.serverTokenOrigin
+            let rawHint = preferences.serverTokenOrigin.trimmingCharacters(in: .whitespacesAndNewlines)
+            let migrationOrigin = ServerOriginGuard.canonicalOrigin(for: rawHint) ?? configuredOrigin
             if let migrationOrigin, !migrationOrigin.isEmpty {
                 KeychainStore.save(legacyToken, account: ServerOriginGuard.keychainAccount(forOrigin: migrationOrigin))
+                AnyReadAPIClient.shared.bindToken(legacyToken, toOrigin: migrationOrigin)
                 preferences.serverTokenOrigin = migrationOrigin
                 if !preferences.loggedInUsername.isEmpty, preferences.loggedInUsernamesByOrigin[migrationOrigin] == nil {
                     preferences.loggedInUsernamesByOrigin[migrationOrigin] = preferences.loggedInUsername
@@ -2124,9 +2186,8 @@ public final class ReadLibraryStore: ObservableObject {
         if let configuredOrigin {
             let scopedTok = KeychainStore.load(account: ServerOriginGuard.keychainAccount(forOrigin: configuredOrigin)) ?? ""
             if !scopedTok.isEmpty {
-                let boundToken = scopedTok
-                let boundOrigin = configuredOrigin
-                Task { await AnyReadAPIClient.shared.bindToken(boundToken, toOrigin: boundOrigin) }
+                // Bind synchronously before init() returns so cold-start API calls are race-free under fail-closed validation.
+                AnyReadAPIClient.shared.bindToken(scopedTok, toOrigin: configuredOrigin)
                 if let knownUser = preferences.loggedInUsernamesByOrigin[configuredOrigin], !knownUser.isEmpty {
                     if preferences.loggedInUsername != knownUser {
                         preferences.loggedInUsername = knownUser
@@ -2141,13 +2202,9 @@ public final class ReadLibraryStore: ObservableObject {
                 preferences.loggedInUsername = ""
                 prefsDirty = true
             }
-            activeLoadedOrigin = configuredOrigin
-        } else {
-            if !preferences.loggedInUsername.isEmpty {
-                preferences.loggedInUsername = ""
-                prefsDirty = true
-            }
-            activeLoadedOrigin = preferences.serverTokenOrigin.isEmpty ? nil : preferences.serverTokenOrigin
+        } else if !preferences.loggedInUsername.isEmpty {
+            preferences.loggedInUsername = ""
+            prefsDirty = true
         }
         if prefsDirty {
             writeJSON(preferences, to: prefsURL, target: "preferences")
@@ -2164,31 +2221,56 @@ public final class ReadLibraryStore: ObservableObject {
         if let l: [LLMProviderConfig] = readJSON(llmProvidersURL, target: "llm_providers"), !l.isEmpty { self.llmProviders = l }
         if let s: SpeechAudioConfig = readJSON(speechAudioURL, target: "speech_audio") { self.speechAudioConfig = s }
 
-        let legacyMigrationOrigin = !preferences.serverTokenOrigin.isEmpty
-            ? preferences.serverTokenOrigin
-            : (configuredOrigin ?? ServerOriginGuard.localUnboundBucketKey)
+        let legacyMigrationOrigin: String = {
+            if let canonHint = ServerOriginGuard.canonicalOrigin(for: preferences.serverTokenOrigin) {
+                return canonHint
+            }
+            return configuredOrigin ?? ServerOriginGuard.localUnboundBucketKey
+        }()
 
         pendingArticleDeletes = readJSON(articleDeletesURL, target: "pending_articles") ?? ScopedPendingArticleDeletes()
         if pendingArticleDeletes.assignLegacyIfNeeded(to: legacyMigrationOrigin) {
             savePendingArticleDeletes()
         }
 
-        let activeDeletedIds = pendingArticleDeletes.ids(for: configuredOrigin)
-        if let a: [ReadArticle] = readJSON(articlesURL, target: "articles") {
-            let hasRemote = a.contains { !$0.id.hasPrefix("local_") }
-            self.articles = a.filter { !activeDeletedIds.contains($0.id) && !(hasRemote && $0.id.hasPrefix("local_demo_")) }
-        }
         if let pending: ScopedPendingVocabSyncLedger = readJSON(pendingVocabURL, target: "pending_vocab") {
             self.pendingVocabSync = pending
             if self.pendingVocabSync.assignLegacyIfNeeded(to: legacyMigrationOrigin) {
                 savePendingVocabSync()
             }
         }
-        if let v: [VocabItem] = readJSON(vocabURL, target: "vocab") { self.vocabItems = v }
+
+        let activeDeletedIds = pendingArticleDeletes.ids(for: configuredOrigin)
+        let dir = storeDir
+        let tokenOriginHint = preferences.serverTokenOrigin
+        let boot = diskQueue.sync {
+            OriginLibraryDiskStore.bootstrapOrRecover(
+                storeDir: dir,
+                targetOrigin: configuredOrigin,
+                legacyTokenOriginHint: tokenOriginHint,
+                pendingDeletedArticleIds: activeDeletedIds,
+                starterArticlesProvider: { Self.builtInStarterArticles() }
+            )
+        }
+        for failure in boot.readFailures {
+            let fields = AppDiagnostics.errorFields(failure.error, extra: [
+                "target": .string(failure.target),
+                "file_bytes": .integer(failure.fileBytes),
+            ])
+            startupReadFailures.append(fields)
+        }
+        if !boot.hadManifestOnDisk && legacyMigrationOrigin != ServerOriginGuard.localUnboundBucketKey {
+            AudioDiskCache.shared.migrateUnscopedLegacyFilesIfNeeded(toOrigin: legacyMigrationOrigin)
+        }
+
+        self.diskWriteSequence = boot.nextWriteSequence
+        self.activeLoadedOrigin = (boot.ownerOriginKey == ServerOriginGuard.localUnboundBucketKey) ? nil : boot.ownerOriginKey
+        self.articles = boot.articles
+        self.vocabItems = boot.vocabItems
     }
 
-    private func saveArticlesToDisk() { writeJSONAsync(articles, to: articlesURL, target: "articles") }
-    private func saveVocabToDisk() { writeJSONAsync(vocabItems, to: vocabURL, target: "vocab") }
+    private func saveArticlesToDisk() { persistActiveLibraryState(synchronously: false) }
+    private func saveVocabToDisk() { persistActiveLibraryState(synchronously: false) }
     private func savePendingVocabSync() { writeJSONAsync(pendingVocabSync, to: pendingVocabURL, target: "pending_vocab") }
 
     private func writeJSONAsync<T: Encodable & Sendable>(_ value: T, to url: URL, target: String) {
@@ -2210,7 +2292,9 @@ public final class ReadLibraryStore: ObservableObject {
     private func writeJSON<T: Encodable>(_ value: T, to url: URL, target: String) {
         do {
             let data = try JSONEncoder().encode(value)
-            try data.write(to: url, options: .atomic)
+            try diskQueue.sync {
+                try data.write(to: url, options: .atomic)
+            }
         } catch {
             AppDiagnostics.logger.log(
                 .error,

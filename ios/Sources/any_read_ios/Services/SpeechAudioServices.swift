@@ -1298,14 +1298,17 @@ public final class ArticleAudioPipelineCoordinator: ObservableObject {
             }
             do {
                 let audioURL: URL
-                if let cached = AudioDiskCache.shared.cachedFileURL(for: article.audioCacheKey, touchAccessDate: true) {
+                let curOrigin = store.currentServerOrigin
+                if let cached = AudioDiskCache.shared.cachedFileURL(for: article.audioCacheKey, origin: curOrigin, touchAccessDate: true) {
                     audioURL = cached
                 } else if let remote = AudioTrackPlayer.resolveRemoteAudioURL(article: article, serverBaseURL: store.preferences.serverBaseURL) {
+                    let scopedKey = AudioDiskCache.scopedCacheKey(for: article.audioCacheKey, origin: curOrigin)
                     audioURL = try await AudioDiskCache.shared.downloadAndCacheIfNeeded(
                         articleId: article.audioCacheKey,
+                        origin: curOrigin,
                         remoteURL: remote,
                         bearerToken: AudioTrackPlayer.audioBearer(for: remote, articleId: article.id, serverBaseURL: store.preferences.serverBaseURL, token: store.serverToken),
-                        protectedArticleIds: [article.audioCacheKey],
+                        protectedArticleIds: [scopedKey],
                         traceId: trace
                     )
                 } else {

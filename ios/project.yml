@@ -5,6 +5,13 @@ options:
     iOS: "15.0"
   xcodeVersion: "16.0"
 
+settings:
+  base:
+    # Override ANYREAD_BUNDLE_ID_BASE (and optional ANYREAD_APP_GROUP_ID) for custom real-device signing:
+    #   xcodebuild ... ANYREAD_BUNDLE_ID_BASE=com.example.anyread DEVELOPMENT_TEAM=YOURTEAMID
+    ANYREAD_BUNDLE_ID_BASE: app.anyread.ios
+    ANYREAD_APP_GROUP_ID: group.$(ANYREAD_BUNDLE_ID_BASE)
+
 packages:
   AnyDiagnostics:
     path: Vendor/AnyDiagnostics
@@ -30,9 +37,11 @@ targets:
         CFBundleIdentifier: $(PRODUCT_BUNDLE_IDENTIFIER)
         CFBundleInfoDictionaryVersion: "6.0"
         CFBundlePackageType: $(PRODUCT_BUNDLE_PACKAGE_TYPE)
+        AnyReadAppGroupIdentifier: $(ANYREAD_APP_GROUP_ID)
     settings:
       base:
-        PRODUCT_BUNDLE_IDENTIFIER: app.anyread.ios
+        PRODUCT_BUNDLE_IDENTIFIER: $(ANYREAD_BUNDLE_ID_BASE)
+        CODE_SIGN_ENTITLEMENTS: AnyRead.entitlements
         PRODUCT_NAME: AnyRead
         SWIFT_VERSION: "6.0"
         TARGETED_DEVICE_FAMILY: "1,2"
@@ -52,6 +61,7 @@ targets:
       - path: WidgetExtension
         excludes:
           - "Info.plist"
+          - "*.entitlements"
     info:
       path: WidgetExtension/Info.plist
       properties:
@@ -59,9 +69,12 @@ targets:
         CFBundleIdentifier: $(PRODUCT_BUNDLE_IDENTIFIER)
         CFBundleInfoDictionaryVersion: "6.0"
         CFBundlePackageType: "XPC!"
+        AnyReadAppGroupIdentifier: $(ANYREAD_APP_GROUP_ID)
     settings:
       base:
-        PRODUCT_BUNDLE_IDENTIFIER: app.anyread.ios.widget
+        # Resolves to app.anyread.ios.widget by default; follows ANYREAD_BUNDLE_ID_BASE automatically
+        PRODUCT_BUNDLE_IDENTIFIER: $(ANYREAD_BUNDLE_ID_BASE).widget
+        CODE_SIGN_ENTITLEMENTS: WidgetExtension/AnyReadWidget.entitlements
         PRODUCT_NAME: AnyReadWidgetExtension
         SWIFT_VERSION: "6.0"
         TARGETED_DEVICE_FAMILY: "1,2"

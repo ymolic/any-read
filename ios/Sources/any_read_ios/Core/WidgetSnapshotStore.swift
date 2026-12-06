@@ -111,6 +111,12 @@ public enum AnyReadDeepLink: Equatable, Sendable {
 /// AND local `AnyReadStore/widget_snapshot.json` fallback so both main App and future WidgetExtension share one contract.
 public enum WidgetSnapshotStore {
     public static let appGroupIdentifier: String = {
+        if let explicit = (Bundle.main.object(forInfoDictionaryKey: "AnyReadAppGroupIdentifier") as? String)?
+            .trimmingCharacters(in: .whitespacesAndNewlines),
+           !explicit.isEmpty,
+           !explicit.contains("$(") {
+            return explicit
+        }
         let bid = Bundle.main.bundleIdentifier?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
         return "group.\(bid.isEmpty ? "app.anyread.ios" : bid)"
     }()

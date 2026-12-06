@@ -78,6 +78,7 @@ git clone https://github.com/ymolic/any-read.git
 cd any-read
 
 # Listens on 127.0.0.1:9620 and persists data in named volume `anyread-data`
+# Optional: set READ_TRUSTED_PROXIES=127.0.0.1,172.16.0.0/12 to restrict trusted reverse-proxy peers
 READ_PUBLIC_ORIGIN=https://read.example.com READ_TRUST_PROXY=1 docker compose up -d
 
 curl http://127.0.0.1:9620/read/v1/health
@@ -124,12 +125,14 @@ cd ios && xcodegen generate
 open AnyRead.xcodeproj
 ```
 
-Select the **`AnyRead`** target → **Signing & Capabilities**, set your Apple **Team** and **Bundle Identifier** (default `app.anyread.ios`), and run on Simulator or device.
+Select the **`AnyRead`** and **`AnyReadWidgetExtension`** targets → **Signing & Capabilities** and set your Apple **Team**. To sign for a physical device with your own Bundle ID and shared Widget App Group (`ios/AnyRead.entitlements` & `ios/WidgetExtension/AnyReadWidget.entitlements`), set `ANYREAD_BUNDLE_ID_BASE=com.yourname.anyread` (which automatically configures `com.yourname.anyread`, `com.yourname.anyread.widget`, and `ANYREAD_APP_GROUP_ID=group.com.yourname.anyread`) in `ios/project.yml` or via `xcodebuild` build settings, and enable the matching App Group on both App IDs in Apple Developer.
 
 ### Linux / WSL / macOS CLI (via `xtool`)
 
 ```bash
 cd ios
+# Optional: update `bundleID` in ios/xtool.yml (Keychain & local store follow Bundle ID automatically;
+# xtool builds the main app without Widget App Group entitlements so free/wildcard signing installs cleanly)
 xtool dev build -c release
 python3 ../scripts/package-ipa.py
 ```

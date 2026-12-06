@@ -12,6 +12,8 @@ services:
       READ_AUDIO_DIR: "/data/audio"
       # Set READ_TRUST_PROXY=1 only when running behind a trusted reverse proxy (Caddy / Nginx)
       READ_TRUST_PROXY: "${READ_TRUST_PROXY:-0}"
+      # Optional comma-separated proxy IPs or CIDRs allowed to supply X-Forwarded-* headers (defaults to loopback/RFC1918):
+      READ_TRUSTED_PROXIES: "${READ_TRUSTED_PROXIES:-}"
       READ_SEED_DEMO: "${READ_SEED_DEMO:-1}"
       # Set your public HTTPS domain so OAuth 2.1 & Remote MCP discovery advertise exact URLs:
       READ_PUBLIC_ORIGIN: "${READ_PUBLIC_ORIGIN:-}"

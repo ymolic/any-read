@@ -142,6 +142,48 @@ private final class SameOriginAPIRedirectDelegate: NSObject, URLSessionTaskDeleg
     }
 }
 
+private final class TokenOriginRegistry: @unchecked Sendable {
+    private let lock = NSLock()
+    private var bindings: [String: String] = [:]
+
+    func bind(token: String, toOrigin rawOrigin: String) {
+        let cleanToken = token.trimmingCharacters(in: .whitespacesAndNewlines)
+        let cleanOrigin = ServerOriginGuard.canonicalOrigin(for: rawOrigin)
+            ?? rawOrigin.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard !cleanToken.isEmpty, !cleanOrigin.isEmpty, cleanOrigin != ServerOriginGuard.localUnboundBucketKey else {
+            return
+        }
+        let digest = ServerOriginGuard.originDigestHex(cleanToken)
+        lock.lock()
+        bindings[digest] = cleanOrigin
+        lock.unlock()
+    }
+
+    func unbind(token: String) {
+        let cleanToken = token.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !cleanToken.isEmpty else { return }
+        let digest = ServerOriginGuard.originDigestHex(cleanToken)
+        lock.lock()
+        bindings.removeValue(forKey: digest)
+        lock.unlock()
+    }
+
+    func boundOrigin(forToken token: String) -> String? {
+        let cleanToken = token.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !cleanToken.isEmpty else { return nil }
+        let digest = ServerOriginGuard.originDigestHex(cleanToken)
+        lock.lock()
+        defer { lock.unlock() }
+        return bindings[digest]
+    }
+
+    func clearAll() {
+        lock.lock()
+        bindings.removeAll()
+        lock.unlock()
+    }
+}
+
 public actor AnyReadAPIClient {
     public static let shared = AnyReadAPIClient()
 
@@ -177,21 +219,32 @@ public actor AnyReadAPIClient {
         return URLSession(configuration: cfg, delegate: SameOriginAPIRedirectDelegate(), delegateQueue: nil)
     }()
 
-    private var tokenOriginBindings: [String: String] = [:]
+    private let tokenRegistry = TokenOriginRegistry()
 
-    public func bindToken(_ token: String, toOrigin origin: String) {
-        let cleanToken = token.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !cleanToken.isEmpty, !origin.isEmpty else { return }
-        tokenOriginBindings[ServerOriginGuard.originDigestHex(cleanToken)] = origin
+    public init() {}
+
+    public nonisolated func bindToken(_ token: String, toOrigin origin: String) {
+        tokenRegistry.bind(token: token, toOrigin: origin)
     }
 
-    public func unbindToken(_ token: String) {
-        let cleanToken = token.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !cleanToken.isEmpty else { return }
-        tokenOriginBindings.removeValue(forKey: ServerOriginGuard.originDigestHex(cleanToken))
+    public nonisolated func unbindToken(_ token: String) {
+        tokenRegistry.unbind(token: token)
     }
 
-    private func verifyValidatedURL(baseURL: String, path: String, token: String?) throws -> (url: URL, cleanBase: String, origin: String) {
+    public nonisolated func boundOrigin(forToken token: String) -> String? {
+        tokenRegistry.boundOrigin(forToken: token)
+    }
+
+    public nonisolated func resetTokenBindingsForTesting() {
+        tokenRegistry.clearAll()
+    }
+
+    public nonisolated static func validateRequestTarget(
+        baseURL: String,
+        path: String,
+        token: String?,
+        boundOriginForToken: (String) -> String?
+    ) throws -> (url: URL, cleanBase: String, origin: String) {
         let cleanBase = baseURL.trimmingCharacters(in: CharacterSet(charactersIn: "/ "))
         guard !cleanBase.isEmpty else { throw AnyReadAPIError.notConfigured }
         guard let origin = ServerOriginGuard.canonicalOrigin(for: cleanBase) else {
@@ -203,8 +256,9 @@ public actor AnyReadAPIClient {
         if let token {
             let cleanToken = token.trimmingCharacters(in: .whitespacesAndNewlines)
             guard !cleanToken.isEmpty else { throw AnyReadAPIError.notConfigured }
-            let digest = ServerOriginGuard.originDigestHex(cleanToken)
-            if let boundOrigin = tokenOriginBindings[digest], boundOrigin != origin {
+            // Strictly fail-closed: an unbound token or a token bound to a different origin is rejected immediately.
+            guard let boundOrigin = boundOriginForToken(cleanToken),
+                  boundOrigin == origin else {
                 throw AnyReadAPIError.originMismatch
             }
         }
@@ -213,6 +267,15 @@ public actor AnyReadAPIClient {
             throw AnyReadAPIError.invalidURL(cleanBase + path)
         }
         return (url, cleanBase, origin)
+    }
+
+    private func verifyValidatedURL(baseURL: String, path: String, token: String?) throws -> (url: URL, cleanBase: String, origin: String) {
+        try Self.validateRequestTarget(
+            baseURL: baseURL,
+            path: path,
+            token: token,
+            boundOriginForToken: { tokenRegistry.boundOrigin(forToken: $0) }
+        )
     }
 
     public func fetchAuthStatus(baseURL: String, traceId: String? = nil) async throws -> ServerAuthStatus {

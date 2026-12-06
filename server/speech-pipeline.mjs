@@ -16,13 +16,16 @@ import { spawn, spawnSync } from 'node:child_process';
 import { lookup as dnsLookup } from 'node:dns/promises';
 import {
   chmodSync,
+  closeSync,
   copyFileSync,
   createWriteStream,
   existsSync,
   lstatSync,
   mkdirSync,
+  openSync,
   readdirSync,
   readFileSync,
+  readSync,
   renameSync,
   statSync,
   unlinkSync,
@@ -525,9 +528,40 @@ function assertSafeLocalRegularFile(filePath) {
   return info;
 }
 
+export const ALLOWED_FFMPEG_FORMAT_WHITELIST =
+  'mov,mp4,m4a,3gp,3g2,mj2,mp3,aac,wav,flac,ogg,matroska,webm,mpegts,mpeg';
+
+const BLOCKED_PLAYLIST_OR_MANIFEST_RE =
+  /^(?:\uFEFF|\s)*(?:#EXTM3U\b|ffconcat\b|\[playlist\]|<(?:\?xml|!DOCTYPE|html|MPD|ASX|smil)\b|v=0\r?\n)/i;
+
+export function assertSafeMediaInputContainer(filePath) {
+  const info = assertSafeLocalRegularFile(filePath);
+  if (info.size < 16) {
+    throw pipelineError(422, '媒体文件内容过短或已损坏', 'media_empty');
+  }
+  const head = Buffer.alloc(Math.min(512, info.size));
+  const fd = openSync(filePath, 'r');
+  let bytesRead = 0;
+  try {
+    bytesRead = readSync(fd, head, 0, head.length, 0);
+  } finally {
+    try { closeSync(fd); } catch {}
+  }
+  const sample = head.subarray(0, bytesRead);
+  const asciiPrefix = sample.toString('utf8');
+  if (BLOCKED_PLAYLIST_OR_MANIFEST_RE.test(asciiPrefix)) {
+    throw pipelineError(
+      422,
+      '安全策略拒绝解析播放列表或清单格式（HLS/DASH/concat/SDP/XML），请传入直接的音视频容器流',
+      'disallowed_media_format',
+    );
+  }
+  return info;
+}
+
 export async function probeAudioDurationSec(filePath) {
   try {
-    assertSafeLocalRegularFile(filePath);
+    assertSafeMediaInputContainer(filePath);
   } catch {
     return null;
   }
@@ -539,6 +573,7 @@ export async function probeAudioDurationSec(filePath) {
         [
           '-v', 'error',
           '-protocol_whitelist', 'file,pipe',
+          '-format_whitelist', ALLOWED_FFMPEG_FORMAT_WHITELIST,
           '-show_entries', 'format=duration',
           '-of', 'default=noprint_wrappers=1:nokey=1',
           '-i', filePath,
@@ -574,7 +609,7 @@ export function sniffSupportedAudioHeader(headerBuf) {
  * Falls back cleanly to direct validated `.m4a` / `.mp3` pass-through if `ffmpeg` is absent in minimal test envs.
  */
 export async function extractNormalizedAudioTrack({ inputPath, outputDir, baseName }) {
-  assertSafeLocalRegularFile(inputPath);
+  assertSafeMediaInputContainer(inputPath);
   if (!/^[A-Za-z0-9._-]{1,80}$/.test(String(baseName || ''))) {
     throw pipelineError(400, '非法输出音轨文件名标识', 'invalid_base_name');
   }
@@ -584,6 +619,7 @@ export async function extractNormalizedAudioTrack({ inputPath, outputDir, baseNa
     await runProcess('ffmpeg', [
       '-hide_banner', '-loglevel', 'error', '-nostdin', '-y',
       '-protocol_whitelist', 'file,pipe',
+      '-format_whitelist', ALLOWED_FFMPEG_FORMAT_WHITELIST,
       '-i', inputPath,
       '-vn', '-sn', '-dn',
       '-map', '0:a:0',
@@ -603,6 +639,7 @@ export async function extractNormalizedAudioTrack({ inputPath, outputDir, baseNa
       await runProcess('ffmpeg', [
         '-hide_banner', '-loglevel', 'error', '-nostdin', '-y',
         '-protocol_whitelist', 'file,pipe',
+        '-format_whitelist', ALLOWED_FFMPEG_FORMAT_WHITELIST,
         '-i', inputPath,
         '-vn', '-sn', '-dn',
         '-map', '0:a:0',
@@ -1841,6 +1878,7 @@ export async function synthesizeAuraAudio({
     await runProcess('ffmpeg', [
       '-hide_banner', '-loglevel', 'error', '-nostdin', '-y',
       '-protocol_whitelist', 'file,pipe',
+      '-format_whitelist', 'concat,mp3',
       '-f', 'concat', '-safe', '1', '-i', listPath,
       '-ac', '1', '-ar', '24000',
       '-c:a', 'aac', '-b:a', '56k',

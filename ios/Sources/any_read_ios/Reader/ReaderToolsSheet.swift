@@ -318,11 +318,11 @@ public struct ReaderToolsSheet: View {
     private var hasArticleAudioTrack: Bool {
         article.hasRemoteAudioReference
             || article.resolvedAudioSource != .none
-            || AudioDiskCache.shared.hasCachedAudio(articleId: article.audioCacheKey)
+            || AudioDiskCache.shared.hasCachedAudio(articleId: article.audioCacheKey, origin: store.currentServerOrigin)
     }
 
     private var audioTrackManagementCard: some View {
-        let isCached = AudioDiskCache.shared.hasCachedAudio(articleId: article.audioCacheKey)
+        let isCached = AudioDiskCache.shared.hasCachedAudio(articleId: article.audioCacheKey, origin: store.currentServerOrigin)
         let src = article.resolvedAudioSource == .none && isCached ? .original : article.resolvedAudioSource
 
         return VStack(alignment: .leading, spacing: 11) {

@@ -456,6 +456,8 @@ public struct SpeechAudioConfig: Codable, Equatable, Sendable {
     public var deepgramVoiceId: String = DeepgramVoicePreset.defaultVoiceId
 
     public var alignmentPriority: SpeechAlignmentPriority = .groqFirst
+    /// Explicit per-origin user consent set (`scheme://host:port`) before uploading Groq/Deepgram keys to any server.
+    public var authorizedCloudSyncOrigins: Set<String> = []
 
     public init() {}
 
@@ -477,6 +479,31 @@ public struct SpeechAudioConfig: Codable, Equatable, Sendable {
         let rawVoice = (try? c.decode(String.self, forKey: .deepgramVoiceId)) ?? DeepgramVoicePreset.defaultVoiceId
         self.deepgramVoiceId = Self.sanitizedVoiceId(rawVoice)
         self.alignmentPriority = (try? c.decode(SpeechAlignmentPriority.self, forKey: .alignmentPriority)) ?? .groqFirst
+        let rawOrigins = (try? c.decode(Set<String>.self, forKey: .authorizedCloudSyncOrigins)) ?? []
+        self.authorizedCloudSyncOrigins = Set(rawOrigins.compactMap { ServerOriginGuard.canonicalOrigin(for: $0) })
+    }
+
+    public func isCloudSyncAuthorized(forOrigin rawOrigin: String?) -> Bool {
+        guard let raw = rawOrigin?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !raw.isEmpty,
+              let canon = ServerOriginGuard.canonicalOrigin(for: raw) else {
+            return false
+        }
+        return authorizedCloudSyncOrigins.contains(canon)
+    }
+
+    @discardableResult
+    public mutating func setCloudSyncAuthorized(_ authorized: Bool, forOrigin rawOrigin: String?) -> Bool {
+        guard let raw = rawOrigin?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !raw.isEmpty,
+              let canon = ServerOriginGuard.canonicalOrigin(for: raw) else {
+            return false
+        }
+        if authorized {
+            return authorizedCloudSyncOrigins.insert(canon).inserted
+        } else {
+            return authorizedCloudSyncOrigins.remove(canon) != nil
+        }
     }
 
     public static func sanitizedVoiceId(_ raw: String) -> String {

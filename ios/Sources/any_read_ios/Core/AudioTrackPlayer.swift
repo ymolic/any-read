@@ -222,7 +222,8 @@ public final class AudioTrackPlayer: NSObject, ObservableObject {
 
     public func refreshTimelineIfActive(article: ReadArticle) {
         guard isActive, activeArticleId == article.id else { return }
-        guard activeCacheKey == article.audioCacheKey else {
+        guard let activeKey = activeCacheKey,
+              AudioDiskCache.extractRawArticleCacheKey(fromScopedKey: activeKey) == article.audioCacheKey else {
             stop()
             return
         }
@@ -268,8 +269,11 @@ public final class AudioTrackPlayer: NSObject, ObservableObject {
             targetIdx = 0
         }
 
-        // Fast-path: if already loaded for the exact same article, just seek to the requested sentence!
-        if isActive, activeCacheKey == article.audioCacheKey, player?.currentItem != nil {
+        let resolvedOrigin = ServerOriginGuard.canonicalOrigin(for: serverBaseURL)
+        let scopedKey = AudioDiskCache.scopedCacheKey(for: article.audioCacheKey, origin: resolvedOrigin)
+
+        // Fast-path: if already loaded for the exact same origin + article revision, just seek to the requested sentence!
+        if isActive, activeCacheKey == scopedKey, player?.currentItem != nil {
             timeline = builtTimeline
             queueTotal = builtTimeline.count
             seekToQueueIndex(targetIdx, autoPlay: true)
@@ -283,7 +287,7 @@ public final class AudioTrackPlayer: NSObject, ObservableObject {
         sessionTraceId = trace
         lastPlaybackError = nil
 
-        let cachedLocalURL = AudioDiskCache.shared.cachedFileURL(for: article.audioCacheKey, touchAccessDate: true)
+        let cachedLocalURL = AudioDiskCache.shared.cachedFileURL(for: article.audioCacheKey, origin: resolvedOrigin, touchAccessDate: true)
         let remoteURL = Self.resolveRemoteAudioURL(article: article, serverBaseURL: serverBaseURL)
 
         guard cachedLocalURL != nil || remoteURL != nil else {
@@ -297,7 +301,7 @@ public final class AudioTrackPlayer: NSObject, ObservableObject {
         timeline = builtTimeline
         queueTotal = builtTimeline.count
         queueIndex = targetIdx
-        activeCacheKey = article.audioCacheKey
+        activeCacheKey = scopedKey
         activeArticleId = article.id
         activeArticleTitle = article.title
         activeArticleAuthor = AppTheme.displayAuthor(article.sourceAuthor) ?? "Any Read"
@@ -333,9 +337,10 @@ public final class AudioTrackPlayer: NSObject, ObservableObject {
             Task.detached(priority: .utility) {
                 _ = try? await AudioDiskCache.shared.downloadAndCacheIfNeeded(
                     articleId: aid,
+                    origin: resolvedOrigin,
                     remoteURL: rURL,
                     bearerToken: safeBearer,
-                    protectedArticleIds: [aid],
+                    protectedArticleIds: [scopedKey],
                     traceId: trace
                 )
             }

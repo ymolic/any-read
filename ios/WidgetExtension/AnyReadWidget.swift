@@ -40,6 +40,12 @@ public struct AnyReadTimelineEntry: TimelineEntry {
 
 public struct AnyReadTimelineProvider: TimelineProvider {
     private static let appGroupId: String = {
+        if let explicit = (Bundle.main.object(forInfoDictionaryKey: "AnyReadAppGroupIdentifier") as? String)?
+            .trimmingCharacters(in: .whitespacesAndNewlines),
+           !explicit.isEmpty,
+           !explicit.contains("$(") {
+            return explicit
+        }
         let bid = Bundle.main.bundleIdentifier?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
         if bid.hasSuffix(".widget") {
             let host = String(bid.dropLast(".widget".count))

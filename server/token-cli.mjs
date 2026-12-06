@@ -7,7 +7,7 @@
  *   node token-cli.mjs create --label claude-agent --scopes ingest,read --submitted-by claude [--db ./data/anyread.sqlite]
  *   node token-cli.mjs list [--db ./data/anyread.sqlite]
  *   node token-cli.mjs revoke --id <token-id> [--db ./data/anyread.sqlite]
- *   node token-cli.mjs arm-reset [--minutes 20] [--db ./data/anyread.sqlite]
+ *   node token-cli.mjs arm-reset [--minutes 20] [--keep-manual-tokens] [--db ./data/anyread.sqlite]
  *   node token-cli.mjs arm-setup [--db ./data/anyread.sqlite]
  */
 import { DatabaseSync } from 'node:sqlite';
@@ -49,7 +49,8 @@ function openDb(dbPath) {
       default_submitted_by TEXT NOT NULL,
       created_at INTEGER NOT NULL,
       last_used_at INTEGER,
-      revoked_at INTEGER
+      revoked_at INTEGER,
+      kind TEXT NOT NULL DEFAULT 'manual_agent'
     );
   `);
   try { chmodSync(full, 0o600); } catch {}
@@ -57,8 +58,8 @@ function openDb(dbPath) {
 }
 
 const { cmd, flags } = parseArgs(process.argv);
-if (!cmd || !['create', 'list', 'revoke', 'arm-reset'].includes(cmd)) {
-  console.error('Usage: node token-cli.mjs <create|list|revoke|arm-reset> [options]');
+if (!cmd || !['create', 'list', 'revoke', 'arm-reset', 'arm-setup'].includes(cmd)) {
+  console.error('Usage: node token-cli.mjs <create|list|revoke|arm-reset|arm-setup> [options]');
   process.exit(1);
 }
 
@@ -111,6 +112,7 @@ if (cmd === 'create') {
   console.log(JSON.stringify({ ok: r.changes > 0, id }));
 } else if (cmd === 'arm-reset') {
   const minutes = Math.max(1, Math.min(60, Number(flags.minutes || 20)));
+  const keepManualTokens = flags['keep-manual-tokens'] === '1' || flags['keep-manual-tokens'] === 'true';
   const expiresAt = Date.now() + Math.round(minutes * 60 * 1000);
   const rawResetToken = `arrst_${randomBytes(32).toString('base64url')}`;
   const tokenHash = createHash('sha256').update(rawResetToken).digest('hex');
@@ -123,6 +125,7 @@ if (cmd === 'create') {
     upsertMeta.run('owner_password_reset_expires_at', String(expiresAt));
     upsertMeta.run('owner_password_reset_token_hash', tokenHash);
     upsertMeta.run('owner_password_reset_attempts', '0');
+    upsertMeta.run('owner_password_reset_keep_manual_tokens', keepManualTokens ? '1' : '0');
     db.exec('COMMIT');
   } catch (err) {
     try { db.exec('ROLLBACK'); } catch {}
@@ -133,6 +136,7 @@ if (cmd === 'create') {
     mode: 'single_use_web_reset',
     expires_at: expiresAt,
     minutes,
+    manual_token_policy: keepManualTokens ? 'keep' : 'revoke',
     reset_token: rawResetToken,
   }));
 } else if (cmd === 'arm-setup') {

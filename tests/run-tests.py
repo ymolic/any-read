@@ -1331,14 +1331,80 @@ print("[PASS] Swift 6 TranscriptAligner, TTSChunkPlanner, ASR parsers, AudioDisk
 
 
 def check_server_origin_guard_and_sync_isolation_swift6() -> None:
+    fsrs_swift = (SWIFT_DIR / "Core" / "FSRSEngine.swift").read_text(encoding="utf-8")
     origin_guard_swift = (SWIFT_DIR / "Core" / "ServerOriginGuard.swift").read_text(encoding="utf-8")
+    disk_store_swift = (SWIFT_DIR / "Core" / "OriginLibraryDiskStore.swift").read_text(encoding="utf-8")
+    models_raw = (SWIFT_DIR / "Core" / "Models.swift").read_text(encoding="utf-8")
+    models_core = models_raw.split("public enum LookupScope:")[0].replace("import CoreGraphics", "")
+    providers_raw = (SWIFT_DIR / "Services" / "ProviderModels.swift").read_text(encoding="utf-8")
+    cache_raw = (SWIFT_DIR / "Core" / "AudioDiskCache.swift").read_text(encoding="utf-8")
     api_raw = (SWIFT_DIR / "Services" / "AnyReadAPIClient.swift").read_text(encoding="utf-8")
+
     m_status = re.search(
         r"(public struct ServerAuthStatus: Decodable, Sendable \{.*?\n\})",
         api_raw,
         re.DOTALL,
     )
     assert m_status, "Could not locate ServerAuthStatus in AnyReadAPIClient.swift"
+
+    m_api_err = re.search(
+        r"(public enum AnyReadAPIError: LocalizedError.*?)(?=\nprivate final class SameOriginAPIRedirectDelegate)",
+        api_raw,
+        re.DOTALL,
+    )
+    assert m_api_err, "Could not locate AnyReadAPIError in AnyReadAPIClient.swift"
+    api_err_clean = m_api_err.group(1).replace(", StructuredDiagnosticError", "")
+
+    m_registry = re.search(
+        r"(private final class TokenOriginRegistry: @unchecked Sendable \{.*?\n\})",
+        api_raw,
+        re.DOTALL,
+    )
+    assert m_registry, "Could not locate TokenOriginRegistry in AnyReadAPIClient.swift"
+
+    m_validate_target = re.search(
+        r"(public nonisolated static func validateRequestTarget\(.*?\n    \})",
+        api_raw,
+        re.DOTALL,
+    )
+    assert m_validate_target, "Could not locate validateRequestTarget in AnyReadAPIClient.swift"
+
+    m_speech_cfg = re.search(
+        r"(public enum SpeechAlignmentPriority:.*)",
+        providers_raw,
+        re.DOTALL,
+    )
+    assert m_speech_cfg, "Could not locate SpeechAudioConfig in ProviderModels.swift"
+
+    m_cache_entries = re.search(
+        r"(public struct AudioCacheEntryInfo:.*?public struct AudioCacheStats:.*?\n\})",
+        cache_raw,
+        re.DOTALL,
+    )
+    assert m_cache_entries, "Could not locate AudioCacheEntryInfo in AudioDiskCache.swift"
+
+    m_cache_statics = re.search(
+        r"(public static func safeCacheKey.*?public static func looksLikeValidAudioHeader.*?\n    \})",
+        cache_raw,
+        re.DOTALL,
+    )
+    assert m_cache_statics, "Could not locate static cache helpers in AudioDiskCache.swift"
+
+    support_stubs = (
+        "public enum AppTheme {\n"
+        "    public static func platformLabel(_ p: String) -> String { p }\n"
+        "    public static func displayAuthor(_ a: String) -> String? { a.isEmpty ? nil : a }\n"
+        "}\n"
+        "public enum KeychainStore {\n"
+        "    public static func hasValue(account: String) -> Bool { true }\n"
+        "}\n"
+        f"{api_err_clean}\n"
+        f"{m_registry.group(1).replace('private final class TokenOriginRegistry', 'final class TokenOriginRegistry')}\n"
+        f"public enum APIClientFailClosedProbe {{\n{m_validate_target.group(1).replace('nonisolated ', '')}\n}}\n"
+        f"{m_cache_entries.group(1)}\n"
+        f"public enum ScopedAudioCacheProbe {{\n{m_cache_statics.group(1)}\n}}\n"
+        f"{m_speech_cfg.group(1)}\n"
+    )
 
     test_swift = r'''
 // 1. Canonical origin normalization & strict scheme/host/port equivalence
@@ -1418,9 +1484,291 @@ let statusLegacy = try JSONDecoder().decode(
 )
 assert(statusLegacy.initialized == true && statusLegacy.setupTokenRequired == false)
 
-print("[PASS] Swift 6 ServerOriginGuard, transport guard, BoundServerSession race guard, scoped offline queues & setup_token_required tests passed")
+// 7. Fail-Closed AnyReadAPIClient Token <-> Origin Registry & Ordering Verification
+let reg = TokenOriginRegistry()
+var rejectedUnbound = false
+do {
+    _ = try APIClientFailClosedProbe.validateRequestTarget(
+        baseURL: "https://a.example.com/v1",
+        path: "/articles",
+        token: "ars_unbound_cold_token",
+        boundOriginForToken: { reg.boundOrigin(forToken: $0) }
+    )
+} catch AnyReadAPIError.originMismatch {
+    rejectedUnbound = true
+}
+assert(rejectedUnbound, "Unbound token MUST fail closed with AnyReadAPIError.originMismatch!")
+
+// Bind via uncanonicalized legacy migration hint -> canonicalizes synchronously and allows exact origin
+reg.bind(token: "ars_migrated_tok", toOrigin: "https://A.Example.COM/read/v1/")
+let okTarget = try APIClientFailClosedProbe.validateRequestTarget(
+    baseURL: "https://a.example.com:443/v1",
+    path: "/whoami",
+    token: "ars_migrated_tok",
+    boundOriginForToken: { reg.boundOrigin(forToken: $0) }
+)
+assert(okTarget.origin == originA)
+
+var rejectedCrossOrigin = false
+do {
+    _ = try APIClientFailClosedProbe.validateRequestTarget(
+        baseURL: "https://b.example.com/v1",
+        path: "/whoami",
+        token: "ars_migrated_tok",
+        boundOriginForToken: { reg.boundOrigin(forToken: $0) }
+    )
+} catch AnyReadAPIError.originMismatch {
+    rejectedCrossOrigin = true
+}
+assert(rejectedCrossOrigin, "Token bound to Server A MUST fail closed against Server B!")
+
+reg.unbind(token: "ars_migrated_tok")
+var rejectedAfterLogout = false
+do {
+    _ = try APIClientFailClosedProbe.validateRequestTarget(
+        baseURL: "https://a.example.com/v1",
+        path: "/whoami",
+        token: "ars_migrated_tok",
+        boundOriginForToken: { reg.boundOrigin(forToken: $0) }
+    )
+} catch AnyReadAPIError.originMismatch {
+    rejectedAfterLogout = true
+}
+assert(rejectedAfterLogout, "Unbound token after signOut MUST fail closed immediately!")
+
+// 8. Per-Origin Speech Key Sync Consent (No automatic Groq/Deepgram upload on new server login)
+var speechCfg = try JSONDecoder().decode(SpeechAudioConfig.self, from: Data("{}".utf8))
+assert(!speechCfg.isCloudSyncAuthorized(forOrigin: originA), "Fresh or upgraded config must NOT auto-authorize speech key upload")
+assert(!speechCfg.isCloudSyncAuthorized(forOrigin: originB))
+assert(speechCfg.setCloudSyncAuthorized(true, forOrigin: "https://A.Example.com/v1/") == true)
+assert(speechCfg.isCloudSyncAuthorized(forOrigin: originA) == true)
+assert(speechCfg.isCloudSyncAuthorized(forOrigin: originB) == false, "Consent on Server A must NEVER authorize Server B!")
+let encodedSpeechCfg = try JSONEncoder().encode(speechCfg)
+let decodedSpeechCfg = try JSONDecoder().decode(SpeechAudioConfig.self, from: encodedSpeechCfg)
+assert(decodedSpeechCfg.isCloudSyncAuthorized(forOrigin: originA) == true)
+assert(decodedSpeechCfg.isCloudSyncAuthorized(forOrigin: originB) == false)
+
+// 9. AudioDiskCache Origin Namespace Isolation
+let keyA = ScopedAudioCacheProbe.scopedCacheKey(for: "art_shared_id_v2", origin: "https://A.Example.com/read/v1")
+let keyA2 = ScopedAudioCacheProbe.scopedCacheKey(for: "art_shared_id_v2", origin: "https://a.example.com:443/v1")
+let keyB = ScopedAudioCacheProbe.scopedCacheKey(for: "art_shared_id_v2", origin: "https://b.example.com/v1")
+let keyLocal = ScopedAudioCacheProbe.scopedCacheKey(for: "local_ocr_123_v1", origin: originA)
+assert(keyA == keyA2, "Equivalent canonical origins must hit the same audio cache namespace")
+assert(keyA != keyB, "Identical article IDs across Server A and Server B MUST use distinct audio cache keys!")
+assert(keyLocal == "local__local_ocr_123_v1")
+assert(ScopedAudioCacheProbe.extractRawArticleCacheKey(fromScopedKey: keyA) == "art_shared_id_v2")
+assert(ScopedAudioCacheProbe.scopedCacheKey(for: keyA, origin: nil) == keyA, "Already-scoped key must remain idempotent")
+
+// 10. OriginLibraryDiskStore: A -> B -> A Switching, Immediate Kill After Switch & Stale Snapshot Protection
+let tmpRoot = FileManager.default.temporaryDirectory.appendingPathComponent("anyread_disk_iso_\(UUID().uuidString)", isDirectory: true)
+defer { try? FileManager.default.removeItem(at: tmpRoot) }
+
+let starterDemo = ReadArticle(
+    id: "local_demo_01",
+    title: "Starter Demo",
+    sourcePlatform: "web",
+    sourceAuthor: "AnyRead",
+    publishedAt: "2026-12-01",
+    submittedBy: "demo",
+    paragraphs: [ArticleParagraph(id: "p0", index: 0, sentences: [ArticleSentence(id: "s0", index: 0, text: "Starter demo sentence.")])],
+    wordCount: 3,
+    sentenceCount: 1
+)
+let localOCR = ReadArticle(
+    id: "local_ocr_note_1",
+    title: "Offline Scanned Page",
+    sourcePlatform: "photo",
+    sourceAuthor: "Reader",
+    publishedAt: "2026-12-05",
+    submittedBy: "reader",
+    paragraphs: [ArticleParagraph(id: "p0", index: 0, sentences: [ArticleSentence(id: "s0", index: 0, text: "Offline OCR stays across switches.")])],
+    wordCount: 5,
+    sentenceCount: 1,
+    updatedAt: 1_765_000_100
+)
+var artA = ReadArticle(
+    id: "remote_art_a1",
+    title: "Server A Exclusive Essay",
+    sourcePlatform: "web",
+    sourceAuthor: "Alice",
+    publishedAt: "2026-12-05",
+    submittedBy: "claude",
+    paragraphs: [ArticleParagraph(id: "p0", index: 0, sentences: [ArticleSentence(id: "s0", index: 0, text: "Server A content.")])],
+    wordCount: 3,
+    sentenceCount: 1,
+    readProgress: 0.75,
+    lastParagraphIndex: 2,
+    isStarred: true,
+    updatedAt: 1_765_000_500
+)
+let vocA = VocabItem(id: "voc_a1", term: "resonate", meaning: "引起共鸣", status: .learning, updatedAt: 1_765_000_500)
+
+let artB = ReadArticle(
+    id: "remote_art_b1",
+    title: "Server B Separate Feed",
+    sourcePlatform: "youtube",
+    sourceAuthor: "Bob",
+    publishedAt: "2026-12-05",
+    submittedBy: "codex",
+    paragraphs: [ArticleParagraph(id: "p0", index: 0, sentences: [ArticleSentence(id: "s0", index: 0, text: "Server B content.")])],
+    wordCount: 3,
+    sentenceCount: 1,
+    readProgress: 0.30,
+    updatedAt: 1_765_000_900
+)
+let vocB = VocabItem(id: "voc_b1", term: "serendipity", meaning: "意外发现珍宝的运气", status: .new, updatedAt: 1_765_000_900)
+
+let storeAB = tmpRoot.appendingPathComponent("switch_aba", isDirectory: true)
+try FileManager.default.createDirectory(at: storeAB, withIntermediateDirectories: true)
+final class SeqBox {
+    var value: UInt64 = 1
+    func next() -> UInt64 {
+        defer { value += 1 }
+        return value
+    }
+}
+let seqBox = SeqBox()
+
+// Step 10a: Persist Server A state, switch A -> B, populate B, switch B -> A
+_ = try OriginLibraryDiskStore.persistStateSynchronously(
+    storeDir: storeAB,
+    ownerOriginKey: originA,
+    articles: [artA, localOCR],
+    vocabItems: [vocA],
+    sequence: seqBox.next()
+)
+let switchedToB = OriginLibraryDiskStore.switchOriginSynchronously(
+    storeDir: storeAB,
+    fromOriginKey: originA,
+    currentArticles: [artA, localOCR],
+    currentVocabItems: [vocA],
+    toOriginKey: originB,
+    pendingDeletedIdsForTarget: [],
+    starterArticlesProvider: { [starterDemo] },
+    allocateSequence: { seqBox.next() }
+)
+assert(switchedToB.articles.map(\.id) == ["local_ocr_note_1"], "Server B must NOT inherit Server A remote articles; must keep local OCR")
+assert(switchedToB.vocabItems.isEmpty, "Server B must start with empty vocab, isolated from Server A")
+
+_ = try OriginLibraryDiskStore.persistStateSynchronously(
+    storeDir: storeAB,
+    ownerOriginKey: originB,
+    articles: [artB, localOCR],
+    vocabItems: [vocB],
+    sequence: seqBox.next()
+)
+let switchedBackToA = OriginLibraryDiskStore.switchOriginSynchronously(
+    storeDir: storeAB,
+    fromOriginKey: originB,
+    currentArticles: [artB, localOCR],
+    currentVocabItems: [vocB],
+    toOriginKey: originA,
+    pendingDeletedIdsForTarget: [],
+    starterArticlesProvider: { [starterDemo] },
+    allocateSequence: { seqBox.next() }
+)
+assert(switchedBackToA.articles.map(\.id) == ["remote_art_a1", "local_ocr_note_1"])
+assert(switchedBackToA.articles.first?.readProgress == 0.75 && switchedBackToA.articles.first?.isStarred == true)
+assert(switchedBackToA.vocabItems.map(\.term) == ["resonate"])
+
+// Step 10b: Simulate SIGKILL immediately after preferences.json switched to Server B BEFORE global articles.json/vocab.json updated!
+// (Currently on disk in storeAB, global articles.json/vocab.json + library_manifest.json are owned by originA!)
+let recoveredOnBAfterKill = OriginLibraryDiskStore.bootstrapOrRecover(
+    storeDir: storeAB,
+    targetOrigin: originB,
+    legacyTokenOriginHint: originA,
+    pendingDeletedArticleIds: [],
+    starterArticlesProvider: { [starterDemo] }
+)
+assert(recoveredOnBAfterKill.articles.map(\.id) == ["remote_art_b1", "local_ocr_note_1"],
+       "Crash recovery on B MUST ignore A-owned articles.json and restore B's own snapshot!")
+assert(recoveredOnBAfterKill.vocabItems.map(\.term) == ["serendipity"],
+       "Crash recovery on B MUST ignore A-owned vocab.json and restore B's own vocab!")
+
+// Simulate reverse SIGKILL: global files now belong to B, but preferences.json still pointed to A!
+let recoveredOnAAfterKill = OriginLibraryDiskStore.bootstrapOrRecover(
+    storeDir: storeAB,
+    targetOrigin: originA,
+    legacyTokenOriginHint: originA,
+    pendingDeletedArticleIds: [],
+    starterArticlesProvider: { [starterDemo] }
+)
+assert(recoveredOnAAfterKill.articles.map(\.id) == ["remote_art_a1", "local_ocr_note_1"],
+       "Crash recovery on A MUST ignore B-owned articles.json and restore A's snapshot!")
+assert(recoveredOnAAfterKill.vocabItems.map(\.term) == ["resonate"])
+
+// Step 10c: Stale snapshot protection (1: out-of-order older async writeSequence rejected; 2: v1 stale origin_A.json vs newer articles.json)
+var newerArtA = artA
+newerArtA.readProgress = 0.94
+newerArtA.audioRevision = 4
+newerArtA.updatedAt = 1_765_009_000
+_ = try OriginLibraryDiskStore.persistStateSynchronously(
+    storeDir: storeAB,
+    ownerOriginKey: originA,
+    articles: [newerArtA, localOCR],
+    vocabItems: [vocA],
+    sequence: 500
+)
+var staleAsyncArtA = artA
+staleAsyncArtA.readProgress = 0.10
+_ = try OriginLibraryDiskStore.persistStateSynchronously(
+    storeDir: storeAB,
+    ownerOriginKey: originA,
+    articles: [staleAsyncArtA],
+    vocabItems: [],
+    sequence: 499 // older async write arriving late!
+)
+let afterLateAsync = OriginLibraryDiskStore.bootstrapOrRecover(
+    storeDir: storeAB,
+    targetOrigin: originA,
+    legacyTokenOriginHint: originA,
+    pendingDeletedArticleIds: [],
+    starterArticlesProvider: { [starterDemo] }
+)
+assert(afterLateAsync.articles.first?.readProgress == 0.94 && afterLateAsync.vocabItems.count == 1,
+       "Older writeSequence MUST NOT overwrite newer snapshot or global mirror!")
+
+// Legacy v1 upgrade where origin_<A>.json was stale (progress 0.10, empty vocab) while articles.json/vocab.json had progress 0.88 + vocA
+let storeLegacy = tmpRoot.appendingPathComponent("legacy_v1_upgrade", isDirectory: true)
+try FileManager.default.createDirectory(at: storeLegacy, withIntermediateDirectories: true)
+var staleV1Art = artA
+staleV1Art.readProgress = 0.10
+staleV1Art.updatedAt = 1_765_000_100
+let staleV1JSON = try JSONSerialization.data(withJSONObject: [
+    "remoteArticles": JSONSerialization.jsonObject(with: try JSONEncoder().encode([staleV1Art])),
+    "vocabItems": [],
+])
+try staleV1JSON.write(to: OriginLibraryDiskStore.originSnapshotURL(for: originA, in: storeLegacy))
+var liveGlobalArt = artA
+liveGlobalArt.readProgress = 0.88
+liveGlobalArt.audioRevision = 3
+liveGlobalArt.updatedAt = 1_765_002_000
+try JSONEncoder().encode([liveGlobalArt, localOCR]).write(to: OriginLibraryDiskStore.articlesURL(in: storeLegacy))
+try JSONEncoder().encode([vocA]).write(to: OriginLibraryDiskStore.vocabURL(in: storeLegacy))
+
+let upgradedLegacy = OriginLibraryDiskStore.bootstrapOrRecover(
+    storeDir: storeLegacy,
+    targetOrigin: originA,
+    legacyTokenOriginHint: originA,
+    pendingDeletedArticleIds: [],
+    starterArticlesProvider: { [starterDemo] }
+)
+assert(upgradedLegacy.articles.first?.readProgress == 0.88 && upgradedLegacy.articles.first?.audioRevision == 3,
+       "Stale v1 origin snapshot MUST NOT clobber newer articles.json progress/audioRevision during upgrade!")
+assert(upgradedLegacy.vocabItems.map(\.term) == ["resonate"],
+       "Stale v1 origin snapshot MUST NOT clobber newer vocab.json during upgrade!")
+
+print("[PASS] Swift 6 ServerOriginGuard, fail-closed API token guard, per-origin speech consent, scoped audio cache & crash-safe OriginLibraryDiskStore tests passed")
 '''
-    combined = "\n".join([origin_guard_swift, m_status.group(1), test_swift])
+    combined = "\n".join([
+        fsrs_swift,
+        origin_guard_swift,
+        models_core,
+        disk_store_swift,
+        m_status.group(1),
+        support_stubs,
+        test_swift,
+    ])
     res = subprocess.run(["swift", "-swift-version", "6", "-"], input=combined, text=True, capture_output=True)
     if res.returncode != 0:
         sys.stderr.write(res.stdout + res.stderr)
@@ -1459,12 +1807,19 @@ def check_open_source_hygiene() -> None:
 
     widget_plist = (ROOT / "ios" / "WidgetExtension" / "Info.plist").read_text(encoding="utf-8")
     project_yml = (ROOT / "ios" / "project.yml").read_text(encoding="utf-8")
+    app_entitlements = (ROOT / "ios" / "AnyRead.entitlements").read_text(encoding="utf-8")
+    widget_entitlements = (ROOT / "ios" / "WidgetExtension" / "AnyReadWidget.entitlements").read_text(encoding="utf-8")
+    compose_yml = (ROOT / "docker-compose.yml").read_text(encoding="utf-8")
     assert "<string>0.5.4</string>" in widget_plist and "<string>19</string>" in widget_plist, (
         "WidgetExtension/Info.plist version must match main app Info.plist (0.5.4 / 19)"
     )
-    assert "AnyReadWidgetExtension:" in project_yml and "app.anyread.ios.widget" in project_yml, (
-        "ios/project.yml must define AnyReadWidgetExtension target"
+    assert "AnyReadWidgetExtension:" in project_yml and "ANYREAD_BUNDLE_ID_BASE" in project_yml, (
+        "ios/project.yml must define AnyReadWidgetExtension target with parameterized ANYREAD_BUNDLE_ID_BASE"
     )
+    assert "$(ANYREAD_APP_GROUP_ID)" in app_entitlements and "$(ANYREAD_APP_GROUP_ID)" in widget_entitlements, (
+        "Main app and WidgetExtension entitlements must bind com.apple.security.application-groups to $(ANYREAD_APP_GROUP_ID)"
+    )
+    assert "READ_TRUSTED_PROXIES" in compose_yml, "docker-compose.yml must forward READ_TRUSTED_PROXIES"
 
     secret_re = re.compile(
         r"(sk-[A-Za-z0-9_-]{20,}|gsk_[A-Za-z0-9]{20,}|AIza[0-9A-Za-z_-]{30,}|BEGIN [A-Z ]*PRIVATE KEY|ghp_[A-Za-z0-9]{20,})"
