@@ -252,12 +252,35 @@ public struct DockGlassSurface<S: InsettableShape>: View {
         self.shape = shape
     }
 
-    public var body: some View {
-        Group {
-            if reduceTransparency {
-                shape.fill(Color(UIColor.secondarySystemBackground))
-                    .overlay(shape.strokeBorder(Color.primary.opacity(0.14), lineWidth: 0.5))
-            } else if #available(iOS 26.0, *) {
+    @ViewBuilder
+    private var fallbackMaterialSurface: some View {
+        shape.fill(.ultraThinMaterial)
+            .overlay(
+                shape.strokeBorder(
+                    LinearGradient(
+                        stops: [
+                            .init(color: .white.opacity(colorScheme == .dark ? 0.30 : 0.72), location: 0.0),
+                            .init(color: .white.opacity(colorScheme == .dark ? 0.10 : 0.24), location: 0.35),
+                            .init(color: .clear, location: 0.72),
+                            .init(color: .black.opacity(colorScheme == .dark ? 0.22 : 0.05), location: 1.0),
+                        ],
+                        startPoint: .topLeading,
+                        endPoint: .bottomTrailing
+                    ),
+                    lineWidth: 0.5
+                )
+            )
+            .shadow(color: .black.opacity(colorScheme == .dark ? 0.32 : 0.09), radius: 14, x: 0, y: 5)
+    }
+
+    @ViewBuilder
+    private var surfaceBody: some View {
+        if reduceTransparency {
+            shape.fill(Color(UIColor.secondarySystemBackground))
+                .overlay(shape.strokeBorder(Color.primary.opacity(0.14), lineWidth: 0.5))
+        } else {
+            #if compiler(>=6.2)
+            if #available(iOS 26.0, *) {
                 Color.clear
                     .glassEffect(.regular, in: shape)
                     .overlay(
@@ -267,27 +290,18 @@ public struct DockGlassSurface<S: InsettableShape>: View {
                         )
                     )
             } else {
-                shape.fill(.ultraThinMaterial)
-                    .overlay(
-                        shape.strokeBorder(
-                            LinearGradient(
-                                stops: [
-                                    .init(color: .white.opacity(colorScheme == .dark ? 0.30 : 0.72), location: 0.0),
-                                    .init(color: .white.opacity(colorScheme == .dark ? 0.10 : 0.24), location: 0.35),
-                                    .init(color: .clear, location: 0.72),
-                                    .init(color: .black.opacity(colorScheme == .dark ? 0.22 : 0.05), location: 1.0),
-                                ],
-                                startPoint: .topLeading,
-                                endPoint: .bottomTrailing
-                            ),
-                            lineWidth: 0.5
-                        )
-                    )
-                    .shadow(color: .black.opacity(colorScheme == .dark ? 0.32 : 0.09), radius: 14, x: 0, y: 5)
+                fallbackMaterialSurface
             }
+            #else
+            fallbackMaterialSurface
+            #endif
         }
-        .allowsHitTesting(false)
-        .accessibilityHidden(true)
+    }
+
+    public var body: some View {
+        surfaceBody
+            .allowsHitTesting(false)
+            .accessibilityHidden(true)
     }
 }
 
