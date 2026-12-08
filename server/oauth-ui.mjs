@@ -483,7 +483,7 @@ export function renderConsolePage({
         <button class="primary" type="submit" name="speech_action" value="save">加密保存配置</button>
       </div>
     </form>
-    <p class="row-meta" style="margin-top:10px">密钥以 AES-256-GCM 静态加密存放（单向只写、不可读回明文），供 Agent 处理视频链接抽轨对齐与拟真音轨合成；在 iOS App「设置 → 语音与音轨」保存时亦会自动同步至此。</p>
+    <p class="row-meta" style="margin-top:10px">密钥以 AES-256-GCM 静态加密存放（单向只写、不可读回明文），供 Agent 处理视频链接抽轨对齐与拟真音轨合成；亦可在 iOS App「设置 → 语音与音轨」按当前服务器显式开启语音密钥云同步后推送至此。</p>
   </div>
 
   <div class="card">

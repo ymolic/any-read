@@ -53,7 +53,7 @@ public actor TranslationService {
         cfg.timeoutIntervalForRequest = 20
         cfg.timeoutIntervalForResource = 30
         cfg.requestCachePolicy = .reloadIgnoringLocalCacheData
-        return URLSession(configuration: cfg)
+        return URLSession(configuration: cfg, delegate: SameOriginAPIRedirectDelegate(), delegateQueue: nil)
     }()
 
     public func translate(

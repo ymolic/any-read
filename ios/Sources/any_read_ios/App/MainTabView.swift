@@ -2,6 +2,7 @@ import AnyDiagnostics
 import SwiftUI
 
 public struct MainTabView: View {
+    @Environment(\.scenePhase) private var scenePhase
     @ObservedObject private var store = ReadLibraryStore.shared
     @State private var selectedTab: Int = 0
     @State private var deepLinkTriggerReview: Bool = false
@@ -57,6 +58,11 @@ public struct MainTabView: View {
                 event: "tab_selected",
                 fields: ["tab": .string(Self.tabLabel(next))]
             )
+        }
+        .onChange(of: scenePhase) { phase in
+            if phase == .background {
+                store.flushPendingDiskWrites()
+            }
         }
         .onOpenURL { url in
             handleDeepLink(url)

@@ -284,6 +284,7 @@ public final class AppUpdateService: ObservableObject {
         guard handoffState == .suspendedWaitingSystemInstall else { return }
         let gen = handoffGeneration
         let trace = activeInstallTraceId
+        ReadLibraryStore.shared.flushPendingDiskWrites()
         Task { try? await AppDiagnostics.logger.flush() }
         DispatchQueue.main.asyncAfter(deadline: .now() + 6.0) { [weak self] in
             guard let self,
@@ -292,6 +293,7 @@ public final class AppUpdateService: ObservableObject {
                   UIApplication.shared.applicationState == .background else {
                 return
             }
+            ReadLibraryStore.shared.flushPendingDiskWrites()
             AppDiagnostics.logger.log(
                 .error,
                 module: "update",
@@ -312,6 +314,7 @@ public final class AppUpdateService: ObservableObject {
         SpeechService.shared.stop()
         AudioTrackPlayer.shared.stop()
         ReadLibraryStore.shared.savePreferences()
+        ReadLibraryStore.shared.flushPendingDiskWrites()
         AppDiagnostics.logger.log(
             .info,
             module: "update",
@@ -329,6 +332,7 @@ public final class AppUpdateService: ObservableObject {
             UIControl().sendAction(#selector(URLSessionTask.suspend), to: UIApplication.shared, for: nil)
         }
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.52) {
+            ReadLibraryStore.shared.flushPendingDiskWrites()
             Darwin.exit(0)
         }
         #endif
@@ -340,6 +344,7 @@ public final class AppUpdateService: ObservableObject {
         SpeechService.shared.stop()
         AudioTrackPlayer.shared.stop()
         ReadLibraryStore.shared.savePreferences()
+        ReadLibraryStore.shared.flushPendingDiskWrites()
         AppDiagnostics.logger.log(
             .info,
             module: "update",

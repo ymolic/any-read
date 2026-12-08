@@ -28,8 +28,7 @@ targets:
           - "Resources/**"
       - path: Sources/any_read_ios/Resources
         buildPhase: resources
-      - path: Resources/AppIcon.png
-        buildPhase: resources
+      - path: Resources/Assets.xcassets
     info:
       path: Info.plist
       properties:
@@ -43,6 +42,7 @@ targets:
         PRODUCT_BUNDLE_IDENTIFIER: $(ANYREAD_BUNDLE_ID_BASE)
         CODE_SIGN_ENTITLEMENTS: AnyRead.entitlements
         PRODUCT_NAME: AnyRead
+        ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
         SWIFT_VERSION: "6.0"
         TARGETED_DEVICE_FAMILY: "1,2"
         GENERATE_INFOPLIST_FILE: NO

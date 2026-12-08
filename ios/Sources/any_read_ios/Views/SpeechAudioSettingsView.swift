@@ -156,8 +156,10 @@ public struct SpeechAudioSettingsView: View {
                             event: "speech_auth_cleared",
                             fields: ["provider": .string("groq")]
                         )
-                        groqStatusText = "已清除 Groq 密钥"
-                        Task { await store.syncSpeechConfigToServer(clearGroqKey: true) }
+                        groqStatusText = "已清除本机 Groq 密钥"
+                        if store.hasServerToken && store.isCurrentOriginSpeechSyncAuthorized {
+                            Task { await store.syncSpeechConfigToServer(clearGroqKey: true) }
+                        }
                     } label: {
                         UnifiedActionRow(icon: "trash", title: "清除 Groq 密钥", isDestructive: true)
                     }
@@ -339,8 +341,10 @@ public struct SpeechAudioSettingsView: View {
                             event: "speech_auth_cleared",
                             fields: ["provider": .string("deepgram")]
                         )
-                        deepgramStatusText = "已清除 Deepgram 密钥"
-                        Task { await store.syncSpeechConfigToServer(clearDeepgramKey: true) }
+                        deepgramStatusText = "已清除本机 Deepgram 密钥"
+                        if store.hasServerToken && store.isCurrentOriginSpeechSyncAuthorized {
+                            Task { await store.syncSpeechConfigToServer(clearDeepgramKey: true) }
+                        }
                     } label: {
                         UnifiedActionRow(icon: "trash", title: "清除 Deepgram 密钥", isDestructive: true)
                     }

@@ -112,19 +112,23 @@ public enum AnyReadAPIError: LocalizedError, StructuredDiagnosticError, Sendable
     }
 }
 
-private final class SameOriginAPIRedirectDelegate: NSObject, URLSessionTaskDelegate, Sendable {
-    private static func originTuple(_ url: URL?) -> (String, String, Int)? {
+public final class SameOriginAPIRedirectDelegate: NSObject, URLSessionTaskDelegate, Sendable {
+    public override init() {
+        super.init()
+    }
+
+    public static func originTuple(_ url: URL?) -> (String, String, Int)? {
         guard let url,
               let scheme = url.scheme?.lowercased(),
               (scheme == "http" || scheme == "https"),
-              let host = url.host?.lowercased(),
-              !host.isEmpty else {
+              let rawHost = url.host?.trimmingCharacters(in: CharacterSet(charactersIn: "[]")).lowercased(),
+              !rawHost.isEmpty else {
             return nil
         }
-        return (scheme, host, url.port ?? (scheme == "https" ? 443 : 80))
+        return (scheme, rawHost, url.port ?? (scheme == "https" ? 443 : 80))
     }
 
-    func urlSession(
+    public func urlSession(
         _ session: URLSession,
         task: URLSessionTask,
         willPerformHTTPRedirection response: HTTPURLResponse,
@@ -137,7 +141,7 @@ private final class SameOriginAPIRedirectDelegate: NSObject, URLSessionTaskDeleg
             completionHandler(request)
             return
         }
-        // Never follow cross-origin redirects with Any Read API requests or credentials.
+        // Never follow cross-origin redirects with API requests or provider credentials.
         completionHandler(nil)
     }
 }

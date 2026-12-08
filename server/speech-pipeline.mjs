@@ -1638,7 +1638,7 @@ export async function transcribeAudioWords({ audioPath, mimeType = 'audio/mp4', 
   if (!canGroq && !canDeepgram) {
     throw pipelineError(
       400,
-      '服务端尚未配置 Groq 或 Deepgram 密钥。请在 iOS App「设置 → 语音与音轨」点击保存自动同步，或前往服务端网页控制台 (/console) 填写密钥后重试。',
+      '服务端尚未配置 Groq 或 Deepgram 密钥。请在 iOS App「设置 → 语音与音轨」开启「同步语音密钥至当前服务端」并保存，或前往服务端网页控制台 (/console) 填写密钥后重试。',
       'missing_speech_keys',
     );
   }
@@ -1777,7 +1777,7 @@ export async function synthesizeAuraAudio({
   if (!dgKey || speechConfig?.deepgramEnabled === false) {
     throw pipelineError(
       400,
-      '服务端尚未配置 Deepgram API Key。请在 iOS App「设置 → 语音与音轨」点击保存自动同步，或前往服务端网页控制台 (/console) 填写密钥后重试。',
+      '服务端尚未配置 Deepgram API Key。请在 iOS App「设置 → 语音与音轨」开启「同步语音密钥至当前服务端」并保存，或前往服务端网页控制台 (/console) 填写密钥后重试。',
       'missing_deepgram_key',
     );
   }

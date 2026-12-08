@@ -108,8 +108,18 @@ if (cmd === 'create') {
     console.error('--id is required');
     process.exit(1);
   }
-  const r = db.prepare('UPDATE access_tokens SET revoked_at = ? WHERE id = ? AND revoked_at IS NULL').run(Date.now(), id);
-  console.log(JSON.stringify({ ok: r.changes > 0, id }));
+  const now = Date.now();
+  const r = db.prepare('UPDATE access_tokens SET revoked_at = ? WHERE id = ? AND revoked_at IS NULL').run(now, id);
+  const hasRefreshTable = Boolean(
+    db.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'oauth_refresh_tokens'").get(),
+  );
+  let refreshRevoked = 0;
+  if (hasRefreshTable) {
+    refreshRevoked = db.prepare(
+      'UPDATE oauth_refresh_tokens SET revoked_at = ? WHERE (access_token_id = ? OR id = ?) AND revoked_at IS NULL',
+    ).run(now, id, id).changes;
+  }
+  console.log(JSON.stringify({ ok: r.changes > 0 || refreshRevoked > 0, id, refresh_tokens_revoked: refreshRevoked }));
 } else if (cmd === 'arm-reset') {
   const minutes = Math.max(1, Math.min(60, Number(flags.minutes || 20)));
   const keepManualTokens = flags['keep-manual-tokens'] === '1' || flags['keep-manual-tokens'] === 'true';

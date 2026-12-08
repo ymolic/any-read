@@ -187,6 +187,7 @@ public struct ReaderView: View {
     @State private var preferSystemTTS: Bool = false
     @State private var pendingPostToolsAudioAction: PendingAudioModalAction? = nil
     @State private var activeSelection: LookupSelection? = nil
+    @State private var lastSelectionSnapshot: LookupSelection? = nil
     @State private var showDetailSheet: Bool = false
     @State private var detailAutoStartAI: Bool = false
     @State private var popoverHeight: CGFloat = 186
@@ -275,7 +276,8 @@ public struct ReaderView: View {
                 }
 
                 // In-place anchored floating lookup popover (untouched per user preference; zero scroll shift)
-                if let selBinding = activeSelectionBinding {
+                if let currentSelection = activeSelection {
+                    let selBinding = makeSelectionBinding(fallback: currentSelection)
                     Color.black.opacity(0.001)
                         .ignoresSafeArea()
                         .onTapGesture {
@@ -335,12 +337,21 @@ public struct ReaderView: View {
                 .allowsHitTesting(false)
                 .accessibilityHidden(true)
         }
+        .onChange(of: activeSelection) { next in
+            if let next {
+                lastSelectionSnapshot = next
+            }
+        }
         .sheet(isPresented: $showAppearanceSheet) {
             ReaderTypographySheet()
         }
         .sheet(isPresented: $showDetailSheet) {
-            if let selBinding = activeSelectionBinding {
-                LookupDetailSheet(article: article, selection: selBinding, autoStartAI: detailAutoStartAI)
+            if let snapshot = activeSelection ?? lastSelectionSnapshot {
+                LookupDetailSheet(
+                    article: article,
+                    selection: makeSelectionBinding(fallback: snapshot),
+                    autoStartAI: detailAutoStartAI
+                )
             }
         }
         .sheet(isPresented: $showToolsSheet, onDismiss: {
@@ -411,6 +422,7 @@ public struct ReaderView: View {
                 ) { updated in
                     article = updated
                     preferSystemTTS = false
+                    Task { _ = await rebuildPhraseCache(for: updated, traceId: sessionTraceId) }
                 }
             }
         }
@@ -423,6 +435,7 @@ public struct ReaderView: View {
                 ) { updated in
                     article = updated
                     preferSystemTTS = false
+                    Task { _ = await rebuildPhraseCache(for: updated, traceId: sessionTraceId) }
                 }
             }
         }
@@ -466,11 +479,15 @@ public struct ReaderView: View {
         }
     }
 
-    private var activeSelectionBinding: Binding<LookupSelection>? {
-        guard activeSelection != nil else { return nil }
-        return Binding(
-            get: { activeSelection! },
-            set: { activeSelection = $0 }
+    private func makeSelectionBinding(fallback: LookupSelection) -> Binding<LookupSelection> {
+        Binding(
+            get: { activeSelection ?? lastSelectionSnapshot ?? fallback },
+            set: { newValue in
+                lastSelectionSnapshot = newValue
+                if activeSelection != nil {
+                    activeSelection = newValue
+                }
+            }
         )
     }
 
@@ -1683,6 +1700,7 @@ public struct ReaderView: View {
             audioPipeline.runDeepgramAuraSynthesis(article: article, store: store) { updated in
                 article = updated
                 preferSystemTTS = false
+                Task { _ = await rebuildPhraseCache(for: updated, traceId: sessionTraceId) }
             }
         case .playTrack:
             preferSystemTTS = false
@@ -1690,11 +1708,13 @@ public struct ReaderView: View {
         case .realignTrack:
             audioPipeline.runRealignExistingTrack(article: article, store: store) { updated in
                 article = updated
+                Task { _ = await rebuildPhraseCache(for: updated, traceId: sessionTraceId) }
             }
         case .deleteTrack:
             Task { @MainActor in
                 if let cleared = await store.removeArticleAudioTrack(articleId: article.id, traceId: sessionTraceId) {
                     article = cleared
+                    _ = await rebuildPhraseCache(for: cleared, traceId: sessionTraceId)
                 }
             }
         }
@@ -1733,6 +1753,7 @@ public struct ReaderView: View {
                 "anchor_ready": .bool(sel.anchorRect != .zero),
             ]
         )
+        lastSelectionSnapshot = sel
         AppMotion.animate(.easeOut(duration: 0.14), reduceMotion: reduceMotion) {
             activeSelection = sel
         }
@@ -1804,38 +1825,14 @@ public struct ReaderView: View {
             }
             isLoadingBody = false
         } else {
-            Task {
+            Task { @MainActor in
                 if let loaded = await store.loadArticleDetailIfNeeded(articleId: article.id, traceId: trace) {
                     article = loaded
+                    _ = await rebuildPhraseCache(for: loaded, traceId: trace)
                 }
             }
         }
-        let paragraphs = article.paragraphs
-        let phraseStart = AppDiagnostics.nowMonotonic()
-        let computed = await Task.detached(priority: .userInitiated) {
-            var map: [String: [DetectedPhraseSpan]] = [:]
-            for p in paragraphs {
-                for s in p.sentences {
-                    map[s.id] = LocalDictionaryEngine.shared.detectPhrases(in: s)
-                }
-            }
-            return map
-        }.value
-        phraseCache = computed
-        let totalPhraseSpans = computed.values.reduce(0) { $0 + $1.count }
-        AppDiagnostics.logger.log(
-            .debug,
-            module: "reader",
-            event: "phrase_cache_ready",
-            traceId: trace,
-            fields: [
-                "article_ref": .string(AppDiagnostics.shortRef(article.id)),
-                "para_count": .integer(Int64(paragraphs.count)),
-                "sentence_count": .integer(Int64(computed.count)),
-                "phrase_count": .integer(Int64(totalPhraseSpans)),
-                "elapsed_ms": .integer(AppDiagnostics.elapsedMS(since: phraseStart)),
-            ]
-        )
+        let computed = await rebuildPhraseCache(for: article, traceId: trace)
 
         if let targetJump = initialJumpParagraphIndex,
            !didPerformInitialJump,
@@ -1892,7 +1889,7 @@ public struct ReaderView: View {
                 let phrases = computed[targetSent.id] ?? []
                 let idx = tokens.firstIndex(where: { $0.text.lowercased() == "boils" }) ?? 0
                 let matched = phrases.first(where: { $0.text.lowercased().contains("boils") }) ?? phrases.first
-                activeSelection = LookupSelection(
+                let sel = LookupSelection(
                     paragraphIndex: 0,
                     sentenceIndex: targetSent.index,
                     paragraph: firstPara,
@@ -1904,6 +1901,8 @@ public struct ReaderView: View {
                     matchedPhrase: matched,
                     anchorRect: .zero
                 )
+                lastSelectionSnapshot = sel
+                activeSelection = sel
                 if mode == "detail_ai" {
                     detailAutoStartAI = false
                     showDetailSheet = true
@@ -1911,6 +1910,38 @@ public struct ReaderView: View {
             }
         }
         #endif
+    }
+
+    @discardableResult
+    private func rebuildPhraseCache(for targetArticle: ReadArticle, traceId: String) async -> [String: [DetectedPhraseSpan]] {
+        let paragraphs = targetArticle.paragraphs
+        let phraseStart = AppDiagnostics.nowMonotonic()
+        let computed = await Task.detached(priority: .userInitiated) {
+            var map: [String: [DetectedPhraseSpan]] = [:]
+            for p in paragraphs {
+                for s in p.sentences {
+                    map[s.id] = LocalDictionaryEngine.shared.detectPhrases(in: s)
+                }
+            }
+            return map
+        }.value
+        guard article.id == targetArticle.id else { return computed }
+        phraseCache = computed
+        let totalPhraseSpans = computed.values.reduce(0) { $0 + $1.count }
+        AppDiagnostics.logger.log(
+            .debug,
+            module: "reader",
+            event: "phrase_cache_ready",
+            traceId: traceId,
+            fields: [
+                "article_ref": .string(AppDiagnostics.shortRef(targetArticle.id)),
+                "para_count": .integer(Int64(paragraphs.count)),
+                "sentence_count": .integer(Int64(computed.count)),
+                "phrase_count": .integer(Int64(totalPhraseSpans)),
+                "elapsed_ms": .integer(AppDiagnostics.elapsedMS(since: phraseStart)),
+            ]
+        )
+        return computed
     }
 }
 

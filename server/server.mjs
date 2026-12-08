@@ -1226,13 +1226,19 @@ const authFailBuckets = new Map();
 const dcrBuckets = new Map();
 
 function normalizeRateLimitIp(rawIp) {
-  const cleaned = String(rawIp || '').trim().replace(/^::ffff:/i, '').split('%')[0];
-  const fam = isIP(cleaned);
-  if (fam === 6) {
-    return cleaned.toLowerCase().split(':').slice(0, 4).join(':') + '::/64';
+  const parsed = ipToBigInt(rawIp);
+  if (!parsed) return 'unknown';
+  if (parsed.family === 6) {
+    const prefix64 = parsed.value >> 64n;
+    const g0 = Number((prefix64 >> 48n) & 0xffffn).toString(16);
+    const g1 = Number((prefix64 >> 32n) & 0xffffn).toString(16);
+    const g2 = Number((prefix64 >> 16n) & 0xffffn).toString(16);
+    const g3 = Number(prefix64 & 0xffffn).toString(16);
+    return `${g0}:${g1}:${g2}:${g3}::/64`;
   }
-  if (fam === 4) {
-    return cleaned;
+  if (parsed.family === 4) {
+    const v = parsed.value;
+    return `${Number((v >> 24n) & 0xffn)}.${Number((v >> 16n) & 0xffn)}.${Number((v >> 8n) & 0xffn)}.${Number(v & 0xffn)}`;
   }
   return 'unknown';
 }
@@ -2530,7 +2536,7 @@ async function attachArticleAudioOp({
     const consoleHint = configuredPublicOrigin ? `${configuredPublicOrigin}/console` : '服务端网页控制台 (/console)';
     throw httpError(
       400,
-      `服务端尚未配置 Groq 或 Deepgram 密钥。请在 iOS App「设置 → 语音与音轨」点击保存自动同步，或前往 ${consoleHint} 填写密钥后重试。`,
+      `服务端尚未配置 Groq 或 Deepgram 密钥。请在 iOS App「设置 → 语音与音轨」开启「同步语音密钥至当前服务端」并保存，或前往 ${consoleHint} 填写密钥后重试。`,
     );
   }
 
@@ -2683,7 +2689,7 @@ async function synthesizeArticleAudioOp({ articleId, voiceId, force = false, wai
     const consoleHint = configuredPublicOrigin ? `${configuredPublicOrigin}/console` : '服务端网页控制台 (/console)';
     throw httpError(
       400,
-      `服务端尚未配置 Deepgram API Key。请在 iOS App「设置 → 语音与音轨」点击保存自动同步，或前往 ${consoleHint} 填写密钥后重试。`,
+      `服务端尚未配置 Deepgram API Key。请在 iOS App「设置 → 语音与音轨」开启「同步语音密钥至当前服务端」并保存，或前往 ${consoleHint} 填写密钥后重试。`,
     );
   }
 
@@ -3974,13 +3980,20 @@ async function handleRequest(req, res) {
   }
 
   if (method === 'POST' && sub === '/auth/password') {
-    if (!principal.userId) return fail(res, 403, '仅账号登录会话支持修改密码');
+    if (principal.kind !== 'app_session' || !principal.userId) {
+      return fail(res, 403, '仅账号登录会话支持修改密码');
+    }
+    const ip = clientIp(req);
+    if (isRateLimited(ip, 15)) {
+      return fail(res, 429, '尝试次数过多，请 10 分钟后再试');
+    }
     const body = await readJSON(req, 16 * 1024);
     const oldPassword = String(body.old_password || '');
     const newPassword = String(body.new_password || '');
     if (newPassword.length < 8 || newPassword.length > 128) return fail(res, 400, '新密码长度需为 8–128 位');
     const user = stmt('SELECT id, username, password_hash FROM users WHERE id = ?').get(principal.userId);
     if (!user || !verifyPassword(oldPassword, user.password_hash)) {
+      recordAuthFailure(ip);
       return fail(res, 401, '原密码不正确');
     }
     const now = Date.now();

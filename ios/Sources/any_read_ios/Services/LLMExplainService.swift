@@ -83,7 +83,7 @@ public actor LLMExplainService {
         cfg.timeoutIntervalForRequest = 45
         cfg.timeoutIntervalForResource = 120
         cfg.requestCachePolicy = .reloadIgnoringLocalCacheData
-        return URLSession(configuration: cfg)
+        return URLSession(configuration: cfg, delegate: SameOriginAPIRedirectDelegate(), delegateQueue: nil)
     }()
 
     public func streamExplain(

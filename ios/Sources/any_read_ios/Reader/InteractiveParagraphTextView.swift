@@ -306,11 +306,17 @@ public struct InteractiveEnglishTextView: UIViewRepresentable {
                     let vocabBg = isDark
                         ? UIColor(red: 0.92, green: 0.56, blue: 0.25, alpha: 0.16)
                         : UIColor(red: 0.90, green: 0.50, blue: 0.18, alpha: 0.11)
-                    for token in tokens where parent.activeVocabTerms.contains(token.text.lowercased()) {
+                    for token in tokens where parent.activeVocabTerms.contains(token.text.lowercased())
+                        && token.nsRange.location >= 0
+                        && token.nsRange.length > 0
+                        && token.nsRange.location + token.nsRange.length <= sentAttr.length {
                         sentAttr.addAttribute(.backgroundColor, value: vocabBg, range: token.nsRange)
                         shadedVocabRanges.append(token.nsRange)
                     }
-                    for ph in phrases where parent.activeVocabTerms.contains(ph.text.lowercased()) {
+                    for ph in phrases where parent.activeVocabTerms.contains(ph.text.lowercased())
+                        && ph.nsRange.location >= 0
+                        && ph.nsRange.length > 0
+                        && ph.nsRange.location + ph.nsRange.length <= sentAttr.length {
                         sentAttr.addAttribute(.backgroundColor, value: vocabBg, range: ph.nsRange)
                         shadedVocabRanges.append(ph.nsRange)
                     }
@@ -322,7 +328,9 @@ public struct InteractiveEnglishTextView: UIViewRepresentable {
                         ? UIColor.white.withAlphaComponent(0.24)
                         : UIColor.black.withAlphaComponent(0.22)
                     let underlineStyle = NSUnderlineStyle.single.rawValue | NSUnderlineStyle.patternDot.rawValue
-                    for ph in phrases where ph.nsRange.location + ph.nsRange.length <= sentAttr.length {
+                    for ph in phrases where ph.nsRange.location >= 0
+                        && ph.nsRange.length > 0
+                        && ph.nsRange.location + ph.nsRange.length <= sentAttr.length {
                         let alreadyVocabShaded = shadedVocabRanges.contains {
                             $0.location == ph.nsRange.location && $0.length == ph.nsRange.length
                         }
@@ -356,7 +364,7 @@ public struct InteractiveEnglishTextView: UIViewRepresentable {
                            sel.selectedStartTokenIndex >= 0,
                            sel.selectedStartTokenIndex < tokens.count {
                             let r = tokens[sel.selectedStartTokenIndex].nsRange
-                            if r.location + r.length <= sentAttr.length {
+                            if r.location >= 0 && r.length > 0 && r.location + r.length <= sentAttr.length {
                                 sentAttr.addAttribute(.backgroundColor, value: tapHighlight, range: r)
                             }
                         }
@@ -367,11 +375,14 @@ public struct InteractiveEnglishTextView: UIViewRepresentable {
                                sel.selectedEndTokenIndex < tokens.count {
                                 let startLoc = tokens[sel.selectedStartTokenIndex].nsRange.location
                                 let endTok = tokens[sel.selectedEndTokenIndex].nsRange
-                                let r = NSRange(location: startLoc, length: (endTok.location + endTok.length) - startLoc)
-                                if r.location + r.length <= sentAttr.length {
+                                let endLoc = endTok.location + endTok.length
+                                if startLoc >= 0 && endLoc > startLoc && endLoc <= sentAttr.length {
+                                    let r = NSRange(location: startLoc, length: endLoc - startLoc)
                                     sentAttr.addAttribute(.backgroundColor, value: tapHighlight, range: r)
                                 }
                             } else if let ph = sel.matchedPhrase,
+                                      ph.nsRange.location >= 0,
+                                      ph.nsRange.length > 0,
                                       ph.nsRange.location + ph.nsRange.length <= sentAttr.length {
                                 sentAttr.addAttribute(.backgroundColor, value: tapHighlight, range: ph.nsRange)
                             }

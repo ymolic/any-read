@@ -164,6 +164,20 @@ def check_swift_static_hygiene() -> None:
     assert not missing_modules, f"Missing expected diagnostic modules: {sorted(missing_modules)}"
     assert total_log_calls >= 50, f"Expected comprehensive logging (>= 50 call sites), found {total_log_calls}"
 
+    reader_src = (SWIFT_DIR / "Views" / "ReaderView.swift").read_text(encoding="utf-8")
+    assert "activeSelection!" not in reader_src, "ReaderView must never force-unwrap activeSelection!"
+    app_theme_src = (SWIFT_DIR / "Core" / "AppTheme.swift").read_text(encoding="utf-8")
+    assert "canImport(FoundationModels)" in app_theme_src, "AppTheme glassEffect must guard canImport(FoundationModels)"
+    for svc_name, min_delegates in [
+        ("LLMExplainService.swift", 1),
+        ("TranslationService.swift", 1),
+        ("SpeechAudioServices.swift", 3),
+    ]:
+        svc_src = (SWIFT_DIR / "Services" / svc_name).read_text(encoding="utf-8")
+        assert svc_src.count("SameOriginAPIRedirectDelegate()") >= min_delegates, (
+            f"{svc_name} must attach SameOriginAPIRedirectDelegate() to all URLSessions"
+        )
+
     print(
         f"[PASS] Static hygiene & diagnostics contract verified across {len(swift_files)} Swift files "
         f"({total_log_calls} log sites, {len(seen_modules)} modules, {len(seen_field_keys)} privacy-safe field keys)"
@@ -465,12 +479,15 @@ assert(decodedLegacyPrefs.reviewRecallMode == "recognition", "Legacy prefs must 
 assert(decodedLegacyPrefs.serverBaseURL == "https://read.example.com/v1")
 assert(decodedLegacyPrefs.activeLLMProviderId == "openai")
 assert(decodedLegacyPrefs.fontSize == 20.0 && decodedLegacyPrefs.showBilingualDefault == true)
+assert(decodedLegacyPrefs.dismissedStarterArticleIds.isEmpty, "Legacy prefs must default dismissedStarterArticleIds to empty")
 
 var clozePrefs = ReaderPreferences()
 clozePrefs.reviewRecallMode = ReviewRecallMode.clozeProduction.rawValue
+clozePrefs.dismissedStarterArticleIds = ["local_demo_douyin_01"]
 let encodedClozePrefs = try JSONEncoder().encode(clozePrefs)
 let roundTripClozePrefs = try JSONDecoder().decode(ReaderPreferences.self, from: encodedClozePrefs)
 assert(roundTripClozePrefs.reviewRecallMode == "clozeProduction")
+assert(roundTripClozePrefs.dismissedStarterArticleIds == ["local_demo_douyin_01"])
 assert(ReviewRecallMode(storedValue: roundTripClozePrefs.reviewRecallMode) == .clozeProduction)
 assert(ReviewRecallMode(storedValue: "cloze") == .clozeProduction)
 assert(ReviewRecallMode(storedValue: "unknown_future_mode") == .recognition)
@@ -1320,6 +1337,33 @@ assert((try? APISegmentProbe.encodePathSegment("..")) == nil, "Must reject dot-d
 assert((try? APISegmentProbe.encodePathSegment("art/../admin")) == nil, "Must reject slash in path segment")
 assert((try? APISegmentProbe.encodePathSegment("   ")) == nil)
 
+// 9. IPv6 [::1] & subpath (/read/v1, /subpath/v1) remote audio URL resolution + exact audioBearer matching
+let sampleAudioArticle = ReadArticle(
+    id: "art_ipv6_01",
+    title: "IPv6 & Subpath Audio Probe",
+    sourcePlatform: "web",
+    sourceAuthor: "Tester",
+    publishedAt: "2026-12-08",
+    submittedBy: "tester",
+    audioUrl: "/v1/articles/art_ipv6_01/audio",
+    audioSource: "original",
+    paragraphs: [],
+    wordCount: 0,
+    sentenceCount: 0
+)
+let resolvedIPv6 = AudioTrackOriginProbe.resolveRemoteAudioURL(article: sampleAudioArticle, serverBaseURL: "http://[::1]:9620/v1")
+assert(resolvedIPv6?.absoluteString == "http://[::1]:9620/v1/articles/art_ipv6_01/audio", "IPv6 literal brackets must be preserved, got \(String(describing: resolvedIPv6))")
+assert(AudioTrackOriginProbe.audioBearer(for: resolvedIPv6!, articleId: "art_ipv6_01", serverBaseURL: "http://[::1]:9620/v1", token: "tok_v6") == "tok_v6")
+
+let resolvedReadSub = AudioTrackOriginProbe.resolveRemoteAudioURL(article: sampleAudioArticle, serverBaseURL: "https://read.example.com/read/v1")
+assert(resolvedReadSub?.absoluteString == "https://read.example.com/read/v1/articles/art_ipv6_01/audio")
+assert(AudioTrackOriginProbe.audioBearer(for: resolvedReadSub!, articleId: "art_ipv6_01", serverBaseURL: "https://read.example.com/read/v1", token: "tok_read") == "tok_read")
+
+let resolvedCustomSub = AudioTrackOriginProbe.resolveRemoteAudioURL(article: sampleAudioArticle, serverBaseURL: "https://gw.example.com/anyread/v1/")
+assert(resolvedCustomSub?.absoluteString == "https://gw.example.com/anyread/v1/articles/art_ipv6_01/audio")
+assert(AudioTrackOriginProbe.audioBearer(for: resolvedCustomSub!, articleId: "art_ipv6_01", serverBaseURL: "https://gw.example.com/anyread/v1/", token: "tok_sub") == "tok_sub")
+assert(AudioTrackOriginProbe.audioBearer(for: externalPodcastURL, articleId: "art_ipv6_01", serverBaseURL: "https://gw.example.com/anyread/v1/", token: "tok_sub") == "")
+
 print("[PASS] Swift 6 TranscriptAligner, TTSChunkPlanner, ASR parsers, AudioDiskCache LRU, SameOrigin guard & AudioSentenceTimelineEngine tests passed")
 '''
     combined = "\n".join([fsrs_swift, origin_guard_swift, models_core, aligner_swift, stubs_and_probes, test_swift])
@@ -1348,12 +1392,20 @@ def check_server_origin_guard_and_sync_isolation_swift6() -> None:
     assert m_status, "Could not locate ServerAuthStatus in AnyReadAPIClient.swift"
 
     m_api_err = re.search(
-        r"(public enum AnyReadAPIError: LocalizedError.*?)(?=\nprivate final class SameOriginAPIRedirectDelegate)",
+        r"(public enum AnyReadAPIError: LocalizedError.*?)(?=\n(?:public|private) final class SameOriginAPIRedirectDelegate)",
         api_raw,
         re.DOTALL,
     )
     assert m_api_err, "Could not locate AnyReadAPIError in AnyReadAPIClient.swift"
     api_err_clean = m_api_err.group(1).replace(", StructuredDiagnosticError", "")
+
+    store_raw = (SWIFT_DIR / "Services" / "ReadLibraryStore.swift").read_text(encoding="utf-8")
+    m_merge_ann = re.search(
+        r"(public nonisolated static func mergeAnnotationsPreservingLocal\(.*?\n    \})",
+        store_raw,
+        re.DOTALL,
+    )
+    assert m_merge_ann, "Could not locate mergeAnnotationsPreservingLocal in ReadLibraryStore.swift"
 
     m_registry = re.search(
         r"(private final class TokenOriginRegistry: @unchecked Sendable \{.*?\n\})",
@@ -1403,6 +1455,7 @@ def check_server_origin_guard_and_sync_isolation_swift6() -> None:
         f"public enum APIClientFailClosedProbe {{\n{m_validate_target.group(1).replace('nonisolated ', '')}\n}}\n"
         f"{m_cache_entries.group(1)}\n"
         f"public enum ScopedAudioCacheProbe {{\n{m_cache_statics.group(1)}\n}}\n"
+        f"public enum AnnotationMergeProbe {{\n{m_merge_ann.group(1).replace('nonisolated ', '')}\n}}\n"
         f"{m_speech_cfg.group(1)}\n"
     )
 
@@ -1758,6 +1811,86 @@ assert(upgradedLegacy.articles.first?.readProgress == 0.88 && upgradedLegacy.art
 assert(upgradedLegacy.vocabItems.map(\.term) == ["resonate"],
        "Stale v1 origin snapshot MUST NOT clobber newer vocab.json during upgrade!")
 
+// Step 11: Offline-to-First-Server Onboarding Vocab Promotion & Zero Cross-Server Leakage
+let storeOnboard = tmpRoot.appendingPathComponent("offline_onboarding", isDirectory: true)
+try FileManager.default.createDirectory(at: storeOnboard, withIntermediateDirectories: true)
+let offlineWord1 = VocabItem(id: "voc_off_1", term: "ephemeral", meaning: "短暂的", status: .new, updatedAt: 1_765_010_000)
+let offlineWord2 = VocabItem(id: "voc_off_2", term: "ubiquitous", meaning: "无处不在的", status: .learning, updatedAt: 1_765_010_500)
+var onboardLedger = ScopedPendingVocabSyncLedger()
+onboardLedger.updateBucket(for: ServerOriginGuard.localUnboundBucketKey) {
+    $0.pendingUpsertTerms.insert(offlineWord1.normalizedTerm)
+    $0.pendingUpsertTerms.insert(offlineWord2.normalizedTerm)
+}
+_ = try OriginLibraryDiskStore.persistStateSynchronously(
+    storeDir: storeOnboard,
+    ownerOriginKey: ServerOriginGuard.localUnboundBucketKey,
+    articles: [starterDemo],
+    vocabItems: [offlineWord1, offlineWord2],
+    sequence: seqBox.next()
+)
+// User types Server A URL BEFORE logging in -> handleServerBaseURLChanged switches __local__ -> originA
+let preLoginA = OriginLibraryDiskStore.switchOriginSynchronously(
+    storeDir: storeOnboard,
+    fromOriginKey: ServerOriginGuard.localUnboundBucketKey,
+    currentArticles: [starterDemo],
+    currentVocabItems: [offlineWord1, offlineWord2],
+    toOriginKey: originA,
+    pendingDeletedIdsForTarget: [],
+    starterArticlesProvider: { [starterDemo] },
+    allocateSequence: { seqBox.next() }
+)
+assert(preLoginA.vocabItems.isEmpty, "Unauthenticated Server A preview starts empty before signInAccount consumes offline vocab")
+
+// User completes signInAccount on Server A -> promote ledger + consume offline items from __local__ snapshot
+let pendingUnboundTerms = onboardLedger.bucket(for: ServerOriginGuard.localUnboundBucketKey).pendingUpsertTerms
+assert(onboardLedger.promoteLocalUnboundUpserts(to: originA) == true)
+let consumedForA = OriginLibraryDiskStore.consumePromotedLocalUnboundVocab(
+    normalizedTerms: pendingUnboundTerms,
+    in: storeOnboard,
+    allocateSequence: { seqBox.next() }
+)
+assert(Set(consumedForA.map(\.normalizedTerm)) == ["ephemeral", "ubiquitous"],
+       "First server login MUST recover all offline vocab from __local__ snapshot for upload!")
+_ = try OriginLibraryDiskStore.persistStateSynchronously(
+    storeDir: storeOnboard,
+    ownerOriginKey: originA,
+    articles: preLoginA.articles,
+    vocabItems: consumedForA,
+    sequence: seqBox.next()
+)
+// Later switching to Server B or back to __local__ must NOT resurrect or leak consumed words
+let postOnboardB = OriginLibraryDiskStore.switchOriginSynchronously(
+    storeDir: storeOnboard,
+    fromOriginKey: originA,
+    currentArticles: preLoginA.articles,
+    currentVocabItems: consumedForA,
+    toOriginKey: originB,
+    pendingDeletedIdsForTarget: [],
+    starterArticlesProvider: { [starterDemo] },
+    allocateSequence: { seqBox.next() }
+)
+assert(postOnboardB.vocabItems.isEmpty, "Consumed offline vocab now owned by Server A must NEVER leak to Server B")
+let postOnboardLocal = OriginLibraryDiskStore.switchOriginSynchronously(
+    storeDir: storeOnboard,
+    fromOriginKey: originB,
+    currentArticles: postOnboardB.articles,
+    currentVocabItems: [],
+    toOriginKey: ServerOriginGuard.localUnboundBucketKey,
+    pendingDeletedIdsForTarget: [],
+    starterArticlesProvider: { [starterDemo] },
+    allocateSequence: { seqBox.next() }
+)
+assert(postOnboardLocal.vocabItems.isEmpty, "Consumed offline vocab must be removed from __local__ snapshot after promotion")
+
+// Step 12: Offline Annotation Preservation Merge
+let annServer = ReadAnnotation(id: "ann_1", articleId: "art_1", scopeType: "sentence", rangeKey: "p0_s0", kind: "translation", engineId: "deepl", sourceText: "Hello", resultText: "你好（云端）", updatedAt: 100)
+let annLocalNewer = ReadAnnotation(id: "ann_1_loc", articleId: "art_1", scopeType: "sentence", rangeKey: "p0_s0", kind: "translation", engineId: "deepl", sourceText: "Hello", resultText: "你好（离线更新）", updatedAt: 200)
+let annLocalOnly = ReadAnnotation(id: "ann_2_loc", articleId: "art_1", scopeType: "word", rangeKey: "p0_s0_w1", kind: "ai_explain", engineId: "openai", sourceText: "agency", resultText: "离线 AI 精讲", updatedAt: 150)
+let mergedAnns = AnnotationMergeProbe.mergeAnnotationsPreservingLocal(local: [annLocalNewer, annLocalOnly], remote: [annServer])
+assert(mergedAnns.count == 2)
+assert(mergedAnns.first(where: { $0.rangeKey == "p0_s0" })?.resultText == "你好（离线更新）")
+assert(mergedAnns.contains(where: { $0.rangeKey == "p0_s0_w1" && $0.resultText == "离线 AI 精讲" }))
+
 print("[PASS] Swift 6 ServerOriginGuard, fail-closed API token guard, per-origin speech consent, scoped audio cache & crash-safe OriginLibraryDiskStore tests passed")
 '''
     combined = "\n".join([
@@ -1816,10 +1949,34 @@ def check_open_source_hygiene() -> None:
     assert "AnyReadWidgetExtension:" in project_yml and "ANYREAD_BUNDLE_ID_BASE" in project_yml, (
         "ios/project.yml must define AnyReadWidgetExtension target with parameterized ANYREAD_BUNDLE_ID_BASE"
     )
+    assert "Resources/Assets.xcassets" in project_yml and "ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon" in project_yml, (
+        "ios/project.yml must wire Resources/Assets.xcassets and ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon"
+    )
+    assert (ROOT / "ios" / "Resources" / "Assets.xcassets" / "AppIcon.appiconset" / "AppIcon.png").is_file(), (
+        "Missing AppIcon.appiconset/AppIcon.png for XcodeGen builds"
+    )
+    assert (ROOT / "ios" / "Resources" / "AppIcon.png").is_file(), (
+        "Missing ios/Resources/AppIcon.png for xtool builds"
+    )
     assert "$(ANYREAD_APP_GROUP_ID)" in app_entitlements and "$(ANYREAD_APP_GROUP_ID)" in widget_entitlements, (
         "Main app and WidgetExtension entitlements must bind com.apple.security.application-groups to $(ANYREAD_APP_GROUP_ID)"
     )
     assert "READ_TRUSTED_PROXIES" in compose_yml, "docker-compose.yml must forward READ_TRUSTED_PROXIES"
+
+    forbidden_png_chunks = {b"tEXt", b"zTXt", b"iTXt", b"eXIf", b"tIME"}
+    for png_path in sorted(ROOT.rglob("*.png")):
+        if any(part in {".git", ".build", "xtool", "dist", "node_modules"} for part in png_path.relative_to(ROOT).parts):
+            continue
+        raw_png = png_path.read_bytes()
+        assert raw_png[:8] == b"\x89PNG\r\n\x1a\n", f"Invalid PNG header: {png_path}"
+        pos = 8
+        while pos + 8 <= len(raw_png):
+            clen = int.from_bytes(raw_png[pos:pos + 4], "big")
+            ctype = raw_png[pos + 4:pos + 8]
+            assert ctype not in forbidden_png_chunks, f"Metadata chunk {ctype!r} found in {png_path.relative_to(ROOT)}"
+            pos += 12 + clen
+            if ctype == b"IEND":
+                break
 
     secret_re = re.compile(
         r"(sk-[A-Za-z0-9_-]{20,}|gsk_[A-Za-z0-9]{20,}|AIza[0-9A-Za-z_-]{30,}|BEGIN [A-Z ]*PRIVATE KEY|ghp_[A-Za-z0-9]{20,})"

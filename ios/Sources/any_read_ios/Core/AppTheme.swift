@@ -279,7 +279,7 @@ public struct DockGlassSurface<S: InsettableShape>: View {
             shape.fill(Color(UIColor.secondarySystemBackground))
                 .overlay(shape.strokeBorder(Color.primary.opacity(0.14), lineWidth: 0.5))
         } else {
-            #if compiler(>=6.2)
+            #if compiler(>=6.2) && canImport(FoundationModels)
             if #available(iOS 26.0, *) {
                 Color.clear
                     .glassEffect(.regular, in: shape)

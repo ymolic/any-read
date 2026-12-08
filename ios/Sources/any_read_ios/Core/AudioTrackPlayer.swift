@@ -914,21 +914,28 @@ public final class AudioTrackPlayer: NSObject, ObservableObject {
             return URL(string: rawAudio)
         }
         let cleanBase = serverBaseURL.trimmingCharacters(in: CharacterSet(charactersIn: "/ "))
-        guard let baseURL = URL(string: cleanBase),
-              let scheme = baseURL.scheme,
-              let host = baseURL.host else {
+        guard !cleanBase.isEmpty,
+              var comps = URLComponents(string: cleanBase),
+              let scheme = comps.scheme?.lowercased(),
+              (scheme == "http" || scheme == "https"),
+              let host = comps.host,
+              !host.isEmpty else {
             return nil
         }
-        let portPart = baseURL.port.map { ":\($0)" } ?? ""
-        let origin = "\(scheme)://\(host)\(portPart)"
+        comps.query = nil
+        comps.fragment = nil
+        let basePath = comps.path.hasSuffix("/") ? String(comps.path.dropLast()) : comps.path
         if rawAudio.hasPrefix("/") {
-            // If serverBaseURL uses `/read/v1` prefix while stored path is `/v1/...`, adapt seamlessly
-            if cleanBase.hasSuffix("/read/v1") && rawAudio.hasPrefix("/v1/") {
-                return URL(string: origin + "/read" + rawAudio)
+            // Adapt stored canonical `/v1/...` audio path to any configured `/<prefix>/v1` serverBaseURL (e.g. `/read/v1` or `/subpath/v1`)
+            if rawAudio.hasPrefix("/v1/") && basePath.hasSuffix("/v1") {
+                comps.path = String(basePath.dropLast("/v1".count)) + rawAudio
+            } else {
+                comps.path = rawAudio
             }
-            return URL(string: origin + rawAudio)
+            return comps.url
         }
-        return URL(string: cleanBase + "/" + rawAudio)
+        comps.path = basePath + "/" + rawAudio
+        return comps.url
     }
 
     private static func clampSpeed(_ raw: Float) -> Float {

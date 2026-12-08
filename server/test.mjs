@@ -55,8 +55,8 @@ const makeFakeMP3 = size => {
   return buf;
 };
 
-async function req(baseUrl, path, { method = 'GET', token, body } = {}) {
-  const headers = {};
+async function req(baseUrl, path, { method = 'GET', token, body, headers: extraHeaders = {} } = {}) {
+  const headers = { ...extraHeaders };
   if (token) headers.authorization = `Bearer ${token}`;
   if (body !== undefined) headers['content-type'] = 'application/json';
   const res = await fetch(`${baseUrl}${path}`, {
@@ -2792,6 +2792,242 @@ test('trusted proxy CIDR matching: READ_TRUSTED_PROXIES blocks untrusted socket 
   } finally {
     srvUntrusted.kill('SIGTERM');
     srvTrusted.kill('SIGTERM');
+    await new Promise(r => setTimeout(r, 150));
+    rmSync(workDir, { recursive: true, force: true });
+  }
+});
+
+test('pre-open-source security regressions: compressed IPv6 /64 rate-limit bucket, POST /v1/auth/password session-kind & brute-force guard, and token-cli OAuth refresh cascade', async () => {
+  const workDir = mkdtempSync(join(tmpdir(), 'anyread-sec-regressions-'));
+  const port = 21450 + Math.floor(Math.random() * 200);
+  const dbPath = join(workDir, 'sec.sqlite');
+  const setupTok = 'sec_regression_setup_tok_12345';
+
+  const srv = await startServer({
+    READ_HOST: '127.0.0.1',
+    READ_PORT: String(port),
+    READ_DB: dbPath,
+    READ_SEED_DEMO: '0',
+    READ_TRUST_PROXY: '1',
+    READ_TRUSTED_PROXIES: '127.0.0.0/8,::1/128',
+    READ_SETUP_TOKEN: setupTok,
+  });
+
+  const origin = `http://127.0.0.1:${port}`;
+  const v1Base = `${origin}/v1`;
+
+  try {
+    // Register owner account from clean IPv4
+    const reg = await req(v1Base, '/auth/register', {
+      method: 'POST',
+      headers: { 'x-forwarded-for': '198.51.100.10' },
+      body: {
+        username: 'secowner',
+        password: 'InitialStrongPassword!8',
+        setup_token: setupTok,
+        device_name: 'iPhone Audit',
+      },
+    });
+    assert.equal(reg.status, 201);
+    const appSessionToken = reg.data.token;
+
+    // 1. Compressed IPv6 addresses within the same /64 MUST share one rate-limit bucket (no :: host-bit rotation bypass)
+    for (let i = 1; i <= 15; i++) {
+      const hostHex = i.toString(16);
+      const variantIp = i % 2 === 0
+        ? `2001:db8::${hostHex}`
+        : `2001:0db8:0000:0000:0000:0000:0000:${hostHex}`;
+      const badLogin = await req(v1Base, '/auth/login', {
+        method: 'POST',
+        headers: { 'x-forwarded-for': variantIp },
+        body: { username: 'secowner', password: `WrongPass_${i}` },
+      });
+      assert.equal(badLogin.status, 401, `Expected 401 on attempt ${i}`);
+    }
+    const blocked16th = await req(v1Base, '/auth/login', {
+      method: 'POST',
+      headers: { 'x-forwarded-for': '2001:db8::9999' },
+      body: { username: 'secowner', password: 'InitialStrongPassword!8' },
+    });
+    assert.equal(blocked16th.status, 429, '16th login from rotated compressed IPv6 host in same /64 MUST hit 429!');
+
+    // Distinct /64 subnet must remain unaffected
+    const otherSubnetOk = await req(v1Base, '/auth/login', {
+      method: 'POST',
+      headers: { 'x-forwarded-for': '2001:db8:0:1::1' },
+      body: { username: 'secowner', password: 'InitialStrongPassword!8' },
+    });
+    assert.equal(otherSubnetOk.status, 200);
+
+    // 2. POST /v1/auth/password MUST reject non-app_session tokens (even admin manual keys or user-bound oauth_agent tokens)
+    const cliKeyProc = spawnSync(process.execPath, [
+      join(__dirname, 'token-cli.mjs'),
+      'create',
+      '--label', 'StaticAdminAgent',
+      '--scopes', 'read,ingest,admin',
+      '--json', '1',
+      '--db', dbPath,
+    ], { encoding: 'utf8' });
+    assert.equal(cliKeyProc.status, 0);
+    const manualAdminToken = JSON.parse(cliKeyProc.stdout.trim()).token;
+
+    const manualPwAttempt = await req(v1Base, '/auth/password', {
+      method: 'POST',
+      token: manualAdminToken,
+      headers: { 'x-forwarded-for': '198.51.100.25' },
+      body: { old_password: 'InitialStrongPassword!8', new_password: 'HijackedByStaticKey!9' },
+    });
+    assert.equal(manualPwAttempt.status, 403, 'Static manual_agent token must never be allowed to change owner password');
+
+    // Issue an OAuth 2.1 access + refresh token pair bound to secowner (`user_id` populated, `kind = oauth_agent`)
+    const dcrRes = await fetch(`${origin}/oauth/register`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', 'x-forwarded-for': '198.51.100.30' },
+      body: JSON.stringify({
+        client_name: 'Regression Agent',
+        redirect_uris: ['http://127.0.0.1:43999/cb'],
+        token_endpoint_auth_method: 'none',
+      }),
+    });
+    assert.equal(dcrRes.status, 201);
+    const oauthClient = await dcrRes.json();
+
+    // Web login to authorize OAuth code
+    const loginPageHtml = await (await fetch(`${origin}/console`, { headers: { 'x-forwarded-for': '198.51.100.30' } })).text();
+    const loginCsrf = /name="csrf_token"\s+value="([^"]+)"/.exec(loginPageHtml)?.[1];
+    const webLoginRes = await fetch(`${origin}/console/auth`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/x-www-form-urlencoded', 'x-forwarded-for': '198.51.100.30' },
+      body: new URLSearchParams({
+        csrf_token: loginCsrf,
+        auth_action: 'login',
+        username: 'secowner',
+        password: 'InitialStrongPassword!8',
+      }).toString(),
+      redirect: 'manual',
+    });
+    assert.equal(webLoginRes.status, 302);
+    const webCookie = (webLoginRes.headers.get('set-cookie') || '').split(';')[0];
+
+    const verifier = 'regression_pkce_verifier_0123456789abcdef0123456789abcdef';
+    const challenge = createHash('sha256').update(verifier).digest('base64url');
+    const targetResource = `${origin}/v1`;
+    const authUrl = `${origin}/oauth/authorize?` + new URLSearchParams({
+      response_type: 'code',
+      client_id: oauthClient.client_id,
+      redirect_uri: 'http://127.0.0.1:43999/cb',
+      code_challenge: challenge,
+      code_challenge_method: 'S256',
+      scope: 'read ingest',
+      state: 'st_reg',
+      resource: targetResource,
+    }).toString();
+    const consentHtml = await (await fetch(authUrl, { headers: { cookie: webCookie, 'x-forwarded-for': '198.51.100.30' } })).text();
+    const consentCsrf = /name="csrf_token"\s+value="([^"]+)"/.exec(consentHtml)?.[1];
+    const consentAuthSig = /name="auth_req_sig"\s+value="([^"]+)"/.exec(consentHtml)?.[1];
+    assert.ok(consentCsrf && consentAuthSig);
+    const approveForm = new URLSearchParams({
+      csrf_token: consentCsrf,
+      decision: 'approve',
+      client_id: oauthClient.client_id,
+      redirect_uri: 'http://127.0.0.1:43999/cb',
+      response_type: 'code',
+      code_challenge: challenge,
+      code_challenge_method: 'S256',
+      requested_scope: 'read ingest',
+      auth_req_sig: consentAuthSig,
+      state: 'st_reg',
+      resource: targetResource,
+      submitted_by: 'reg-agent',
+    });
+    approveForm.append('approved_scope', 'read');
+    approveForm.append('approved_scope', 'ingest');
+    const approveRes = await fetch(`${origin}/oauth/authorize`, {
+      method: 'POST',
+      headers: {
+        'content-type': 'application/x-www-form-urlencoded',
+        cookie: webCookie,
+        'x-forwarded-for': '198.51.100.30',
+      },
+      body: approveForm.toString(),
+      redirect: 'manual',
+    });
+    assert.equal(approveRes.status, 302);
+    const authCode = new URL(approveRes.headers.get('location')).searchParams.get('code');
+    assert.ok(authCode);
+
+    const tokExchange = await fetch(`${origin}/oauth/token`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/x-www-form-urlencoded', 'x-forwarded-for': '198.51.100.30' },
+      body: new URLSearchParams({
+        grant_type: 'authorization_code',
+        client_id: oauthClient.client_id,
+        code: authCode,
+        redirect_uri: 'http://127.0.0.1:43999/cb',
+        code_verifier: verifier,
+        resource: targetResource,
+      }).toString(),
+    });
+    assert.equal(tokExchange.status, 200);
+    const oauthTokens = await tokExchange.json();
+
+    // Even though oauth_agent has user_id populated, POST /v1/auth/password MUST reject it with 403!
+    const oauthPwAttempt = await req(v1Base, '/auth/password', {
+      method: 'POST',
+      token: oauthTokens.access_token,
+      headers: { 'x-forwarded-for': '198.51.100.30' },
+      body: { old_password: 'InitialStrongPassword!8', new_password: 'HijackedByOAuthAgent!9' },
+    });
+    assert.equal(oauthPwAttempt.status, 403, 'oauth_agent token must be blocked from POST /v1/auth/password');
+    assert.equal(oauthPwAttempt.data.error, '仅账号登录会话支持修改密码');
+
+    // Rate-limit brute-force wrong old_password on POST /v1/auth/password
+    for (let i = 1; i <= 15; i++) {
+      const badOld = await req(v1Base, '/auth/password', {
+        method: 'POST',
+        token: appSessionToken,
+        headers: { 'x-forwarded-for': '198.51.100.88' },
+        body: { old_password: `WrongOld_${i}`, new_password: 'ValidNewPassword!9' },
+      });
+      assert.equal(badOld.status, 401);
+    }
+    const throttledPw = await req(v1Base, '/auth/password', {
+      method: 'POST',
+      token: appSessionToken,
+      headers: { 'x-forwarded-for': '198.51.100.88' },
+      body: { old_password: 'InitialStrongPassword!8', new_password: 'ValidNewPassword!9' },
+    });
+    assert.equal(throttledPw.status, 429, 'POST /v1/auth/password must rate-limit repeated wrong old_password guesses');
+
+    // 3. token-cli.mjs revoke MUST cascade to oauth_refresh_tokens so revoked OAuth agents cannot mint new access tokens
+    const whoOAuth = await req(v1Base, '/whoami', { token: oauthTokens.access_token });
+    assert.equal(whoOAuth.status, 200);
+    const oauthAccessId = whoOAuth.data.token_id;
+    assert.ok(oauthAccessId);
+
+    const cliRevokeProc = spawnSync(process.execPath, [
+      join(__dirname, 'token-cli.mjs'),
+      'revoke',
+      '--id', oauthAccessId,
+      '--db', dbPath,
+    ], { encoding: 'utf8' });
+    assert.equal(cliRevokeProc.status, 0);
+    const cliRevokeOut = JSON.parse(cliRevokeProc.stdout.trim());
+    assert.equal(cliRevokeOut.ok, true);
+    assert.equal(cliRevokeOut.refresh_tokens_revoked, 1, 'token-cli revoke must cascade to oauth_refresh_tokens');
+
+    const refreshAfterCliRevoke = await fetch(`${origin}/oauth/token`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/x-www-form-urlencoded', 'x-forwarded-for': '198.51.100.30' },
+      body: new URLSearchParams({
+        grant_type: 'refresh_token',
+        client_id: oauthClient.client_id,
+        refresh_token: oauthTokens.refresh_token,
+      }).toString(),
+    });
+    assert.equal(refreshAfterCliRevoke.status, 400, 'Refresh token must be rejected after token-cli revoke');
+  } finally {
+    srv.kill('SIGTERM');
     await new Promise(r => setTimeout(r, 150));
     rmSync(workDir, { recursive: true, force: true });
   }

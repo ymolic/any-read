@@ -25,12 +25,28 @@ def make_entry(path: str, mode: int, directory: bool = False) -> zipfile.ZipInfo
     return info
 
 
+def _collect_framework_executables(bundle_dir: Path, executables: set[Path]) -> None:
+    frameworks_dir = bundle_dir / "Frameworks"
+    if not frameworks_dir.is_dir():
+        return
+    for fw in sorted(frameworks_dir.glob("*.framework")):
+        info_file = fw / "Info.plist"
+        fw_exe = None
+        if info_file.is_file():
+            fw_info = plistlib.loads(info_file.read_bytes())
+            fw_exe = fw_info.get("CFBundleExecutable")
+        candidate = fw / (fw_exe if fw_exe else fw.stem)
+        if candidate.is_file():
+            executables.add(candidate.resolve())
+
+
 def discover_executable_paths(app_dir: Path) -> set[Path]:
     executables: set[Path] = set()
     main_info = plistlib.loads((app_dir / "Info.plist").read_bytes())
     main_exe = main_info.get("CFBundleExecutable")
     if main_exe:
         executables.add((app_dir / main_exe).resolve())
+    _collect_framework_executables(app_dir, executables)
 
     plugins_dir = app_dir / "PlugIns"
     if plugins_dir.is_dir():
@@ -41,6 +57,7 @@ def discover_executable_paths(app_dir: Path) -> set[Path]:
                 ext_exe = ext_info.get("CFBundleExecutable")
                 if ext_exe:
                     executables.add((appex / ext_exe).resolve())
+            _collect_framework_executables(appex, executables)
     return executables
 
 
@@ -67,6 +84,7 @@ def main() -> None:
 
     OUT_DIR.mkdir(parents=True, exist_ok=True)
     target = Path(args.out) if args.out else OUT_DIR / f"AnyRead-{version}-build{build}.ipa"
+    target.parent.mkdir(parents=True, exist_ok=True)
 
     with tempfile.NamedTemporaryFile(dir=target.parent, suffix=".ipa.tmp", delete=False) as tf:
         tmp = Path(tf.name)

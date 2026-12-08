@@ -72,7 +72,7 @@ description: Clean, structure, annotate, and upload English video subtitles (Dou
 5. **长文 / 长视频异步进度续查（防超时与重复扣费）**：
    - `anyread_synthesize_article_audio` 与 `anyread_attach_article_audio` 默认等待约 25 秒：短/中篇直接返回 `status: "completed"`；长篇（如 2,000+ 词）超过 25 秒会干净返回 `status: "in_progress"`、`job_id` 与分块进度，服务端自动在后台继续完成且同文章严格去重不重复扣费。
    - 收到 `in_progress` 后，直接调用 `anyread_get_audio_job({ job_id, article_id })` 等待直至 `status: "completed"`（每次等待约 15 秒，通常 1–2 次即可完成）；若调用 `anyread_get_article` 查看状态，也可从返回中的 `audio_job` 字段确认是否仍在后台合成，**切勿误判失败**。
-6. 若返回校验错误（`isError: true`），根据返回的字段错误清单逐项补全并重试一次；若提示服务端尚未配置 Groq/Deepgram 密钥，提醒用户在 iOS App「设置 → 语音与音轨」点击保存自动同步或前往自托管服务端的 `/console` 网页控制台填写。
+6. 若返回校验错误（`isError: true`），根据返回的字段错误清单逐项补全并重试一次；若提示服务端尚未配置 Groq/Deepgram 密钥，提醒用户在 iOS App「设置 → 语音与音轨」开启「同步语音密钥至当前服务端」并保存，或前往自托管服务端的 `/console` 网页控制台填写。
 
 ---
 

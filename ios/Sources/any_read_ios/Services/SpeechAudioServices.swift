@@ -113,7 +113,7 @@ public struct DeepgramAuraTTSProvider: NeuralTTSProvider {
         let cfg = URLSessionConfiguration.ephemeral
         cfg.timeoutIntervalForRequest = 45
         cfg.timeoutIntervalForResource = 90
-        let session = URLSession(configuration: cfg)
+        let session = URLSession(configuration: cfg, delegate: SameOriginAPIRedirectDelegate(), delegateQueue: nil)
 
         // Exponential backoff on HTTP 429 / transient 5xx (up to 3 attempts)
         let maxAttempts = 3
@@ -363,7 +363,7 @@ public enum SpeechASRClient {
         let cfg = URLSessionConfiguration.ephemeral
         cfg.timeoutIntervalForRequest = 60
         cfg.timeoutIntervalForResource = 180
-        let session = URLSession(configuration: cfg)
+        let session = URLSession(configuration: cfg, delegate: SameOriginAPIRedirectDelegate(), delegateQueue: nil)
 
         let (data, response) = try await session.upload(for: req, fromFile: multipartFileURL)
         guard let http = response as? HTTPURLResponse else {
@@ -410,7 +410,7 @@ public enum SpeechASRClient {
         let cfg = URLSessionConfiguration.ephemeral
         cfg.timeoutIntervalForRequest = 60
         cfg.timeoutIntervalForResource = 180
-        let session = URLSession(configuration: cfg)
+        let session = URLSession(configuration: cfg, delegate: SameOriginAPIRedirectDelegate(), delegateQueue: nil)
 
         let (data, response) = try await session.upload(for: req, fromFile: audioFileURL)
         guard let http = response as? HTTPURLResponse else {

@@ -482,6 +482,35 @@ public enum OriginLibraryDiskStore {
         return (nextOwner, nextArticles, nextVocab)
     }
 
+    /// Consumes promoted offline vocabulary items from the `__local__` unbound snapshot during a user's first
+    /// server sign-in so offline vocabulary collected prior to entering `serverBaseURL` is seamlessly merged and
+    /// uploaded to that server, without leaving duplicates in `__local__` or leaking to a second server later.
+    public static func consumePromotedLocalUnboundVocab(
+        normalizedTerms: Set<String>,
+        in storeDir: URL,
+        allocateSequence: () -> UInt64,
+        nowMs: Int64 = Int64(Date().timeIntervalSince1970 * 1000)
+    ) -> [VocabItem] {
+        guard !normalizedTerms.isEmpty else { return [] }
+        var dummyFailures: [DiskReadFailureRecord] = []
+        guard var localSnap = readValidatedSnapshot(
+            for: ServerOriginGuard.localUnboundBucketKey,
+            in: storeDir,
+            failures: &dummyFailures
+        ), !localSnap.vocabItems.isEmpty else {
+            return []
+        }
+        let promoted = localSnap.vocabItems.filter { normalizedTerms.contains($0.normalizedTerm) }
+        guard !promoted.isEmpty else { return [] }
+        localSnap.schemaVersion = 2
+        localSnap.origin = ServerOriginGuard.localUnboundBucketKey
+        localSnap.vocabItems.removeAll { normalizedTerms.contains($0.normalizedTerm) }
+        localSnap.writeSequence = allocateSequence()
+        localSnap.updatedAtMs = nowMs
+        try? writeAtomic(localSnap, to: originSnapshotURL(for: ServerOriginGuard.localUnboundBucketKey, in: storeDir))
+        return promoted
+    }
+
     // MARK: - Internal Helpers
 
     private static func assembleWorkingArticles(

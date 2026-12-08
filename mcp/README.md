@@ -14,7 +14,7 @@ Any Read 服务端原生内置标准 **MCP Streamable HTTP** 与 **OAuth 2.1 + P
 3. 确认请求的 Agent 名称、权限（`read` / `ingest`）与默认署名（如 `claude`），点击 **「允许访问」** 即可自动回传授权。
 4. 随时可打开 `https://read.example.com/console` 查看每个 Agent 的最近活跃时间，或一键吊销权限。
 
-> **关于 iPhone / iPad 客户端**：无需任何手动 Token。直接在 Any Read App「设置 → Any Read 账号」填入 `https://read.example.com/v1` 并用你的用户名与密码登录（首次使用自动创建唯一主账号），即与网页授权共用同一主账号。
+> **关于 iPhone / iPad 客户端**：日常登录无需手动管理 Token。直接在 Any Read App「设置 → Any Read 账号」填入 `https://read.example.com/v1` 并用你的用户名与密码登录（公网首次初始化主账号时输入一次服务端启动日志中的 `Setup Token` 或 `READ_SETUP_TOKEN`），即与网页授权共用同一主账号。
 
 ---
 

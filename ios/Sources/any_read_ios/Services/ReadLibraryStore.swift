@@ -29,6 +29,7 @@ public struct ReaderPreferences: Codable, Equatable, Sendable {
     public var activeLLMProviderId: String = "openai"
     public var reviewCheckInDates: [String] = []
     public var reviewRecallMode: String = "recognition"
+    public var dismissedStarterArticleIds: Set<String> = []
 
     public init() {}
 
@@ -55,6 +56,7 @@ public struct ReaderPreferences: Codable, Equatable, Sendable {
         self.reviewCheckInDates = (try? c.decode([String].self, forKey: .reviewCheckInDates)) ?? []
         let rawRecallMode = (try? c.decode(String.self, forKey: .reviewRecallMode)) ?? "recognition"
         self.reviewRecallMode = ReviewRecallMode(storedValue: rawRecallMode).rawValue
+        self.dismissedStarterArticleIds = (try? c.decode(Set<String>.self, forKey: .dismissedStarterArticleIds)) ?? []
     }
 }
 
@@ -262,10 +264,6 @@ public final class ReadLibraryStore: ObservableObject {
         }
     }
 
-    private func saveActiveOriginSnapshot() {
-        // Coalesced: saveArticlesToDisk() and saveVocabToDisk() already persist both the origin snapshot and global mirror.
-    }
-
     public func applyServerBaseURL(_ newBaseURL: String) {
         let trimmed = newBaseURL.trimmingCharacters(in: .whitespacesAndNewlines)
         if preferences.serverBaseURL != trimmed {
@@ -314,6 +312,7 @@ public final class ReadLibraryStore: ObservableObject {
         let pendingDel = pendingArticleDeletes.ids(for: newCanonical)
         let dir = storeDir
         let prefsSnap = preferences
+        let dismissedStarterIds = preferences.dismissedStarterArticleIds
         let prefsTargetURL = prefsURL
 
         let switched: (ownerOriginKey: String, articles: [ReadArticle], vocabItems: [VocabItem]) = diskQueue.sync {
@@ -324,7 +323,7 @@ public final class ReadLibraryStore: ObservableObject {
                 currentVocabItems: currentVocabSnap,
                 toOriginKey: newCanonical,
                 pendingDeletedIdsForTarget: pendingDel,
-                starterArticlesProvider: { Self.builtInStarterArticles() },
+                starterArticlesProvider: { Self.filteredStarterArticles(dismissedIds: dismissedStarterIds) },
                 allocateSequence: {
                     let s = self.diskWriteSequence
                     self.diskWriteSequence &+= 1
@@ -453,7 +452,32 @@ public final class ReadLibraryStore: ObservableObject {
             preferences.loggedInUsername = session.user.username
             isAdjustingPreferencesInternally = false
             activeLoadedOrigin = targetOrigin
+            let unboundUpsertTerms = pendingVocabSync.bucket(for: ServerOriginGuard.localUnboundBucketKey).pendingUpsertTerms
             if pendingVocabSync.promoteLocalUnboundUpserts(to: targetOrigin) {
+                let dir = storeDir
+                let promotedItems: [VocabItem] = diskQueue.sync {
+                    OriginLibraryDiskStore.consumePromotedLocalUnboundVocab(
+                        normalizedTerms: unboundUpsertTerms,
+                        in: dir,
+                        allocateSequence: {
+                            let s = self.diskWriteSequence
+                            self.diskWriteSequence &+= 1
+                            return s
+                        }
+                    )
+                }
+                if !promotedItems.isEmpty {
+                    var combined = vocabItems
+                    for item in promotedItems {
+                        if let idx = combined.firstIndex(where: { $0.normalizedTerm == item.normalizedTerm }) {
+                            combined[idx] = Self.mergeVocabPair(local: item, remote: combined[idx])
+                        } else {
+                            combined.append(item)
+                        }
+                    }
+                    vocabItems = combined.sorted { $0.updatedAt > $1.updatedAt }
+                    persistActiveLibraryState(synchronously: true)
+                }
                 savePendingVocabSync()
             }
             AppDiagnostics.lifecycle.refreshIdentity()
@@ -500,6 +524,7 @@ public final class ReadLibraryStore: ObservableObject {
         let captured = captureBoundSession()
         let epKind = AppDiagnostics.endpointKind(captured?.baseURL ?? preferences.serverBaseURL)
         sessionEpoch &+= 1
+        let logoutEpoch = sessionEpoch
         isSyncing = false
         serverSpeechCapabilities = nil
 
@@ -534,6 +559,7 @@ public final class ReadLibraryStore: ObservableObject {
             isAdjustingPreferencesInternally = false
         }
         KeychainStore.delete(account: ServerOriginGuard.legacyKeychainAccount)
+        guard self.sessionEpoch == logoutEpoch else { return }
         AppDiagnostics.lifecycle.refreshIdentity()
         savePreferences()
         syncStatusMessage = ""
@@ -870,10 +896,21 @@ public final class ReadLibraryStore: ObservableObject {
             var merged: [ReadArticle] = []
             var preservedDetails = 0
             for var summary in remoteSummaries where !activePendingDeletes.contains(summary.id) {
-                if let local = localById[summary.id], local.updatedAt >= summary.updatedAt, local.hasBodyLoaded {
-                    summary.paragraphs = local.paragraphs
-                    summary.annotations = local.annotations
-                    preservedDetails += 1
+                if let local = localById[summary.id] {
+                    if local.readProgress > summary.readProgress {
+                        summary.readProgress = local.readProgress
+                        summary.lastParagraphIndex = max(summary.lastParagraphIndex, local.lastParagraphIndex)
+                    }
+                    if local.updatedAt >= summary.updatedAt, local.hasBodyLoaded {
+                        summary.paragraphs = local.paragraphs
+                        preservedDetails += 1
+                    }
+                    if !local.annotations.isEmpty {
+                        summary.annotations = Self.mergeAnnotationsPreservingLocal(
+                            local: local.annotations,
+                            remote: summary.annotations
+                        )
+                    }
                 }
                 merged.append(summary)
             }
@@ -886,7 +923,7 @@ public final class ReadLibraryStore: ObservableObject {
                 }
             }
             if merged.isEmpty {
-                merged = Self.builtInStarterArticles()
+                merged = Self.filteredStarterArticles(dismissedIds: preferences.dismissedStarterArticleIds)
             }
             pendingArticleDeletes.subtract(confirmedDeletes.subtracting(Set(remoteSummaries.map(\.id))), for: ctx.origin)
             savePendingArticleDeletes()
@@ -984,9 +1021,20 @@ public final class ReadLibraryStore: ObservableObject {
             guard isBoundSessionCurrent(ctx), let currentIdx = articles.firstIndex(where: { $0.id == articleId }) else {
                 return articles.first { $0.id == articleId }
             }
-            articles[currentIdx] = full
+            let existingLocal = articles[currentIdx]
+            var mergedFull = full
+            if existingLocal.readProgress > mergedFull.readProgress {
+                mergedFull.readProgress = existingLocal.readProgress
+                mergedFull.lastParagraphIndex = max(mergedFull.lastParagraphIndex, existingLocal.lastParagraphIndex)
+            }
+            if !existingLocal.annotations.isEmpty {
+                mergedFull.annotations = Self.mergeAnnotationsPreservingLocal(
+                    local: existingLocal.annotations,
+                    remote: mergedFull.annotations
+                )
+            }
+            articles[currentIdx] = mergedFull
             saveArticlesToDisk()
-            saveActiveOriginSnapshot()
             AppDiagnostics.logger.log(
                 .debug,
                 module: "sync",
@@ -995,13 +1043,13 @@ public final class ReadLibraryStore: ObservableObject {
                 fields: [
                     "article_ref": .string(ref),
                     "had_cached_detail": .bool(hadCached),
-                    "para_count": .integer(Int64(full.paragraphs.count)),
-                    "sentence_count": .integer(Int64(full.sentenceCount)),
-                    "annotation_count": .integer(Int64(full.annotations.count)),
+                    "para_count": .integer(Int64(mergedFull.paragraphs.count)),
+                    "sentence_count": .integer(Int64(mergedFull.sentenceCount)),
+                    "annotation_count": .integer(Int64(mergedFull.annotations.count)),
                     "elapsed_ms": .integer(AppDiagnostics.elapsedMS(since: start)),
                 ]
             )
-            return full
+            return mergedFull
         } catch {
             AppDiagnostics.logger.log(
                 .error,
@@ -1108,7 +1156,6 @@ public final class ReadLibraryStore: ObservableObject {
                     articles.removeAll { $0.id == full.id }
                     articles.insert(full, at: 0)
                     saveArticlesToDisk()
-                    saveActiveOriginSnapshot()
                 }
                 AppDiagnostics.logger.log(
                     .info,
@@ -1199,6 +1246,9 @@ public final class ReadLibraryStore: ObservableObject {
             savePendingArticleDeletes()
         }
         AudioDiskCache.shared.removeArticleVersions(id, origin: targetOrigin)
+        if id.hasPrefix("local_demo_"), preferences.dismissedStarterArticleIds.insert(id).inserted {
+            savePreferences()
+        }
         articles.removeAll { $0.id == id }
         persistActiveLibraryState()
         AppDiagnostics.logger.log(
@@ -1248,7 +1298,6 @@ public final class ReadLibraryStore: ObservableObject {
         let prog = articles[idx].readProgress
         let lastP = articles[idx].lastParagraphIndex
         saveArticlesToDisk()
-        saveActiveOriginSnapshot()
         AppDiagnostics.logger.log(
             .debug,
             module: "library",
@@ -1386,7 +1435,6 @@ public final class ReadLibraryStore: ObservableObject {
         }
         articles[idx].annotations.insert(localAnn, at: 0)
         saveArticlesToDisk()
-        saveActiveOriginSnapshot()
 
         if !articleId.hasPrefix("local_"), let ctx = captureBoundSession() {
             let safeEngine = AppDiagnostics.safeLabel(engineId)
@@ -1543,7 +1591,6 @@ public final class ReadLibraryStore: ObservableObject {
         pendingVocabSync.updateBucket(for: bucketKey) { $0.pendingUpsertTerms.insert(targetToPush.normalizedTerm) }
         saveVocabToDisk()
         savePendingVocabSync()
-        saveActiveOriginSnapshot()
 
         AppDiagnostics.logger.log(
             .info,
@@ -1575,7 +1622,6 @@ public final class ReadLibraryStore: ObservableObject {
         pendingVocabSync.updateBucket(for: bucketKey) { $0.pendingUpsertTerms.insert(updated.normalizedTerm) }
         saveVocabToDisk()
         savePendingVocabSync()
-        saveActiveOriginSnapshot()
 
         AppDiagnostics.logger.log(
             .info,
@@ -1608,7 +1654,6 @@ public final class ReadLibraryStore: ObservableObject {
         pendingVocabSync.updateBucket(for: bucketKey) { $0.pendingUpsertTerms.insert(updated.normalizedTerm) }
         saveVocabToDisk()
         savePendingVocabSync()
-        saveActiveOriginSnapshot()
 
         AppDiagnostics.logger.log(
             .info,
@@ -1672,7 +1717,6 @@ public final class ReadLibraryStore: ObservableObject {
         pendingVocabSync.updateBucket(for: bucketKey) { $0.pendingUpsertTerms.insert(updated.normalizedTerm) }
         saveVocabToDisk()
         savePendingVocabSync()
-        saveActiveOriginSnapshot()
 
         AppDiagnostics.logger.log(
             .debug,
@@ -1706,7 +1750,6 @@ public final class ReadLibraryStore: ObservableObject {
         }
         saveVocabToDisk()
         savePendingVocabSync()
-        saveActiveOriginSnapshot()
 
         AppDiagnostics.logger.log(
             .info,
@@ -1761,7 +1804,6 @@ public final class ReadLibraryStore: ObservableObject {
                         self.pendingVocabSync.updateBucket(for: ctx.origin) { $0.pendingUpsertTerms.remove(synced.normalizedTerm) }
                         self.saveVocabToDisk()
                         self.savePendingVocabSync()
-                        self.saveActiveOriginSnapshot()
                     }
                 }
             } catch {
@@ -1796,7 +1838,6 @@ public final class ReadLibraryStore: ObservableObject {
                         self.pendingVocabSync.updateBucket(for: ctx.origin) { $0.pendingUpsertTerms.remove(synced.normalizedTerm) }
                         self.saveVocabToDisk()
                         self.savePendingVocabSync()
-                        self.saveActiveOriginSnapshot()
                     }
                 }
             } catch {
@@ -1860,13 +1901,12 @@ public final class ReadLibraryStore: ObservableObject {
                 saveSpeechAudioConfig()
             }
         }
-        let isAuthorizedForOrigin = speechAudioConfig.isCloudSyncAuthorized(forOrigin: ctx.origin)
-        if !isAuthorizedForOrigin && !clearGroqKey && !clearDeepgramKey {
+        guard speechAudioConfig.isCloudSyncAuthorized(forOrigin: ctx.origin) else {
             return false
         }
         let trace = traceId ?? AppDiagnostics.newTraceId()
-        let groqKey = (clearGroqKey || !isAuthorizedForOrigin) ? nil : KeychainStore.load(account: SpeechAudioConfig.groqKeychainAccount)
-        let dgKey = (clearDeepgramKey || !isAuthorizedForOrigin) ? nil : KeychainStore.load(account: SpeechAudioConfig.deepgramKeychainAccount)
+        let groqKey = clearGroqKey ? nil : KeychainStore.load(account: SpeechAudioConfig.groqKeychainAccount)
+        let dgKey = clearDeepgramKey ? nil : KeychainStore.load(account: SpeechAudioConfig.deepgramKeychainAccount)
 
         do {
             let caps = try await AnyReadAPIClient.shared.updateSpeechConfig(
@@ -2011,7 +2051,6 @@ public final class ReadLibraryStore: ObservableObject {
         articles[idx].updatedAt = Int64(Date().timeIntervalSince1970 * 1000)
         var current = articles[idx]
         saveArticlesToDisk()
-        saveActiveOriginSnapshot()
 
         if !articleId.hasPrefix("local_"), let ctx = captureBoundSession() {
             do {
@@ -2027,7 +2066,6 @@ public final class ReadLibraryStore: ObservableObject {
                     articles[liveIdx] = synced
                     current = synced
                     saveArticlesToDisk()
-                    saveActiveOriginSnapshot()
                 }
             } catch {
                 AppDiagnostics.logger.log(
@@ -2077,7 +2115,6 @@ public final class ReadLibraryStore: ObservableObject {
         articles[idx].updatedAt = Int64(Date().timeIntervalSince1970 * 1000)
         var current = articles[idx]
         saveArticlesToDisk()
-        saveActiveOriginSnapshot()
 
         AppDiagnostics.logger.log(
             .info,
@@ -2106,7 +2143,6 @@ public final class ReadLibraryStore: ObservableObject {
                     articles[liveIdx] = synced
                     current = synced
                     saveArticlesToDisk()
-                    saveActiveOriginSnapshot()
                 }
             } catch {
                 AppDiagnostics.logger.log(
@@ -2243,13 +2279,14 @@ public final class ReadLibraryStore: ObservableObject {
         let activeDeletedIds = pendingArticleDeletes.ids(for: configuredOrigin)
         let dir = storeDir
         let tokenOriginHint = preferences.serverTokenOrigin
+        let dismissedStarterIds = preferences.dismissedStarterArticleIds
         let boot = diskQueue.sync {
             OriginLibraryDiskStore.bootstrapOrRecover(
                 storeDir: dir,
                 targetOrigin: configuredOrigin,
                 legacyTokenOriginHint: tokenOriginHint,
                 pendingDeletedArticleIds: activeDeletedIds,
-                starterArticlesProvider: { Self.builtInStarterArticles() }
+                starterArticlesProvider: { Self.filteredStarterArticles(dismissedIds: dismissedStarterIds) }
             )
         }
         for failure in boot.readFailures {
@@ -2354,7 +2391,42 @@ public final class ReadLibraryStore: ObservableObject {
         }
     }
 
-    public static func builtInStarterArticles() -> [ReadArticle] {
+    public nonisolated static func mergeAnnotationsPreservingLocal(
+        local: [ReadAnnotation],
+        remote: [ReadAnnotation]
+    ) -> [ReadAnnotation] {
+        if local.isEmpty { return remote }
+        if remote.isEmpty { return local }
+        func key(_ a: ReadAnnotation) -> String {
+            "\(a.scopeType)|\(a.rangeKey)|\(a.kind)|\(a.engineId)"
+        }
+        var byKey: [String: ReadAnnotation] = [:]
+        var order: [String] = []
+        for r in remote {
+            let k = key(r)
+            if byKey[k] == nil { order.append(k) }
+            byKey[k] = r
+        }
+        for l in local {
+            let k = key(l)
+            if let existing = byKey[k] {
+                if l.updatedAt > existing.updatedAt {
+                    byKey[k] = l
+                }
+            } else {
+                order.append(k)
+                byKey[k] = l
+            }
+        }
+        return order.compactMap { byKey[$0] }
+    }
+
+    public nonisolated static func filteredStarterArticles(dismissedIds: Set<String>) -> [ReadArticle] {
+        guard !dismissedIds.isEmpty else { return builtInStarterArticles() }
+        return builtInStarterArticles().filter { !dismissedIds.contains($0.id) }
+    }
+
+    public nonisolated static func builtInStarterArticles() -> [ReadArticle] {
         [
             ReadArticle(
                 id: "local_demo_douyin_01",
