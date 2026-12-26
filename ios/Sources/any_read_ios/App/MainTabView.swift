@@ -43,7 +43,7 @@ public struct MainTabView: View {
             .allowsHitTesting(selectedTab == 1)
             .accessibilityHidden(selectedTab != 1)
 
-            SettingsView(selectedTab: $selectedTab)
+            SettingsView(selectedTab: $selectedTab, dismissModalsToken: dismissModalsToken)
                 .opacity(selectedTab == 2 ? 1 : 0)
                 .allowsHitTesting(selectedTab == 2)
                 .accessibilityHidden(selectedTab != 2)
@@ -51,6 +51,12 @@ public struct MainTabView: View {
         .tint(.primary)
         .preferredColorScheme(store.preferences.colorTheme.preferredColorScheme)
         .modifier(AppUpdateRootHostModifier())
+        .onChange(of: store.activeSessionResetToken) { _ in
+            dismissModalsToken &+= 1
+            Task { @MainActor in
+                await AppTheme.tearDownAllModalsAndPopToRoot()
+            }
+        }
         .onChange(of: selectedTab) { next in
             AppDiagnostics.logger.log(
                 .debug,
@@ -92,6 +98,8 @@ public struct MainTabView: View {
         if case .forcedUpdate = AppUpdateService.shared.decision { return }
 
         deepLinkTask?.cancel()
+        SpeechService.shared.stop()
+        AudioTrackPlayer.shared.stop()
         deepLinkTriggerReview = false
         deepLinkVocabDetailId = nil
         deepLinkOpenScanner = false

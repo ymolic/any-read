@@ -68,7 +68,25 @@ public struct AnyReadTimelineProvider: TimelineProvider {
 
     public func getTimeline(in context: Context, completion: @escaping (Timeline<AnyReadTimelineEntry>) -> Void) {
         let now = Date()
-        let payload = Self.loadSnapshot() ?? Self.emptySnapshot()
+        let nowMs = Int64(now.timeIntervalSince1970 * 1000)
+        var payload = Self.loadSnapshot() ?? Self.emptySnapshot()
+        if payload.generatedAt > 0 && nowMs > payload.generatedAt {
+            let newlyMatured = payload.topItems.filter {
+                $0.fsrsState != "new" && $0.dueAt > payload.generatedAt && $0.dueAt <= nowMs
+            }.count
+            if newlyMatured > 0 {
+                payload = AnyReadWidgetPayload(
+                    schemaVersion: payload.schemaVersion,
+                    generatedAt: payload.generatedAt,
+                    dueCount: payload.dueCount + newlyMatured,
+                    newCount: payload.newCount,
+                    masteredCount: payload.masteredCount,
+                    totalCount: payload.totalCount,
+                    streakDays: payload.streakDays,
+                    topItems: payload.topItems
+                )
+            }
+        }
         let nextRefresh = Calendar.current.date(byAdding: .minute, value: 30, to: now) ?? now.addingTimeInterval(1800)
         completion(Timeline(entries: [AnyReadTimelineEntry(date: now, snapshot: payload)], policy: .after(nextRefresh)))
     }
@@ -131,8 +149,13 @@ private struct AnyReadWidgetEntryView: View {
     }
 
     private var deepLinkURL: URL {
-        if let id = primaryItem?.id, id != "sample", !id.isEmpty, entry.snapshot.pendingCount == 0 {
-            return URL(string: "anyread://vocab/\(id)") ?? URL(string: "anyread://review")!
+        if let id = primaryItem?.id,
+           id != "sample",
+           !id.isEmpty,
+           entry.snapshot.pendingCount == 0,
+           let encoded = id.addingPercentEncoding(withAllowedCharacters: CharacterSet.urlPathAllowed.subtracting(CharacterSet(charactersIn: "/"))),
+           let url = URL(string: "anyread://vocab/\(encoded)") {
+            return url
         }
         return URL(string: "anyread://review")!
     }

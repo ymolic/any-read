@@ -23,7 +23,7 @@ body:
     attributes:
       label: Environment & Versions / 环境与版本
       description: Any Read version/commit, iOS/iPadOS version or Node.js version.
-      placeholder: "Any Read: v0.5.4 | iOS 18.2 / Node v24.x"
+      placeholder: "Any Read: v0.5.5 | iOS 18.2 / Node v24.x"
     validations:
       required: true
   - type: textarea

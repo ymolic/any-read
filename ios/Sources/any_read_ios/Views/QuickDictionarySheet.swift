@@ -15,6 +15,7 @@ public struct QuickDictionarySheet: View {
     @State private var selectedEntry: LocalDictEntry? = nil
     @State private var recentQueries: [String] = UserDefaults.standard.stringArray(forKey: "anyread_recent_dict_queries") ?? ["resonate", "boil down to", "slight", "rule of thumb"]
     @State private var showSystemDict: Bool = false
+    @State private var liveSearchTask: Task<Void, Never>? = nil
 
     public init() {}
 
@@ -159,6 +160,7 @@ public struct QuickDictionarySheet: View {
                             .foregroundStyle(.primary)
                     }
                     .buttonStyle(.plain)
+                    .accessibilityLabel("朗读 \(entry.word)")
 
                     Button {
                         AppHaptics.impactLight()
@@ -171,6 +173,7 @@ public struct QuickDictionarySheet: View {
                             .foregroundStyle(saved != nil ? AppTheme.warmHighlight : .primary)
                     }
                     .buttonStyle(.plain)
+                    .accessibilityLabel(saved != nil ? "取消收藏" : "收藏到生词本")
                     .accessibilityIdentifier("quickDict.starButton")
                 }
             }
@@ -357,28 +360,41 @@ public struct QuickDictionarySheet: View {
     }
 
     private func runLiveSearch(_ raw: String) {
+        liveSearchTask?.cancel()
         let q = raw.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !q.isEmpty else {
             suggestions = []
             selectedEntry = nil
             return
         }
-        let hits = LocalDictionaryEngine.shared.searchSuggestions(q, limit: 14)
-        suggestions = hits
-        if let first = hits.first, first.word.lowercased() == q.lowercased() {
-            selectedEntry = first
-        } else if q.contains(" "), let phraseHit = LocalDictionaryEngine.shared.lookupPhrase(q) {
-            selectedEntry = phraseHit
-        } else if hits.isEmpty, let fallbackHit = LocalDictionaryEngine.shared.lookupWord(q) {
-            selectedEntry = fallbackHit
-        } else if let wordHit = LocalDictionaryEngine.shared.lookupWord(q), wordHit.lemmaOf != nil {
-            selectedEntry = wordHit
-        } else {
-            selectedEntry = nil
+        let debounceNs: UInt64 = q.count <= 2 ? 75_000_000 : 25_000_000
+        liveSearchTask = Task {
+            try? await Task.sleep(nanoseconds: debounceNs)
+            guard !Task.isCancelled else { return }
+            let result = await Task.detached(priority: .userInitiated) { () -> ([LocalDictEntry], LocalDictEntry?) in
+                let hits = LocalDictionaryEngine.shared.searchSuggestions(q, limit: 14)
+                let resolved: LocalDictEntry?
+                if let first = hits.first, first.word.lowercased() == q.lowercased() {
+                    resolved = first
+                } else if q.contains(" "), let phraseHit = LocalDictionaryEngine.shared.lookupPhrase(q) {
+                    resolved = phraseHit
+                } else if hits.isEmpty, let fallbackHit = LocalDictionaryEngine.shared.lookupWord(q) {
+                    resolved = fallbackHit
+                } else if let wordHit = LocalDictionaryEngine.shared.lookupWord(q), wordHit.lemmaOf != nil {
+                    resolved = wordHit
+                } else {
+                    resolved = nil
+                }
+                return (hits, resolved)
+            }.value
+            guard !Task.isCancelled else { return }
+            suggestions = result.0
+            selectedEntry = result.1
         }
     }
 
     private func performExactLookup(_ raw: String) {
+        liveSearchTask?.cancel()
         let q = raw.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !q.isEmpty else { return }
         let isPhrase = q.contains(" ")

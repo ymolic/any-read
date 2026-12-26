@@ -59,6 +59,16 @@ public struct SpeechAudioSettingsView: View {
         }
         .onDisappear {
             trackPlayer.stopPreviewAudio()
+            let trimmedGroq = groqKeyInput.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !trimmedGroq.isEmpty {
+                KeychainStore.save(trimmedGroq, account: SpeechAudioConfig.groqKeychainAccount)
+                groqKeyInput = ""
+            }
+            let trimmedDeepgram = deepgramKeyInput.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !trimmedDeepgram.isEmpty {
+                KeychainStore.save(trimmedDeepgram, account: SpeechAudioConfig.deepgramKeychainAccount)
+                deepgramKeyInput = ""
+            }
             persistNonSecretConfig()
         }
     }

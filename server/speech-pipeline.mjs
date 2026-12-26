@@ -211,8 +211,10 @@ export function isPublicRoutableIp(ip) {
       const octets = [(g[6] >> 8) & 0xff, g[6] & 0xff, (g[7] >> 8) & 0xff, g[7] & 0xff];
       return isPublicIPv4Octets(octets);
     }
-    // NAT64 Well-Known Prefix 64:ff9b::/96 or 64:ff9b:1::/48
+    // NAT64: allow ONLY RFC 6052 Well-Known Prefix 64:ff9b::/96 with a public embedded IPv4;
+    // reject RFC 8215 local-use 64:ff9b:1::/48 and all non-/96 variants.
     if (g[0] === 0x0064 && g[1] === 0xff9b) {
+      if (g[2] !== 0 || g[3] !== 0 || g[4] !== 0 || g[5] !== 0) return false;
       const octets = [(g[6] >> 8) & 0xff, g[6] & 0xff, (g[7] >> 8) & 0xff, g[7] & 0xff];
       return isPublicIPv4Octets(octets);
     }
@@ -316,6 +318,7 @@ export async function downloadMediaSafely({
   maxBytes = MAX_REMOTE_MEDIA_DOWNLOAD_BYTES,
   timeoutMs = 90_000,
   allowLoopback = false,
+  signal = undefined,
 }) {
   let currentUrl;
   try {
@@ -324,8 +327,17 @@ export async function downloadMediaSafely({
     throw pipelineError(400, 'media_url 必须是合法的 http:// 或 https:// 链接', 'invalid_media_url');
   }
 
+  const totalTimeoutMs = Math.max(50, Number(timeoutMs) || 90_000);
+  const deadlineAt = Date.now() + totalTimeoutMs;
   const maxRedirects = 5;
+
   for (let hop = 0; hop <= maxRedirects; hop++) {
+    if (signal?.aborted) {
+      throw pipelineError(499, '媒体下载已取消', 'download_aborted');
+    }
+    if (Date.now() >= deadlineAt) {
+      throw pipelineError(504, '拉取远程媒体超时', 'media_timeout');
+    }
     if (currentUrl.protocol !== 'http:' && currentUrl.protocol !== 'https:') {
       throw pipelineError(400, '仅支持 http:// 或 https:// 媒体链接', 'invalid_media_scheme');
     }
@@ -334,6 +346,14 @@ export async function downloadMediaSafely({
     }
 
     const pinned = await resolveVerifiedTargetIp(currentUrl, allowLoopback);
+    if (signal?.aborted) {
+      throw pipelineError(499, '媒体下载已取消', 'download_aborted');
+    }
+    const remainingMs = deadlineAt - Date.now();
+    if (remainingMs <= 0) {
+      throw pipelineError(504, '拉取远程媒体超时', 'media_timeout');
+    }
+
     const client = currentUrl.protocol === 'https:' ? https : http;
     const headers = {
       'user-agent': cleanHeaderValue(
@@ -348,6 +368,49 @@ export async function downloadMediaSafely({
     }
 
     const outcome = await new Promise((resolvePromise, rejectPromise) => {
+      let settled = false;
+      let activeRes = null;
+      let activeWs = null;
+      let wsClosed = false;
+      let hardTimer = null;
+
+      const cleanupWatchers = () => {
+        if (hardTimer) {
+          clearTimeout(hardTimer);
+          hardTimer = null;
+        }
+        if (signal) {
+          signal.removeEventListener('abort', onAbort);
+        }
+      };
+
+      const fail = err => {
+        if (settled) return;
+        settled = true;
+        cleanupWatchers();
+        try { req.destroy(); } catch {}
+        try { activeRes?.destroy(); } catch {}
+        if (activeWs) {
+          const wsRef = activeWs;
+          const unlinkAfterClose = () => {
+            try { unlinkSync(destPath); } catch {}
+            rejectPromise(err);
+          };
+          if (wsClosed || wsRef.closed) {
+            unlinkAfterClose();
+          } else {
+            wsRef.once('close', unlinkAfterClose);
+            try { wsRef.destroy(); } catch {}
+          }
+        } else {
+          rejectPromise(err);
+        }
+      };
+
+      function onAbort() {
+        fail(pipelineError(499, '媒体下载已取消', 'download_aborted'));
+      }
+
       const req = client.request(
         currentUrl,
         {
@@ -363,19 +426,35 @@ export async function downloadMediaSafely({
           },
         },
         res => {
+          activeRes = res;
+          if (settled) {
+            res.destroy();
+            return;
+          }
           const status = res.statusCode || 0;
           if ([301, 302, 303, 307, 308].includes(status)) {
             const loc = res.headers.location;
             res.resume();
+            settled = true;
+            cleanupWatchers();
             if (!loc) {
               rejectPromise(pipelineError(400, `媒体链接重定向 (${status}) 缺少 Location`, 'redirect_error'));
               return;
             }
-            resolvePromise({ redirectTo: new URL(loc, currentUrl) });
+            let nextTarget;
+            try {
+              nextTarget = new URL(loc, currentUrl);
+            } catch {
+              rejectPromise(pipelineError(400, '媒体链接重定向目标 URL 非法', 'redirect_error'));
+              return;
+            }
+            resolvePromise({ redirectTo: nextTarget });
             return;
           }
           if (status < 200 || status >= 300) {
             res.resume();
+            settled = true;
+            cleanupWatchers();
             rejectPromise(pipelineError(422, `拉取远程媒体失败（HTTP ${status}），请确认直链有效且未过期`, 'media_http_error'));
             return;
           }
@@ -383,6 +462,8 @@ export async function downloadMediaSafely({
           const contentType = String(res.headers['content-type'] || '').toLowerCase();
           if (contentType.startsWith('text/html')) {
             res.resume();
+            settled = true;
+            cleanupWatchers();
             rejectPromise(
               pipelineError(
                 422,
@@ -395,7 +476,9 @@ export async function downloadMediaSafely({
 
           const declaredLen = Number(res.headers['content-length'] || 0);
           if (Number.isFinite(declaredLen) && declaredLen > maxBytes) {
-            res.resume();
+            res.destroy();
+            settled = true;
+            cleanupWatchers();
             rejectPromise(
               pipelineError(413, `远程媒体体积超出上限（${Math.round(maxBytes / (1024 * 1024))} MiB）`, 'media_too_large'),
             );
@@ -403,18 +486,14 @@ export async function downloadMediaSafely({
           }
 
           const ws = createWriteStream(destPath, { mode: 0o600 });
+          activeWs = ws;
+          ws.once('close', () => {
+            wsClosed = true;
+          });
           let totalBytes = 0;
-          let settled = false;
-          const fail = err => {
-            if (settled) return;
-            settled = true;
-            req.destroy();
-            ws.destroy();
-            try { unlinkSync(destPath); } catch {}
-            rejectPromise(err);
-          };
 
           res.on('data', chunk => {
+            if (settled) return;
             totalBytes += chunk.length;
             if (totalBytes > maxBytes) {
               fail(pipelineError(413, `远程媒体流超出上限（${Math.round(maxBytes / (1024 * 1024))} MiB）`, 'media_too_large'));
@@ -422,7 +501,9 @@ export async function downloadMediaSafely({
             }
             if (!ws.write(chunk)) {
               res.pause();
-              ws.once('drain', () => res.resume());
+              ws.once('drain', () => {
+                if (!settled) res.resume();
+              });
             }
           });
           res.on('error', err => fail(pipelineError(502, `读取远程媒体流中断：${err.message}`, 'media_stream_error')));
@@ -430,24 +511,42 @@ export async function downloadMediaSafely({
           res.on('end', () => {
             ws.end(() => {
               if (settled) return;
-              settled = true;
               if (totalBytes < 64) {
-                try { unlinkSync(destPath); } catch {}
-                rejectPromise(pipelineError(422, '远程媒体响应内容过短或为空', 'media_empty'));
+                settled = true;
+                cleanupWatchers();
+                const unlinkShort = () => {
+                  try { unlinkSync(destPath); } catch {}
+                  rejectPromise(pipelineError(422, '远程媒体响应内容过短或为空', 'media_empty'));
+                };
+                if (wsClosed || ws.closed) unlinkShort();
+                else ws.once('close', unlinkShort);
                 return;
               }
+              settled = true;
+              cleanupWatchers();
               resolvePromise({ done: true, bytes: totalBytes, contentType });
             });
           });
         },
       );
 
-      req.setTimeout(timeoutMs, () => {
-        req.destroy();
-        rejectPromise(pipelineError(504, '拉取远程媒体超时', 'media_timeout'));
+      hardTimer = setTimeout(() => {
+        fail(pipelineError(504, '拉取远程媒体超时', 'media_timeout'));
+      }, remainingMs);
+
+      if (signal) {
+        if (signal.aborted) {
+          onAbort();
+          return;
+        }
+        signal.addEventListener('abort', onAbort, { once: true });
+      }
+
+      req.setTimeout(Math.min(30_000, remainingMs), () => {
+        fail(pipelineError(504, '拉取远程媒体超时', 'media_timeout'));
       });
       req.on('error', err => {
-        rejectPromise(pipelineError(502, `连接远程媒体失败：${err.message}`, 'media_connect_error'));
+        fail(pipelineError(502, `连接远程媒体失败：${err.message}`, 'media_connect_error'));
       });
       req.end();
     });
@@ -483,15 +582,69 @@ export function detectMediaBinaries() {
   return cachedBinaries;
 }
 
-function runProcess(cmd, args, timeoutMs = 120_000) {
+function runProcess(cmd, args, timeoutMs = 120_000, signal = undefined) {
   return new Promise((resolvePromise, rejectPromise) => {
+    if (signal?.aborted) {
+      rejectPromise(pipelineError(499, `${cmd} 处理已取消`, 'job_aborted'));
+      return;
+    }
     const proc = spawn(cmd, args, { stdio: ['ignore', 'pipe', 'pipe'] });
     let stdout = '';
     let stderr = '';
+    let settled = false;
+    let pendingKillError = null;
+    let killFallbackTimer = null;
+
+    const cleanup = () => {
+      clearTimeout(timer);
+      if (killFallbackTimer) {
+        clearTimeout(killFallbackTimer);
+        killFallbackTimer = null;
+      }
+      if (signal) signal.removeEventListener('abort', onAbort);
+    };
+
+    const finishReject = err => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      rejectPromise(err);
+    };
+
+    const finishResolve = val => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      resolvePromise(val);
+    };
+
+    const killAndAwaitClose = err => {
+      if (settled || pendingKillError) return;
+      pendingKillError = err;
+      clearTimeout(timer);
+      if (signal) signal.removeEventListener('abort', onAbort);
+      try { proc.kill('SIGKILL'); } catch {}
+      if (proc.exitCode !== null || proc.signalCode !== null) {
+        finishReject(err);
+        return;
+      }
+      killFallbackTimer = setTimeout(() => {
+        finishReject(err);
+      }, 300);
+      killFallbackTimer.unref?.();
+    };
+
+    function onAbort() {
+      killAndAwaitClose(pipelineError(499, `${cmd} 处理已取消`, 'job_aborted'));
+    }
+
     const timer = setTimeout(() => {
-      proc.kill('SIGKILL');
-      rejectPromise(pipelineError(504, `${cmd} 处理超时`, 'ffmpeg_timeout'));
+      killAndAwaitClose(pipelineError(504, `${cmd} 处理超时`, 'ffmpeg_timeout'));
     }, timeoutMs);
+
+    if (signal) {
+      signal.addEventListener('abort', onAbort, { once: true });
+    }
 
     proc.stdout.on('data', d => {
       if (stdout.length < 16384) stdout += d.toString();
@@ -500,16 +653,22 @@ function runProcess(cmd, args, timeoutMs = 120_000) {
       if (stderr.length < 16384) stderr += d.toString();
     });
     proc.on('error', err => {
-      clearTimeout(timer);
-      rejectPromise(pipelineError(500, `无法启动 ${cmd}：${err.message}`, 'ffmpeg_spawn_error'));
+      if (pendingKillError) {
+        finishReject(pendingKillError);
+        return;
+      }
+      finishReject(pipelineError(500, `无法启动 ${cmd}：${err.message}`, 'ffmpeg_spawn_error'));
     });
     proc.on('close', code => {
-      clearTimeout(timer);
+      if (pendingKillError) {
+        finishReject(pendingKillError);
+        return;
+      }
       if (code === 0) {
-        resolvePromise({ stdout, stderr });
+        finishResolve({ stdout, stderr });
       } else {
         const cleanDetail = stderr.trim().split('\n').slice(-3).join(' ').slice(0, 220) || `exit ${code}`;
-        rejectPromise(pipelineError(422, `媒体音轨处理失败：${cleanDetail}`, 'ffmpeg_failed'));
+        finishReject(pipelineError(422, `媒体音轨处理失败：${cleanDetail}`, 'ffmpeg_failed'));
       }
     });
   });
@@ -559,7 +718,10 @@ export function assertSafeMediaInputContainer(filePath) {
   return info;
 }
 
-export async function probeAudioDurationSec(filePath) {
+export async function probeAudioDurationSec(filePath, signal = undefined) {
+  if (signal?.aborted) {
+    throw pipelineError(499, '音频时长探测已取消', 'job_aborted');
+  }
   try {
     assertSafeMediaInputContainer(filePath);
   } catch {
@@ -579,10 +741,13 @@ export async function probeAudioDurationSec(filePath) {
           '-i', filePath,
         ],
         15_000,
+        signal,
       );
       const val = Number(stdout.trim());
       if (Number.isFinite(val) && val > 0) return val;
-    } catch {}
+    } catch (err) {
+      if (signal?.aborted || err?.code === 'job_aborted') throw err;
+    }
   }
   return null;
 }
@@ -608,7 +773,10 @@ export function sniffSupportedAudioHeader(headerBuf) {
  * automatically stepping down to `32 kbps` @ 16 kHz if `> 24 MiB`).
  * Falls back cleanly to direct validated `.m4a` / `.mp3` pass-through if `ffmpeg` is absent in minimal test envs.
  */
-export async function extractNormalizedAudioTrack({ inputPath, outputDir, baseName }) {
+export async function extractNormalizedAudioTrack({ inputPath, outputDir, baseName, signal = undefined }) {
+  if (signal?.aborted) {
+    throw pipelineError(499, '音轨抽轨已取消', 'job_aborted');
+  }
   assertSafeMediaInputContainer(inputPath);
   if (!/^[A-Za-z0-9._-]{1,80}$/.test(String(baseName || ''))) {
     throw pipelineError(400, '非法输出音轨文件名标识', 'invalid_base_name');
@@ -629,7 +797,7 @@ export async function extractNormalizedAudioTrack({ inputPath, outputDir, baseNa
       '-b:a', '56k',
       '-movflags', '+faststart',
       pass1Path,
-    ]);
+    ], 120_000, signal);
     try { chmodSync(pass1Path, 0o600); } catch {}
     let finalPath = pass1Path;
     let sizeBytes = statSync(pass1Path).size;
@@ -649,7 +817,7 @@ export async function extractNormalizedAudioTrack({ inputPath, outputDir, baseNa
         '-b:a', '32k',
         '-movflags', '+faststart',
         pass2Path,
-      ]);
+      ], 120_000, signal);
       try { chmodSync(pass2Path, 0o600); } catch {}
       try { unlinkSync(pass1Path); } catch {}
       finalPath = pass2Path;
@@ -665,7 +833,7 @@ export async function extractNormalizedAudioTrack({ inputPath, outputDir, baseNa
       );
     }
 
-    const durationSec = await probeAudioDurationSec(finalPath);
+    const durationSec = await probeAudioDurationSec(finalPath, signal);
     return {
       audioPath: finalPath,
       ext: '.m4a',
@@ -811,6 +979,18 @@ export function planTTSChunks(paragraphs, maxChars = 1800) {
 
 // --- 5. ASR Parsers (Groq Whisper verbose_json & Deepgram Nova-3) ---
 
+function parseStrictTimingSec(v) {
+  if (v === null || v === undefined || v === '' || typeof v === 'boolean') return NaN;
+  if (typeof v === 'number') return Number.isFinite(v) ? v : NaN;
+  if (typeof v === 'string') {
+    const trimmed = v.trim();
+    if (!trimmed) return NaN;
+    const n = Number(trimmed);
+    return Number.isFinite(n) ? n : NaN;
+  }
+  return NaN;
+}
+
 export function parseGroqVerboseJSON(decoded) {
   if (!decoded || typeof decoded !== 'object') {
     throw pipelineError(502, 'Groq ASR 返回了无效 JSON', 'asr_invalid_json');
@@ -819,8 +999,8 @@ export function parseGroqVerboseJSON(decoded) {
   if (Array.isArray(decoded.words) && decoded.words.length > 0) {
     for (const item of decoded.words) {
       const w = String(item?.word ?? '').trim();
-      const st = Number(item?.start);
-      const en = Number(item?.end);
+      const st = parseStrictTimingSec(item?.start);
+      const en = parseStrictTimingSec(item?.end);
       if (!w || !Number.isFinite(st) || !Number.isFinite(en)) continue;
       const safeStart = Math.max(0, st);
       const safeEnd = Math.max(safeStart, en);
@@ -829,8 +1009,8 @@ export function parseGroqVerboseJSON(decoded) {
   } else if (Array.isArray(decoded.segments) && decoded.segments.length > 0) {
     for (const seg of decoded.segments) {
       const raw = String(seg?.text ?? '').trim();
-      const st = Number(seg?.start);
-      const en = Number(seg?.end);
+      const st = parseStrictTimingSec(seg?.start);
+      const en = parseStrictTimingSec(seg?.end);
       if (!raw || !Number.isFinite(st) || !Number.isFinite(en)) continue;
       const parts = raw.split(/\s+/).filter(Boolean);
       if (!parts.length) continue;
@@ -848,11 +1028,15 @@ export function parseGroqVerboseJSON(decoded) {
 
   const segments = Array.isArray(decoded.segments)
     ? decoded.segments
-        .map(s => ({
-          text: String(s?.text ?? '').trim(),
-          start_ms: Math.max(0, Math.round(Number(s?.start || 0) * 1000)),
-          end_ms: Math.max(0, Math.round(Number(s?.end || 0) * 1000)),
-        }))
+        .map(s => {
+          const st = parseStrictTimingSec(s?.start);
+          const en = parseStrictTimingSec(s?.end);
+          return {
+            text: String(s?.text ?? '').trim(),
+            start_ms: Number.isFinite(st) ? Math.max(0, Math.round(st * 1000)) : 0,
+            end_ms: Number.isFinite(en) ? Math.max(0, Math.round(en * 1000)) : 0,
+          };
+        })
         .filter(s => s.text)
     : [];
 
@@ -875,8 +1059,8 @@ export function parseDeepgramListenJSON(decoded) {
   const words = [];
   for (const item of rawWords) {
     const w = String(item?.punctuated_word ?? item?.word ?? '').trim();
-    const st = Number(item?.start);
-    const en = Number(item?.end);
+    const st = parseStrictTimingSec(item?.start);
+    const en = parseStrictTimingSec(item?.end);
     if (!w || !Number.isFinite(st) || !Number.isFinite(en)) continue;
     const safeStart = Math.max(0, st);
     const safeEnd = Math.max(safeStart, en);
@@ -959,24 +1143,42 @@ export function canonicalizeToken(raw) {
   return out;
 }
 
+let editDistPrevBuf = new Int32Array(64);
+let editDistCurBuf = new Int32Array(64);
+
 function asciiEditDistance(a, b, maxAllowed) {
-  if (Math.abs(a.length - b.length) > maxAllowed) return maxAllowed + 1;
-  let prev = Array.from({ length: b.length + 1 }, (_, i) => i);
-  let cur = new Array(b.length + 1).fill(0);
-  for (let i = 1; i <= a.length; i++) {
+  const la = a.length;
+  const lb = b.length;
+  if (Math.abs(la - lb) > maxAllowed) return maxAllowed + 1;
+  const needed = lb + 1;
+  if (editDistPrevBuf.length < needed) {
+    let cap = editDistPrevBuf.length;
+    while (cap < needed) cap *= 2;
+    editDistPrevBuf = new Int32Array(cap);
+    editDistCurBuf = new Int32Array(cap);
+  }
+  let prev = editDistPrevBuf;
+  let cur = editDistCurBuf;
+  for (let j = 0; j <= lb; j++) prev[j] = j;
+  for (let i = 1; i <= la; i++) {
     cur[0] = i;
-    let rowMin = cur[0];
+    let rowMin = i;
     const ca = a.charCodeAt(i - 1);
-    for (let j = 1; j <= b.length; j++) {
+    for (let j = 1; j <= lb; j++) {
       const cost = ca === b.charCodeAt(j - 1) ? 0 : 1;
-      const v = Math.min(prev[j] + 1, cur[j - 1] + 1, prev[j - 1] + cost);
+      const up = prev[j] + 1;
+      const left = cur[j - 1] + 1;
+      const diag = prev[j - 1] + cost;
+      const v = up < left ? (up < diag ? up : diag) : (left < diag ? left : diag);
       cur[j] = v;
       if (v < rowMin) rowMin = v;
     }
     if (rowMin > maxAllowed) return maxAllowed + 1;
-    [prev, cur] = [cur, prev];
+    const tmp = prev;
+    prev = cur;
+    cur = tmp;
   }
-  return prev[b.length];
+  return prev[lb];
 }
 
 function tokenMatchScore(x, y) {
@@ -995,6 +1197,64 @@ function tokenMatchScore(x, y) {
   if (dist === 1 && maxLen >= 4) return 3;
   if (dist === 2 && maxLen >= 7) return 2;
   return -3;
+}
+
+function runStrictAsrLIS(sortedPairs) {
+  if (!sortedPairs.length) return [];
+  const tails = [];
+  const parent = new Int32Array(sortedPairs.length).fill(-1);
+  for (let idx = 0; idx < sortedPairs.length; idx++) {
+    const val = sortedPairs[idx].asrIdx;
+    let lo = 0;
+    let hi = tails.length;
+    while (lo < hi) {
+      const mid = (lo + hi) >> 1;
+      if (sortedPairs[tails[mid]].asrIdx < val) lo = mid + 1;
+      else hi = mid;
+    }
+    if (lo > 0) parent[idx] = tails[lo - 1];
+    if (lo === tails.length) tails.push(idx);
+    else tails[lo] = idx;
+  }
+  if (!tails.length) return [];
+  const chain = [];
+  let cur = tails[tails.length - 1];
+  while (cur >= 0) {
+    chain.push(sortedPairs[cur]);
+    cur = parent[cur];
+  }
+  chain.reverse();
+  return chain;
+}
+
+function findUniqueSingleWordAnchorsInGap(articleNorms, asrNorms, artLo, artHi, asrLo, asrHi) {
+  const artUnique = new Map();
+  for (let i = artLo; i < artHi; i++) {
+    const w = articleNorms[i];
+    if (w.length < 5) continue;
+    artUnique.set(w, artUnique.has(w) ? -1 : i);
+  }
+  if (!artUnique.size) return [];
+
+  const asrUnique = new Map();
+  for (let j = asrLo; j < asrHi; j++) {
+    const w = asrNorms[j];
+    if (w.length < 5 || (artUnique.get(w) ?? -1) < 0) continue;
+    asrUnique.set(w, asrUnique.has(w) ? -1 : j);
+  }
+  if (!asrUnique.size) return [];
+
+  const singlePairs = [];
+  for (const [w, ai] of artUnique.entries()) {
+    if (ai < 0) continue;
+    const bj = asrUnique.get(w);
+    if (bj !== undefined && bj >= 0) {
+      singlePairs.push({ artIdx: ai, asrIdx: bj });
+    }
+  }
+  if (!singlePairs.length) return [];
+  singlePairs.sort((lhs, rhs) => lhs.artIdx - rhs.artIdx);
+  return runStrictAsrLIS(singlePairs);
 }
 
 function findMonotonicAnchors(articleNorms, asrNorms) {
@@ -1022,48 +1282,41 @@ function findMonotonicAnchors(articleNorms, asrNorms) {
     if (aList.length > 2) continue;
     const bList = asrBigrams.get(k);
     if (!bList || bList.length > 2) continue;
-    const bDesc = [...bList].sort((x, y) => y - x);
     for (const ai of aList) {
-      for (const bj of bDesc) {
+      for (const bj of bList) {
         pairs.push({ artIdx: ai, asrIdx: bj });
       }
     }
   }
-  if (!pairs.length) return [];
-  pairs.sort((lhs, rhs) => (lhs.artIdx !== rhs.artIdx ? lhs.artIdx - rhs.artIdx : rhs.asrIdx - lhs.asrIdx));
 
-  const tails = [];
-  const parent = new Int32Array(pairs.length).fill(-1);
-  for (let idx = 0; idx < pairs.length; idx++) {
-    const val = pairs[idx].asrIdx;
-    let lo = 0;
-    let hi = tails.length;
-    while (lo < hi) {
-      const mid = (lo + hi) >> 1;
-      if (pairs[tails[mid]].asrIdx < val) lo = mid + 1;
-      else hi = mid;
+  const bigramAnchors = [];
+  if (pairs.length > 0) {
+    // Sort ties in artIdx by asrIdx DESC so identical artIdx rows never chain inside 1D LIS
+    pairs.sort((lhs, rhs) => (lhs.artIdx !== rhs.artIdx ? lhs.artIdx - rhs.artIdx : rhs.asrIdx - lhs.asrIdx));
+    const chain = runStrictAsrLIS(pairs);
+    for (const item of chain) {
+      const prev = bigramAnchors.at(-1);
+      if (prev && (item.artIdx <= prev.artIdx + 1 || item.asrIdx <= prev.asrIdx + 1)) continue;
+      bigramAnchors.push(item);
     }
-    if (lo > 0) parent[idx] = tails[lo - 1];
-    if (lo === tails.length) tails.push(idx);
-    else tails[lo] = idx;
   }
 
-  if (!tails.length) return [];
-  const chain = [];
-  let cur = tails[tails.length - 1];
-  while (cur >= 0) {
-    chain.push(pairs[cur]);
-    cur = parent[cur];
+  // Refine any large gap (> 512 tokens on both sides) using unique single-word anchors (count === 1 && length >= 5)
+  const refined = [];
+  for (let k = 0; k <= bigramAnchors.length; k++) {
+    const artLo = k === 0 ? 0 : bigramAnchors[k - 1].artIdx + 2;
+    const asrLo = k === 0 ? 0 : bigramAnchors[k - 1].asrIdx + 2;
+    const artHi = k === bigramAnchors.length ? n : bigramAnchors[k].artIdx;
+    const asrHi = k === bigramAnchors.length ? m : bigramAnchors[k].asrIdx;
+    if (artHi - artLo > 512 && asrHi - asrLo > 512) {
+      const secondary = findUniqueSingleWordAnchorsInGap(articleNorms, asrNorms, artLo, artHi, asrLo, asrHi);
+      if (secondary.length > 0) refined.push(...secondary);
+    }
+    if (k < bigramAnchors.length) {
+      refined.push(bigramAnchors[k]);
+    }
   }
-  chain.reverse();
-
-  const nonOverlapping = [];
-  for (const item of chain) {
-    const prev = nonOverlapping.at(-1);
-    if (prev && (item.artIdx <= prev.artIdx + 1 || item.asrIdx <= prev.asrIdx + 1)) continue;
-    nonOverlapping.push(item);
-  }
-  return nonOverlapping;
+  return refined;
 }
 
 function bandedFuzzyDP(a, b) {
@@ -1071,7 +1324,11 @@ function bandedFuzzyDP(a, b) {
   const m = b.length;
   if (!n || !m) return new Array(n).fill(null);
 
-  const band = Math.max(96, Math.abs(m - n) + Math.floor(Math.max(n, m) / 3));
+  const minStepBand = Math.ceil(m / Math.max(1, n)) + 16;
+  const band = Math.min(
+    Math.max(384, minStepBand),
+    Math.max(96, Math.floor(Math.abs(m - n) / 4) + Math.floor(Math.max(n, m) / 4)),
+  );
   const negInf = -536870912;
   const gapPenalty = -2;
 
@@ -1090,14 +1347,14 @@ function bandedFuzzyDP(a, b) {
   for (let j = 0; j <= row0Max; j++) prevScores[j] = j * gapPenalty;
 
   for (let i = 1; i <= n; i++) {
+    const pMin = rowMinArr[i - 1];
+    const pMax = rowMaxArr[i - 1];
     const center = Math.floor((i * m) / Math.max(1, n));
-    const jMin = Math.max(0, center - band);
-    const jMax = Math.min(m, center + band);
+    const jMin = Math.min(pMax, Math.max(0, center - band));
+    const jMax = Math.max(pMin, Math.min(m, center + band));
     const width = jMax - jMin + 1;
     const curScores = new Int32Array(width).fill(negInf);
     const curPtrs = new Uint8Array(width).fill(1);
-    const pMin = rowMinArr[i - 1];
-    const pMax = rowMaxArr[i - 1];
 
     const prevAt = j => (j >= pMin && j <= pMax ? prevScores[j - pMin] : negInf);
 
@@ -1543,7 +1800,12 @@ function extractProviderErrorMessage(rawText, status) {
   return `HTTP ${status}`;
 }
 
-async function callGroqASR({ audioBuffer, filename, mimeType, apiKey, model, endpoint }) {
+function makeTimeoutSignal(timeoutMs, externalSignal) {
+  const t = AbortSignal.timeout(timeoutMs);
+  return externalSignal ? AbortSignal.any([t, externalSignal]) : t;
+}
+
+async function callGroqASR({ audioBuffer, filename, mimeType, apiKey, model, endpoint, signal }) {
   const boundary = `----AnyReadGroqBoundary${randomBytes(12).toString('hex')}`;
   const parts = [];
   const pushField = (name, value) => {
@@ -1575,7 +1837,7 @@ async function callGroqASR({ audioBuffer, filename, mimeType, apiKey, model, end
       'content-type': `multipart/form-data; boundary=${boundary}`,
     },
     body,
-    signal: AbortSignal.timeout(90_000),
+    signal: makeTimeoutSignal(90_000, signal),
   });
   const text = await res.text();
   if (!res.ok) {
@@ -1594,7 +1856,7 @@ async function callGroqASR({ audioBuffer, filename, mimeType, apiKey, model, end
   return parseGroqVerboseJSON(parsed);
 }
 
-async function callDeepgramASR({ audioBuffer, mimeType, apiKey, model, endpoint }) {
+async function callDeepgramASR({ audioBuffer, mimeType, apiKey, model, endpoint, signal }) {
   const u = new URL(endpoint);
   u.searchParams.set('model', model || DEFAULT_DEEPGRAM_ASR_MODEL);
   u.searchParams.set('smart_format', 'true');
@@ -1610,7 +1872,7 @@ async function callDeepgramASR({ audioBuffer, mimeType, apiKey, model, endpoint 
       accept: 'application/json',
     },
     body: audioBuffer,
-    signal: AbortSignal.timeout(90_000),
+    signal: makeTimeoutSignal(90_000, signal),
   });
   const text = await res.text();
   if (!res.ok) {
@@ -1629,7 +1891,16 @@ async function callDeepgramASR({ audioBuffer, mimeType, apiKey, model, endpoint 
   return parseDeepgramListenJSON(parsed);
 }
 
-export async function transcribeAudioWords({ audioPath, mimeType = 'audio/mp4', speechConfig, endpoints = OFFICIAL_ENDPOINTS }) {
+export async function transcribeAudioWords({
+  audioPath,
+  mimeType = 'audio/mp4',
+  speechConfig,
+  endpoints = OFFICIAL_ENDPOINTS,
+  signal = undefined,
+}) {
+  if (signal?.aborted) {
+    throw pipelineError(499, '语音转写已取消', 'job_aborted');
+  }
   const groqKey = String(speechConfig?.groqApiKey ?? '').trim();
   const dgKey = String(speechConfig?.deepgramApiKey ?? '').trim();
   const canGroq = speechConfig?.groqEnabled !== false && Boolean(groqKey);
@@ -1661,6 +1932,9 @@ export async function transcribeAudioWords({ audioPath, mimeType = 'audio/mp4', 
   let firstErr = null;
 
   for (let idx = 0; idx < plan.length; idx++) {
+    if (signal?.aborted) {
+      throw pipelineError(499, '语音转写已取消', 'job_aborted');
+    }
     const step = plan[idx];
     try {
       if (step === 'groq') {
@@ -1671,6 +1945,7 @@ export async function transcribeAudioWords({ audioPath, mimeType = 'audio/mp4', 
           apiKey: groqKey,
           model: speechConfig?.groqModel || DEFAULT_GROQ_MODEL,
           endpoint: endpoints.groqTranscriptions,
+          signal,
         });
         return {
           providerUsed: 'groq',
@@ -1684,6 +1959,7 @@ export async function transcribeAudioWords({ audioPath, mimeType = 'audio/mp4', 
           apiKey: dgKey,
           model: speechConfig?.deepgramAsrModel || DEFAULT_DEEPGRAM_ASR_MODEL,
           endpoint: endpoints.deepgramListen,
+          signal,
         });
         return {
           providerUsed: 'deepgram',
@@ -1692,6 +1968,9 @@ export async function transcribeAudioWords({ audioPath, mimeType = 'audio/mp4', 
         };
       }
     } catch (err) {
+      if (signal?.aborted) {
+        throw pipelineError(499, '语音转写已取消', 'job_aborted');
+      }
       if (!firstErr) firstErr = err;
       if (idx + 1 < plan.length) continue;
       throw firstErr;
@@ -1701,7 +1980,23 @@ export async function transcribeAudioWords({ audioPath, mimeType = 'audio/mp4', 
   throw firstErr || pipelineError(502, '语音转写失败', 'asr_failed');
 }
 
-async function synthesizeDeepgramChunk({ text, voiceId, apiKey, endpoint }) {
+function sleepWithSignal(ms, signal) {
+  if (!signal) return new Promise(r => setTimeout(r, ms));
+  if (signal.aborted) return Promise.resolve();
+  return new Promise(resolveSleep => {
+    const onAbort = () => {
+      clearTimeout(t);
+      resolveSleep();
+    };
+    const t = setTimeout(() => {
+      signal.removeEventListener('abort', onAbort);
+      resolveSleep();
+    }, ms);
+    signal.addEventListener('abort', onAbort, { once: true });
+  });
+}
+
+async function synthesizeDeepgramChunk({ text, voiceId, apiKey, endpoint, signal }) {
   const u = new URL(endpoint);
   u.searchParams.set('model', sanitizeVoiceId(voiceId));
   u.searchParams.set('encoding', 'mp3');
@@ -1711,6 +2006,9 @@ async function synthesizeDeepgramChunk({ text, voiceId, apiKey, endpoint }) {
   let lastErr = null;
 
   for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+    if (signal?.aborted) {
+      throw pipelineError(499, '拟真音轨合成已取消', 'job_aborted');
+    }
     try {
       const res = await fetch(u.toString(), {
         method: 'POST',
@@ -1720,7 +2018,7 @@ async function synthesizeDeepgramChunk({ text, voiceId, apiKey, endpoint }) {
           accept: 'audio/mpeg',
         },
         body: payload,
-        signal: AbortSignal.timeout(60_000),
+        signal: makeTimeoutSignal(60_000, signal),
       });
       if (res.ok) {
         const buf = Buffer.from(await res.arrayBuffer());
@@ -1728,8 +2026,8 @@ async function synthesizeDeepgramChunk({ text, voiceId, apiKey, endpoint }) {
         throw pipelineError(502, 'Deepgram TTS 返回音频数据过短', 'deepgram_tts_short');
       }
       const retryable = res.status === 429 || (res.status >= 500 && res.status <= 599);
-      if (retryable && attempt < maxAttempts) {
-        await new Promise(r => setTimeout(r, Math.pow(2, attempt - 1) * 900));
+      if (retryable && attempt < maxAttempts && !signal?.aborted) {
+        await sleepWithSignal(Math.pow(2, attempt - 1) * 900, signal);
         continue;
       }
       const errText = await res.text();
@@ -1739,16 +2037,142 @@ async function synthesizeDeepgramChunk({ text, voiceId, apiKey, endpoint }) {
         `deepgram_tts_http_${res.status}`,
       );
     } catch (err) {
+      if (signal?.aborted) {
+        throw pipelineError(499, '拟真音轨合成已取消', 'job_aborted');
+      }
       lastErr = err;
       if (err?.status && err.status < 500) throw err;
       if (attempt < maxAttempts) {
-        await new Promise(r => setTimeout(r, Math.pow(2, attempt - 1) * 900));
+        await sleepWithSignal(Math.pow(2, attempt - 1) * 900, signal);
         continue;
       }
       throw err;
     }
   }
   throw lastErr || pipelineError(502, 'Deepgram TTS 重试耗尽', 'deepgram_tts_exhausted');
+}
+
+/**
+ * Pure-JS 16-bit signed mono PCM WAV silence generator (zero FFmpeg lavfi / libmp3lame dependency).
+ */
+export function buildSilenceWavBuffer(durationMs = 350, sampleRate = 24000) {
+  const numSamples = Math.max(1, Math.round((durationMs / 1000) * sampleRate));
+  const dataBytes = numSamples * 2;
+  const buf = Buffer.alloc(44 + dataBytes);
+  buf.write('RIFF', 0, 'ascii');
+  buf.writeUInt32LE(36 + dataBytes, 4);
+  buf.write('WAVE', 8, 'ascii');
+  buf.write('fmt ', 12, 'ascii');
+  buf.writeUInt32LE(16, 16);
+  buf.writeUInt16LE(1, 20);
+  buf.writeUInt16LE(1, 22);
+  buf.writeUInt32LE(sampleRate, 24);
+  buf.writeUInt32LE(sampleRate * 2, 28);
+  buf.writeUInt16LE(2, 32);
+  buf.writeUInt16LE(16, 34);
+  buf.write('data', 36, 'ascii');
+  buf.writeUInt32LE(dataBytes, 40);
+  return buf;
+}
+
+async function muxTtsChunksWithWavSilence({ chunkFiles, silencePath, outPath, sampleRate, bitrate, signal }) {
+  if (chunkFiles.length === 1) {
+    await runProcess(
+      'ffmpeg',
+      [
+        '-hide_banner', '-loglevel', 'error', '-nostdin', '-y',
+        '-protocol_whitelist', 'file,pipe',
+        '-format_whitelist', 'mp3',
+        '-i', chunkFiles[0],
+        '-vn', '-sn', '-dn',
+        '-ac', '1', '-ar', String(sampleRate),
+        '-c:a', 'aac', '-b:a', bitrate,
+        '-movflags', '+faststart',
+        outPath,
+      ],
+      120_000,
+      signal,
+    );
+    return;
+  }
+
+  // Batch up to 32 chunks per filtergraph so arbitrarily long books never hit OS open-file limits.
+  const MAX_GROUP_CHUNKS = 32;
+  const buildFilterMuxArgs = (groupFiles, targetOut, encodeAac) => {
+    const gapCount = groupFiles.length - 1;
+    const inputArgs = ['-i', silencePath];
+    for (const f of groupFiles) inputArgs.push('-i', f);
+
+    const filterParts = [];
+    if (gapCount > 1) {
+      const splitPads = Array.from({ length: gapCount }, (_, idx) => `[s${idx}]`).join('');
+      filterParts.push(`[0:a]asplit=${gapCount}${splitPads}`);
+    }
+    const seqPads = [];
+    for (let i = 0; i < groupFiles.length; i++) {
+      seqPads.push(`[${i + 1}:a]`);
+      if (i < gapCount) {
+        seqPads.push(gapCount === 1 ? '[0:a]' : `[s${i}]`);
+      }
+    }
+    filterParts.push(`${seqPads.join('')}concat=n=${groupFiles.length + gapCount}:v=0:a=1[outa]`);
+
+    const codecArgs = encodeAac
+      ? ['-c:a', 'aac', '-b:a', bitrate, '-movflags', '+faststart']
+      : ['-c:a', 'pcm_s16le'];
+
+    return [
+      '-hide_banner', '-loglevel', 'error', '-nostdin', '-y',
+      '-protocol_whitelist', 'file,pipe',
+      '-format_whitelist', 'wav,mp3',
+      ...inputArgs,
+      '-filter_complex', filterParts.join(';'),
+      '-map', '[outa]',
+      '-ac', '1', '-ar', String(sampleRate),
+      ...codecArgs,
+      targetOut,
+    ];
+  };
+
+  if (chunkFiles.length <= MAX_GROUP_CHUNKS) {
+    await runProcess('ffmpeg', buildFilterMuxArgs(chunkFiles, outPath, true), 120_000, signal);
+    return;
+  }
+
+  const groupWavNames = [];
+  const dir = join(outPath, '..');
+  for (let start = 0, gIdx = 0; start < chunkFiles.length; start += MAX_GROUP_CHUNKS, gIdx++) {
+    const slice = chunkFiles.slice(start, start + MAX_GROUP_CHUNKS);
+    const wavName = `tts_group_${gIdx}.wav`;
+    const wavPath = join(dir, wavName);
+    await runProcess('ffmpeg', buildFilterMuxArgs(slice, wavPath, false), 120_000, signal);
+    groupWavNames.push(wavName);
+  }
+
+  const listLines = [];
+  for (let i = 0; i < groupWavNames.length; i++) {
+    listLines.push(`file '${groupWavNames[i]}'`);
+    if (i + 1 < groupWavNames.length) {
+      listLines.push("file 'silence_350ms.wav'");
+    }
+  }
+  const listPath = join(dir, 'concat_wav_groups.txt');
+  writeFileSync(listPath, `${listLines.join('\n')}\n`, { mode: 0o600 });
+  await runProcess(
+    'ffmpeg',
+    [
+      '-hide_banner', '-loglevel', 'error', '-nostdin', '-y',
+      '-protocol_whitelist', 'file,pipe',
+      '-format_whitelist', 'concat,wav',
+      '-f', 'concat', '-safe', '1', '-i', listPath,
+      '-ac', '1', '-ar', String(sampleRate),
+      '-c:a', 'aac', '-b:a', bitrate,
+      '-movflags', '+faststart',
+      outPath,
+    ],
+    120_000,
+    signal,
+  );
 }
 
 function stripLeadingID3v2(mp3Buf) {
@@ -1772,7 +2196,12 @@ export async function synthesizeAuraAudio({
   endpoints = OFFICIAL_ENDPOINTS,
   maxConcurrency = 4,
   onProgress = null,
+  signal = undefined,
+  stepDownThresholdBytes = GROQ_MAX_SAFE_BYTES,
 }) {
+  if (signal?.aborted) {
+    throw pipelineError(499, '拟真音轨合成已取消', 'job_aborted');
+  }
   const dgKey = String(speechConfig?.deepgramApiKey ?? '').trim();
   if (!dgKey || speechConfig?.deepgramEnabled === false) {
     throw pipelineError(
@@ -1789,7 +2218,7 @@ export async function synthesizeAuraAudio({
 
   const resolvedVoice = sanitizeVoiceId(voiceId || speechConfig?.defaultVoiceId);
   const chunkBuffers = new Array(chunks.length);
-  const envConcurrency = Number(process.env.READ_TTS_CONCURRENCY || 0);
+  const envConcurrency = Number(process.env.READ_TTS_CONCURRENCY) || 0;
   const targetConcurrency = Number.isInteger(envConcurrency) && envConcurrency >= 1
     ? Math.min(6, envConcurrency)
     : Math.max(1, Math.min(6, Number(maxConcurrency) || 4));
@@ -1807,7 +2236,7 @@ export async function synthesizeAuraAudio({
 
   await Promise.all(
     Array.from({ length: concurrency }, async () => {
-      while (!failed) {
+      while (!failed && !signal?.aborted) {
         const cur = nextIdx++;
         if (cur >= chunks.length) break;
         try {
@@ -1816,6 +2245,7 @@ export async function synthesizeAuraAudio({
             voiceId: resolvedVoice,
             apiKey: dgKey,
             endpoint: endpoints.deepgramSpeak,
+            signal,
           });
           completedChunks += 1;
           onProgress?.({
@@ -1831,6 +2261,10 @@ export async function synthesizeAuraAudio({
       }
     }),
   );
+
+  if (signal?.aborted) {
+    throw pipelineError(499, '拟真音轨合成已取消', 'job_aborted');
+  }
 
   onProgress?.({
     stage: 'muxing',
@@ -1849,44 +2283,53 @@ export async function synthesizeAuraAudio({
     chunkFiles.push(p);
   }
 
+  const silencePath = join(workDir, 'silence_350ms.wav');
+  writeFileSync(silencePath, buildSilenceWavBuffer(silenceGapMs, 24000), { mode: 0o600 });
+
   let outputPath;
   let ext;
   let mimeType;
+  let sizeBytes;
 
   if (bins.ffmpeg) {
-    const silenceName = 'silence_350ms.mp3';
-    const silencePath = join(workDir, silenceName);
-    await runProcess('ffmpeg', [
-      '-hide_banner', '-loglevel', 'error', '-nostdin', '-y',
-      '-f', 'lavfi', '-i', 'anullsrc=r=24000:cl=mono',
-      '-t', '0.35',
-      '-c:a', 'libmp3lame', '-b:a', '64k',
+    const outPass1 = join(workDir, 'synthesized.p1.m4a');
+    await muxTtsChunksWithWavSilence({
+      chunkFiles,
       silencePath,
-    ]);
-    const listLines = [];
-    for (let i = 0; i < chunkFiles.length; i++) {
-      const chunkName = `tts_chunk_${i}.mp3`;
-      listLines.push(`file '${chunkName}'`);
-      if (i + 1 < chunkFiles.length) {
-        listLines.push(`file '${silenceName}'`);
-      }
-    }
-    const listPath = join(workDir, 'concat_list.txt');
-    writeFileSync(listPath, `${listLines.join('\n')}\n`, { mode: 0o600 });
+      outPath: outPass1,
+      sampleRate: 24000,
+      bitrate: '56k',
+      signal,
+    });
+    try { chmodSync(outPass1, 0o600); } catch {}
+    outputPath = outPass1;
+    sizeBytes = statSync(outPass1).size;
 
-    const outM4a = join(workDir, 'synthesized.m4a');
-    await runProcess('ffmpeg', [
-      '-hide_banner', '-loglevel', 'error', '-nostdin', '-y',
-      '-protocol_whitelist', 'file,pipe',
-      '-format_whitelist', 'concat,mp3',
-      '-f', 'concat', '-safe', '1', '-i', listPath,
-      '-ac', '1', '-ar', '24000',
-      '-c:a', 'aac', '-b:a', '56k',
-      '-movflags', '+faststart',
-      outM4a,
-    ]);
-    try { chmodSync(outM4a, 0o600); } catch {}
-    outputPath = outM4a;
+    // 2-pass step-down to 32 kbps @ 16 kHz when 56 kbps @ 24 kHz output exceeds 24 MiB
+    if (sizeBytes > stepDownThresholdBytes) {
+      const outPass2 = join(workDir, 'synthesized.p2.m4a');
+      await runProcess(
+        'ffmpeg',
+        [
+          '-hide_banner', '-loglevel', 'error', '-nostdin', '-y',
+          '-protocol_whitelist', 'file,pipe',
+          '-format_whitelist', 'mov,mp4,m4a',
+          '-i', outPass1,
+          '-vn', '-sn', '-dn',
+          '-ac', '1', '-ar', '16000',
+          '-c:a', 'aac', '-b:a', '32k',
+          '-movflags', '+faststart',
+          outPass2,
+        ],
+        120_000,
+        signal,
+      );
+      try { chmodSync(outPass2, 0o600); } catch {}
+      try { unlinkSync(outPass1); } catch {}
+      outputPath = outPass2;
+      sizeBytes = statSync(outPass2).size;
+    }
+
     ext = '.m4a';
     mimeType = 'audio/mp4';
   } else {
@@ -1899,14 +2342,14 @@ export async function synthesizeAuraAudio({
     outputPath = outMp3;
     ext = '.mp3';
     mimeType = 'audio/mpeg';
+    sizeBytes = statSync(outMp3).size;
   }
 
-  const sizeBytes = statSync(outputPath).size;
   if (sizeBytes > MAX_HOSTED_AUDIO_BYTES) {
     throw pipelineError(413, '合成音轨超出 25 MiB 上限，请拆分长文后重试', 'audio_exceeds_25mb');
   }
 
-  const probedTotalSec = await probeAudioDurationSec(outputPath);
+  const probedTotalSec = await probeAudioDurationSec(outputPath, signal);
   const estimatedTotalMs = chunks.reduce(
     (acc, c, idx) => acc + Math.max(400, Math.round((c.text.length / 15.5) * 1000)) + (idx + 1 < chunks.length ? silenceGapMs : 0),
     0,
@@ -1934,6 +2377,7 @@ export async function synthesizeAuraAudio({
         mimeType,
         speechConfig,
         endpoints,
+        signal,
       });
       if (asr.words.length > 0) {
         alignment = alignTranscript({
@@ -1943,21 +2387,38 @@ export async function synthesizeAuraAudio({
         });
         alignmentEngine = `${asr.providerUsed}_word_dp`;
       }
-    } catch {
+    } catch (err) {
+      if (signal?.aborted || err?.code === 'job_aborted') {
+        throw pipelineError(499, '拟真音轨合成已取消', 'job_aborted');
+      }
       // Fall through to deterministic chunk timing alignment
     }
   }
 
   if (!alignment) {
-    const chunkDurationsMs = await Promise.all(
-      chunkFiles.map(async (p, idx) => {
-        const probed = await probeAudioDurationSec(p);
-        if (probed && probed > 0) {
-          return Math.max(120, Math.round(probed * 1000));
+    if (signal?.aborted) {
+      throw pipelineError(499, '拟真音轨合成已取消', 'job_aborted');
+    }
+    const chunkDurationsMs = new Array(chunkFiles.length);
+    const probeConcurrency = Math.min(4, chunkFiles.length);
+    let nextProbeIdx = 0;
+    await Promise.all(
+      Array.from({ length: probeConcurrency }, async () => {
+        while (!signal?.aborted) {
+          const idx = nextProbeIdx++;
+          if (idx >= chunkFiles.length) break;
+          const probed = await probeAudioDurationSec(chunkFiles[idx], signal);
+          if (probed && probed > 0) {
+            chunkDurationsMs[idx] = Math.max(120, Math.round(probed * 1000));
+          } else {
+            chunkDurationsMs[idx] = Math.max(400, Math.round((chunks[idx].text.length / 15.5) * 1000));
+          }
         }
-        return Math.max(400, Math.round((chunks[idx].text.length / 15.5) * 1000));
       }),
     );
+    if (signal?.aborted) {
+      throw pipelineError(499, '拟真音轨合成已取消', 'job_aborted');
+    }
     const chunkTimingsMs = [];
     let cursorMs = 0;
     for (let i = 0; i < chunkDurationsMs.length; i++) {
@@ -1991,8 +2452,19 @@ export async function synthesizeAuraAudio({
 export class StagedAudioStore {
   constructor(stagingDir) {
     this.stagingDir = stagingDir;
-    mkdirSync(stagingDir, { recursive: true, mode: 0o700 });
-    try { chmodSync(stagingDir, 0o700); } catch {}
+    this.#ensureSafeDir();
+  }
+
+  #ensureSafeDir() {
+    mkdirSync(this.stagingDir, { recursive: true, mode: 0o700 });
+    const info = lstatSync(this.stagingDir);
+    if (!info.isDirectory() || info.isSymbolicLink()) {
+      throw new Error('Unsafe staged audio directory');
+    }
+    if (typeof process.getuid === 'function' && info.uid !== process.getuid()) {
+      throw new Error('Unsafe staged audio directory owner');
+    }
+    try { chmodSync(this.stagingDir, 0o700); } catch {}
   }
 
   sweepExpired(now = Date.now()) {
@@ -2033,6 +2505,7 @@ export class StagedAudioStore {
   }
 
   save({ audioPath, ext, mimeType, sizeBytes, durationSec, providerUsed, words, segments, transcriptText }) {
+    this.#ensureSafeDir();
     this.sweepExpired();
     const id = `stg_${randomBytes(12).toString('hex')}`;
     const safeExt = ext === '.mp3' ? '.mp3' : '.m4a';

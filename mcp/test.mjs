@@ -362,3 +362,267 @@ test('anyread-mcp stdio protocol: handshake, access check, validation, upload & 
     rmSync(workDir, { recursive: true, force: true });
   }
 });
+
+test('anyread-mcp round-1 regressions: bare ANYREAD_API_URL auto-/v1, optional submitted_by fallback, JSON-RPC batch, -32700/-32600 errors & 40 MiB stdin guard', async () => {
+  const workDir = mkdtempSync(join(tmpdir(), 'anyread-mcp-r1-'));
+  const port = 22550 + Math.floor(Math.random() * 300);
+  // Bare origin URL without /v1 (pathname === '/')
+  const bareOriginUrl = `http://127.0.0.1:${port}`;
+  const token = 'ar_mcp_r1_bare_token_1234567890abcdef';
+
+  const apiProc = await startApiServer({
+    READ_HOST: '127.0.0.1',
+    READ_PORT: String(port),
+    READ_DB: join(workDir, 'mcp_r1.sqlite'),
+    READ_SEED_DEMO: '0',
+    READ_BOOTSTRAP_TOKENS: `codex-bridge|ingest,read|codex-token-owner|${token}`,
+  });
+
+  // Spawn stdio MCP server WITHOUT ANYREAD_SUBMITTED_BY and WITH bare origin URL
+  const cleanEnv = { ...process.env, ANYREAD_API_URL: bareOriginUrl, ANYREAD_ACCESS_TOKEN: token };
+  delete cleanEnv.ANYREAD_SUBMITTED_BY;
+  const proc = spawn(process.execPath, [join(__dirname, 'server.mjs')], {
+    env: cleanEnv,
+    stdio: ['pipe', 'pipe', 'pipe'],
+  });
+
+  const lineQueue = [];
+  const lineWaiters = [];
+  let stdoutBuf = '';
+  proc.stdout.setEncoding('utf8');
+  proc.stdout.on('data', chunk => {
+    stdoutBuf += chunk;
+    let nl;
+    while ((nl = stdoutBuf.indexOf('\n')) >= 0) {
+      const line = stdoutBuf.slice(0, nl).trim();
+      stdoutBuf = stdoutBuf.slice(nl + 1);
+      if (!line) continue;
+      const parsed = JSON.parse(line);
+      if (lineWaiters.length > 0) {
+        const w = lineWaiters.shift();
+        w(parsed);
+      } else {
+        lineQueue.push(parsed);
+      }
+    }
+  });
+
+  const nextResponse = (timeoutMs = 8000) => {
+    if (lineQueue.length > 0) return Promise.resolve(lineQueue.shift());
+    return new Promise((resolvePromise, rejectPromise) => {
+      const t = setTimeout(() => rejectPromise(new Error('Timed out waiting for stdio MCP response')), timeoutMs);
+      lineWaiters.push(msg => {
+        clearTimeout(t);
+        resolvePromise(msg);
+      });
+    });
+  };
+
+  try {
+    // 1. Malformed JSON -> -32700 Parse error
+    proc.stdin.write('{not valid json\n');
+    const parseErr = await nextResponse();
+    assert.equal(parseErr.error?.code, -32700);
+
+    // 2. Invalid single JSON-RPC object & empty batch [] -> -32600 Invalid Request
+    proc.stdin.write('{"jsonrpc":"2.0","id":77}\n');
+    const invalidReq = await nextResponse();
+    assert.equal(invalidReq.id, 77);
+    assert.equal(invalidReq.error?.code, -32600);
+
+    proc.stdin.write('[]\n');
+    const emptyBatchErr = await nextResponse();
+    assert.equal(emptyBatchErr.error?.code, -32600);
+
+    // 3. JSON-RPC batch array (2 requests + 1 notification -> array of 2 responses)
+    proc.stdin.write(
+      JSON.stringify([
+        { jsonrpc: '2.0', id: 101, method: 'ping' },
+        { jsonrpc: '2.0', method: 'notifications/initialized' },
+        { jsonrpc: '2.0', id: 102, method: 'tools/call', params: { name: 'anyread_check_access', arguments: {} } },
+      ]) + '\n',
+    );
+    const batchOut = await nextResponse();
+    assert.equal(Array.isArray(batchOut), true);
+    assert.equal(batchOut.length, 2);
+    const checkResp = batchOut.find(item => item.id === 102);
+    const checkJson = JSON.parse(checkResp.result.content[0].text);
+    assert.equal(checkJson.connected, true);
+    assert.equal(checkJson.api_url, `${bareOriginUrl}/v1`, 'Bare ANYREAD_API_URL must auto-append /v1');
+    assert.equal(checkJson.default_submitted_by, 'codex-token-owner');
+
+    // 4. Upload article WITHOUT submitted_by -> falls back cleanly to server token's default_submitted_by
+    proc.stdin.write(
+      JSON.stringify({
+        jsonrpc: '2.0',
+        id: 103,
+        method: 'tools/call',
+        params: {
+          name: 'anyread_upload_article',
+          arguments: {
+            external_id: 'web:bare-url-optional-submitter',
+            title: 'Optional Submitter over Stdio MCP',
+            source_platform: 'web',
+            source_author: 'Bridge Tester',
+            published_at: '2026-12-02',
+            raw_text: 'Omitting submitted_by uses the scoped server token identity.',
+          },
+        },
+      }) + '\n',
+    );
+    const uploadResp = await nextResponse();
+    assert.ok(!uploadResp.result.isError, uploadResp.result?.content?.[0]?.text);
+    const uploadJson = JSON.parse(uploadResp.result.content[0].text);
+    assert.equal(uploadJson.submitted_by, 'codex-token-owner');
+
+    // 5. > 40 MiB stdin frame guard rejects oversized line with -32600 without crashing, and keeps stdio session healthy!
+    const chunk1MB = 'x'.repeat(1024 * 1024);
+    proc.stdin.write('{"jsonrpc":"2.0","id":999,"pad":"');
+    for (let i = 0; i < 41; i++) {
+      proc.stdin.write(chunk1MB);
+    }
+    proc.stdin.write('"}\n');
+    const frameLimitErr = await nextResponse(10_000);
+    assert.equal(frameLimitErr.error?.code, -32600);
+    assert.match(frameLimitErr.error?.message || '', /40 MiB/);
+
+    // Subsequent ping on the same stdio session still works!
+    proc.stdin.write(JSON.stringify({ jsonrpc: '2.0', id: 104, method: 'ping' }) + '\n');
+    const postGuardPing = await nextResponse();
+    assert.equal(postGuardPing.id, 104);
+    assert.deepEqual(postGuardPing.result, {});
+  } finally {
+    proc.kill('SIGTERM');
+    apiProc.kill('SIGTERM');
+    await new Promise(r => setTimeout(r, 150));
+    rmSync(workDir, { recursive: true, force: true });
+  }
+});
+
+test('anyread-mcp round-2 regressions: bare /read ANYREAD_API_URL -> /read/v1, invalid ANYREAD_TIMEOUT_MS fallback, float/null limit & wait_sec, JSON-RPC id:null/-32600 & >32 batch cap', async () => {
+  const workDir = mkdtempSync(join(tmpdir(), 'anyread-mcp-r2-'));
+  const port = 23150 + Math.floor(Math.random() * 250);
+  // Sub-path bare /read URL WITHOUT /v1
+  const bareReadSubpathUrl = `http://127.0.0.1:${port}/read/`;
+  const token = 'ar_mcp_r2_subpath_token_1234567890abcdef';
+
+  const apiProc = await startApiServer({
+    READ_HOST: '127.0.0.1',
+    READ_PORT: String(port),
+    READ_DB: join(workDir, 'mcp_r2.sqlite'),
+    READ_SEED_DEMO: '1',
+    READ_BOOTSTRAP_TOKENS: `stdio-r2|ingest,read|claude-r2|${token}`,
+  });
+
+  const proc = spawn(process.execPath, [join(__dirname, 'server.mjs')], {
+    env: {
+      ...process.env,
+      ANYREAD_API_URL: bareReadSubpathUrl,
+      ANYREAD_ACCESS_TOKEN: token,
+      ANYREAD_TIMEOUT_MS: 'invalid_timeout_value',
+    },
+    stdio: ['pipe', 'pipe', 'pipe'],
+  });
+
+  const lineQueue = [];
+  const lineWaiters = [];
+  let stdoutBuf = '';
+  proc.stdout.setEncoding('utf8');
+  proc.stdout.on('data', chunk => {
+    stdoutBuf += chunk;
+    let nl;
+    while ((nl = stdoutBuf.indexOf('\n')) >= 0) {
+      const line = stdoutBuf.slice(0, nl).trim();
+      stdoutBuf = stdoutBuf.slice(nl + 1);
+      if (!line) continue;
+      const parsed = JSON.parse(line);
+      if (lineWaiters.length > 0) {
+        const w = lineWaiters.shift();
+        w(parsed);
+      } else {
+        lineQueue.push(parsed);
+      }
+    }
+  });
+
+  const nextResponse = (timeoutMs = 8000) => {
+    if (lineQueue.length > 0) return Promise.resolve(lineQueue.shift());
+    return new Promise((resolvePromise, rejectPromise) => {
+      const t = setTimeout(() => rejectPromise(new Error('Timed out waiting for stdio MCP response')), timeoutMs);
+      lineWaiters.push(msg => {
+        clearTimeout(t);
+        resolvePromise(msg);
+      });
+    });
+  };
+
+  try {
+    // 1. Bare /read/ ANYREAD_API_URL normalizes to /read/v1 and invalid ANYREAD_TIMEOUT_MS falls back cleanly to 15000ms
+    proc.stdin.write(
+      JSON.stringify({
+        jsonrpc: '2.0',
+        id: 201,
+        method: 'tools/call',
+        params: { name: 'anyread_check_access', arguments: {} },
+      }) + '\n',
+    );
+    const checkResp = await nextResponse();
+    assert.ok(!checkResp.result.isError, checkResp.result?.content?.[0]?.text);
+    const checkJson = JSON.parse(checkResp.result.content[0].text);
+    assert.equal(checkJson.connected, true);
+    assert.equal(checkJson.api_url, `http://127.0.0.1:${port}/read/v1`);
+
+    // 2. Float / null limit in anyread_list_articles & null / empty wait_sec in anyread_get_audio_job
+    proc.stdin.write(
+      JSON.stringify({
+        jsonrpc: '2.0',
+        id: 202,
+        method: 'tools/call',
+        params: { name: 'anyread_list_articles', arguments: { limit: 1.7, q: '   ' } },
+      }) + '\n',
+    );
+    const listFloatResp = await nextResponse();
+    assert.ok(!listFloatResp.result.isError, listFloatResp.result?.content?.[0]?.text);
+    const listFloatJson = JSON.parse(listFloatResp.result.content[0].text);
+    assert.equal(listFloatJson.articles.length, 1);
+
+    const demoArticleId = listFloatJson.articles[0].id;
+    proc.stdin.write(
+      JSON.stringify({
+        jsonrpc: '2.0',
+        id: 203,
+        method: 'tools/call',
+        params: { name: 'anyread_get_audio_job', arguments: { article_id: demoArticleId, wait_sec: null } },
+      }) + '\n',
+    );
+    const jobNullWait = await nextResponse();
+    assert.ok(!jobNullWait.result.isError, jobNullWait.result?.content?.[0]?.text);
+    assert.equal(JSON.parse(jobNullWait.result.content[0].text).status, 'idle');
+
+    // 3. JSON-RPC id: null, id: {}, id: true MUST return -32600 Invalid Request (id: null), NOT silent notification
+    for (const badId of [null, {}, true]) {
+      proc.stdin.write(JSON.stringify({ jsonrpc: '2.0', id: badId, method: 'ping' }) + '\n');
+      const errResp = await nextResponse();
+      assert.equal(errResp.id, null);
+      assert.equal(errResp.error?.code, -32600);
+    }
+
+    // 4. JSON-RPC batch > 32 items rejected with -32600, while 32 items succeeds
+    const batch33 = Array.from({ length: 33 }, (_, i) => ({ jsonrpc: '2.0', id: 300 + i, method: 'ping' }));
+    proc.stdin.write(JSON.stringify(batch33) + '\n');
+    const batch33Err = await nextResponse();
+    assert.equal(batch33Err.error?.code, -32600);
+    assert.match(batch33Err.error?.message || '', /32/);
+
+    const batch32 = batch33.slice(0, 32);
+    proc.stdin.write(JSON.stringify(batch32) + '\n');
+    const batch32Ok = await nextResponse();
+    assert.equal(Array.isArray(batch32Ok), true);
+    assert.equal(batch32Ok.length, 32);
+  } finally {
+    proc.kill('SIGTERM');
+    apiProc.kill('SIGTERM');
+    await new Promise(r => setTimeout(r, 150));
+    rmSync(workDir, { recursive: true, force: true });
+  }
+});

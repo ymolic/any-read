@@ -278,9 +278,13 @@ public enum FSRSEngine {
 
         let baseS = max(0.1, item.stability)
         let baseD = clampDifficulty(item.difficulty > 0 ? item.difficulty : initDifficulty(.good, w: w))
+        let isSameStudyDayReview = (currentState == .review)
+            && elapsedDays < 1.0
+            && !hasCrossedStudyDayBoundary(lastReviewedAt: item.lastReviewedAt, nowMs: nowMs)
+            && !(item.scheduledDays >= 1.0 && nowMs >= item.dueAt)
 
-        // Short-term learning / relearning step (< 1 day elapsed or still in learning/relearning)
-        if currentState == .learning || currentState == .relearning || elapsedDays < 0.5 && currentState != .review {
+        // Short-term / same-study-day step (`learning`, `relearning`, or true intra-day ahead `.review`)
+        if currentState == .learning || currentState == .relearning || isSameStudyDayReview {
             let sAgain = shortTermStability(s: baseS, rating: .again, w: w)
             let sHard = shortTermStability(s: baseS, rating: .hard, w: w)
             let sGood = shortTermStability(s: baseS, rating: .good, w: w)
@@ -291,23 +295,70 @@ public enum FSRSEngine {
             let dGood = nextDifficulty(d: baseD, rating: .good, w: w)
             let dEasy = nextDifficulty(d: baseD, rating: .easy, w: w)
 
-            let stayState: FSRSState = currentState == .relearning ? .relearning : .learning
+            let againState: FSRSState = (currentState == .review || currentState == .relearning) ? .relearning : .learning
+            let againLapses = (currentState == .review) ? (currentLapses + 1) : currentLapses
+            let hardState: FSRSState = (currentState == .review) ? .review : ((currentState == .relearning) ? .relearning : .learning)
+
+            let rawGoodDays = nextIntervalDays(stability: sGood)
+            if sGood < 1.0 || (sHard < 1.0 && rawGoodDays == 1) {
+                let goodDays = 1
+                let easyDays = max(goodDays + (currentState == .review ? 1 : 2), nextIntervalDays(stability: sEasy))
+                return [
+                    .again: makeSubDayOutcome(
+                        state: againState,
+                        stability: sAgain,
+                        difficulty: dAgain,
+                        reps: currentReps + 1,
+                        lapses: againLapses,
+                        minutes: 10,
+                        nowMs: nowMs
+                    ),
+                    .hard: makeSubDayOutcome(
+                        state: hardState,
+                        stability: sHard,
+                        difficulty: dHard,
+                        reps: currentReps + 1,
+                        lapses: currentLapses,
+                        minutes: 30,
+                        nowMs: nowMs
+                    ),
+                    .good: makeDayOutcome(
+                        state: .review,
+                        stability: sGood,
+                        difficulty: dGood,
+                        reps: currentReps + 1,
+                        lapses: currentLapses,
+                        days: goodDays,
+                        nowMs: nowMs
+                    ),
+                    .easy: makeDayOutcome(
+                        state: .review,
+                        stability: sEasy,
+                        difficulty: dEasy,
+                        reps: currentReps + 1,
+                        lapses: currentLapses,
+                        days: easyDays,
+                        nowMs: nowMs
+                    ),
+                ]
+            }
+
             let hardDays = max(1, nextIntervalDays(stability: sHard))
-            let goodDays = max(hardDays + 1, nextIntervalDays(stability: sGood))
-            let easyDays = max(goodDays + 2, nextIntervalDays(stability: sEasy))
+            let goodDays = max(hardDays + 1, rawGoodDays)
+            let easyDays = max(goodDays + (currentState == .review ? 1 : 2), nextIntervalDays(stability: sEasy))
 
             return [
                 .again: makeSubDayOutcome(
-                    state: stayState,
+                    state: againState,
                     stability: sAgain,
                     difficulty: dAgain,
                     reps: currentReps + 1,
-                    lapses: currentLapses,
+                    lapses: againLapses,
                     minutes: 10,
                     nowMs: nowMs
                 ),
                 .hard: makeDayOutcome(
-                    state: stayState,
+                    state: hardState,
                     stability: sHard,
                     difficulty: dHard,
                     reps: currentReps + 1,
@@ -336,7 +387,7 @@ public enum FSRSEngine {
             ]
         }
 
-        // Long-term review card update
+        // Long-term review card update (`elapsedDays >= 1.0`)
         let r = retrievability(
             state: .review,
             stability: baseS,
@@ -354,8 +405,52 @@ public enum FSRSEngine {
         let sGood = recallStability(d: dGood, s: baseS, r: r, rating: .good, w: w)
         let sEasy = recallStability(d: dEasy, s: baseS, r: r, rating: .easy, w: w)
 
+        let rawGoodDays = nextIntervalDays(stability: sGood)
+        if sGood < 1.0 || (sHard < 1.0 && rawGoodDays == 1) {
+            let goodDays = 1
+            let easyDays = max(goodDays + 1, nextIntervalDays(stability: sEasy))
+            return [
+                .again: makeSubDayOutcome(
+                    state: .relearning,
+                    stability: sForget,
+                    difficulty: dAgain,
+                    reps: currentReps + 1,
+                    lapses: currentLapses + 1,
+                    minutes: 10,
+                    nowMs: nowMs
+                ),
+                .hard: makeSubDayOutcome(
+                    state: .review,
+                    stability: sHard,
+                    difficulty: dHard,
+                    reps: currentReps + 1,
+                    lapses: currentLapses,
+                    minutes: 30,
+                    nowMs: nowMs
+                ),
+                .good: makeDayOutcome(
+                    state: .review,
+                    stability: sGood,
+                    difficulty: dGood,
+                    reps: currentReps + 1,
+                    lapses: currentLapses,
+                    days: goodDays,
+                    nowMs: nowMs
+                ),
+                .easy: makeDayOutcome(
+                    state: .review,
+                    stability: sEasy,
+                    difficulty: dEasy,
+                    reps: currentReps + 1,
+                    lapses: currentLapses,
+                    days: easyDays,
+                    nowMs: nowMs
+                ),
+            ]
+        }
+
         let hardDays = max(1, nextIntervalDays(stability: sHard))
-        let goodDays = max(hardDays + 1, nextIntervalDays(stability: sGood))
+        let goodDays = max(hardDays + 1, rawGoodDays)
         let easyDays = max(goodDays + 1, nextIntervalDays(stability: sEasy))
 
         return [
@@ -495,16 +590,27 @@ public enum FSRSEngine {
         return String(format: "%.1f年", years).replacingOccurrences(of: ".0年", with: "年")
     }
 
+    private final class LockedStreakDateFormatter: @unchecked Sendable {
+        let lock = NSLock()
+        let formatter: DateFormatter = {
+            let fmt = DateFormatter()
+            fmt.calendar = Calendar(identifier: .gregorian)
+            fmt.locale = Locale(identifier: "en_US_POSIX")
+            fmt.dateFormat = "yyyy-MM-dd"
+            return fmt
+        }()
+    }
+    private static let sharedStreakFormatter = LockedStreakDateFormatter()
+
     /// Computes consecutive daily check-in streak ending on today or yesterday (`YYYY-MM-DD`).
     public static func computeStreakDays(checkInDates: [String], today: String) -> Int {
         let unique = Set(checkInDates.map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty })
         guard !unique.isEmpty else { return 0 }
 
-        let fmt = DateFormatter()
-        fmt.calendar = Calendar(identifier: .gregorian)
-        fmt.locale = Locale(identifier: "en_US_POSIX")
+        sharedStreakFormatter.lock.lock()
+        defer { sharedStreakFormatter.lock.unlock() }
+        let fmt = sharedStreakFormatter.formatter
         fmt.timeZone = TimeZone.current
-        fmt.dateFormat = "yyyy-MM-dd"
 
         guard let todayDate = fmt.date(from: today) else { return 0 }
         let cal = fmt.calendar!
@@ -650,6 +756,32 @@ public enum FSRSEngine {
         )
     }
 
+    /// Returns `true` when `nowMs` falls in a strictly later `04:00 AM` local calendar study day than `lastReviewedAt`.
+    public static func hasCrossedStudyDayBoundary(lastReviewedAt: Int64?, nowMs: Int64) -> Bool {
+        guard let prevMs = lastReviewedAt, nowMs > prevMs else { return false }
+        let cal = Calendar.current
+        let fourHoursSec: TimeInterval = 4 * 3600
+        let shiftedPrev = Date(timeIntervalSince1970: Double(prevMs) / 1000.0 - fourHoursSec)
+        let shiftedNow = Date(timeIntervalSince1970: Double(nowMs) / 1000.0 - fourHoursSec)
+        return !cal.isDate(shiftedPrev, inSameDayAs: shiftedNow)
+    }
+
+    /// Aligns multi-day `dueAt` (`days >= 1`) to the local calendar study-day boundary (`04:00 AM` `Calendar.current`,
+    /// `days` calendar days ahead) so late-night reviews (`23:30`) become due next morning (`04:00 AM`) while post-midnight
+    /// reviews (`00:00–03:59 AM`) schedule cleanly for the following morning (`24–28h` later, zero 2.5h premature due or 02:00 cliff).
+    public static func alignedStudyDayDueAt(days: Int, from nowMs: Int64) -> Int64 {
+        let clampedDays = max(1, min(maximumIntervalDays, days))
+        let cal = Calendar.current
+        let nowDate = Date(timeIntervalSince1970: Double(nowMs) / 1000.0)
+        if let todayFourAM = cal.date(bySettingHour: 4, minute: 0, second: 0, of: nowDate),
+           let targetDate = cal.date(byAdding: .day, value: clampedDays, to: todayFourAM) {
+            let candidateMs = Int64((targetDate.timeIntervalSince1970 * 1000.0).rounded())
+            let minSafeMs = nowMs + Int64(clampedDays) * 60 * minuteMS
+            return max(candidateMs, minSafeMs)
+        }
+        return nowMs + Int64(clampedDays) * Int64(dayMS)
+    }
+
     private static func makeDayOutcome(
         state: FSRSState,
         stability: Double,
@@ -662,6 +794,7 @@ public enum FSRSEngine {
         let clampedDays = max(1, min(maximumIntervalDays, days))
         let schedDays = Double(clampedDays)
         let derived = deriveVocabStatus(state: state, stability: stability, scheduledDays: schedDays)
+        let alignedDueAt = alignedStudyDayDueAt(days: clampedDays, from: nowMs)
         return FSRSScheduleOutcome(
             state: state,
             derivedStatus: derived,
@@ -670,7 +803,7 @@ public enum FSRSEngine {
             reps: reps,
             lapses: lapses,
             scheduledDays: schedDays,
-            dueAt: nowMs + Int64(clampedDays) * Int64(dayMS),
+            dueAt: alignedDueAt,
             lastReviewedAt: nowMs,
             intervalPreview: formatInterval(days: schedDays)
         )

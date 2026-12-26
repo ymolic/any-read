@@ -309,8 +309,11 @@ export function renderConsentPage({
   hiddenFields,
   csrfToken,
   error,
+  mountPrefix = '',
+  actionPath,
 }) {
   const scopeSet = new Set(Array.isArray(requestedScopes) ? requestedScopes : []);
+  const formAction = actionPath || `${mountPrefix}/oauth/authorize`;
   const bodyHtml = `<div class="wrap">
   <div class="brand">
     <div class="brand-title">Any Read <span class="badge">MCP OAuth</span></div>
@@ -324,7 +327,7 @@ export function renderConsentPage({
       <div class="client-name">${escHtml(clientName)}</div>
       <div class="client-host">${escHtml(redirectHost)}</div>
     </div>
-    <form method="POST" action="/oauth/authorize">
+    <form method="POST" action="${escHtml(formAction)}">
       <input type="hidden" name="csrf_token" value="${escHtml(csrfToken)}">
       ${hiddenInputs(hiddenFields)}
       <div class="scope-list">
@@ -357,13 +360,14 @@ export function renderConsentPage({
   return pageShell({ title: '授权 Agent 接入', bodyHtml });
 }
 
-export function renderErrorPage({ title, message }) {
+export function renderErrorPage({ title, message, mountPrefix = '', consolePath }) {
+  const targetConsole = consolePath || `${mountPrefix}/console`;
   const bodyHtml = `<div class="wrap">
   <div class="brand"><div class="brand-title">Any Read <span class="badge">OAuth</span></div></div>
   <div class="card">
     <h1>${escHtml(title || '授权请求无效')}</h1>
     <p class="sub">${escHtml(message || '请返回 Agent 客户端重新发起授权。')}</p>
-    <div class="btn-row"><a class="btn" href="/console">前往控制台</a></div>
+    <div class="btn-row"><a class="btn" href="${escHtml(targetConsole)}">前往控制台</a></div>
   </div>
 </div>`;
   return pageShell({ title: title || '错误', bodyHtml });
@@ -377,6 +381,26 @@ function fmtTime(ts) {
   return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}`;
 }
 
+function formatSpeechKeyBadge(configured, source, dbConfigured, envConfigured) {
+  if (dbConfigured && envConfigured) return '已配置（数据库 · 覆盖环境变量）';
+  if (dbConfigured || source === 'db') return '已配置（数据库加密）';
+  if (envConfigured || source === 'env') return '已配置（环境变量）';
+  return configured ? '已配置' : '未配置';
+}
+
+function formatSpeechKeyPlaceholder(providerLabel, configured, source, dbConfigured, envConfigured) {
+  if (dbConfigured || source === 'db') {
+    return '已加密保存于数据库（留空保持不变，输入可更新）';
+  }
+  if (envConfigured || source === 'env') {
+    return '当前由环境变量提供（输入可写入数据库覆盖）';
+  }
+  if (configured) {
+    return '已加密保存（留空保持不变，输入可更新）';
+  }
+  return providerLabel === 'groq' ? '粘贴 Groq API Key (gsk_...)' : '粘贴 Deepgram API Key';
+}
+
 export function renderConsolePage({
   username,
   mcpUrl,
@@ -387,15 +411,46 @@ export function renderConsolePage({
   csrfToken,
   flashMessage,
   newlyCreatedToken,
+  mountPrefix = '',
 }) {
+  const consoleBase = `${mountPrefix}/console`;
+  const groqDbHasKey = speechCapabilities?.groq_db_configured ?? (Boolean(speechCapabilities?.groq_configured) && speechCapabilities?.groq_key_source !== 'env');
+  const dgDbHasKey = speechCapabilities?.deepgram_db_configured ?? (Boolean(speechCapabilities?.deepgram_configured) && speechCapabilities?.deepgram_key_source !== 'env');
+  const groqBadgeText = formatSpeechKeyBadge(
+    speechCapabilities?.groq_configured,
+    speechCapabilities?.groq_key_source,
+    speechCapabilities?.groq_db_configured,
+    speechCapabilities?.groq_env_configured,
+  );
+  const dgBadgeText = formatSpeechKeyBadge(
+    speechCapabilities?.deepgram_configured,
+    speechCapabilities?.deepgram_key_source,
+    speechCapabilities?.deepgram_db_configured,
+    speechCapabilities?.deepgram_env_configured,
+  );
+  const groqPlaceholder = formatSpeechKeyPlaceholder(
+    'groq',
+    speechCapabilities?.groq_configured,
+    speechCapabilities?.groq_key_source,
+    speechCapabilities?.groq_db_configured,
+    speechCapabilities?.groq_env_configured,
+  );
+  const dgPlaceholder = formatSpeechKeyPlaceholder(
+    'deepgram',
+    speechCapabilities?.deepgram_configured,
+    speechCapabilities?.deepgram_key_source,
+    speechCapabilities?.deepgram_db_configured,
+    speechCapabilities?.deepgram_env_configured,
+  );
+
   const agentRows = agents.length
     ? agents.map(a => `
       <div class="row-item">
         <div>
-          <div style="font-size:14px;font-weight:600">${escHtml(a.label)} <span class="badge">${escHtml(a.kind === 'oauth_agent' ? 'OAuth' : 'Key')}</span></div>
+          <div style="font-size:14px;font-weight:600">${escHtml(a.label)} <span class="badge">${escHtml(a.kind === 'oauth_agent' ? 'OAuth' : 'Key')}</span>${a.access_expired && a.refresh_active ? ' <span class="badge">待刷新</span>' : ''}</div>
           <div class="row-meta">权限：${escHtml(a.scopes.join(', '))} · 署名：${escHtml(a.default_submitted_by)} · 最近活跃：${escHtml(fmtTime(a.last_used_at))}</div>
         </div>
-        <form method="POST" action="/console/revoke" style="margin:0">
+        <form method="POST" action="${escHtml(`${consoleBase}/revoke`)}" style="margin:0">
           <input type="hidden" name="csrf_token" value="${escHtml(csrfToken)}">
           <input type="hidden" name="token_id" value="${escHtml(a.id)}">
           <button class="sm danger" type="submit">吊销</button>
@@ -410,7 +465,7 @@ export function renderConsolePage({
           <div style="font-size:14px;font-weight:600">${escHtml(d.label)}</div>
           <div class="row-meta">登录于 ${escHtml(fmtTime(d.created_at))} · 最近同步：${escHtml(fmtTime(d.last_used_at))}</div>
         </div>
-        <form method="POST" action="/console/revoke" style="margin:0">
+        <form method="POST" action="${escHtml(`${consoleBase}/revoke`)}" style="margin:0">
           <input type="hidden" name="csrf_token" value="${escHtml(csrfToken)}">
           <input type="hidden" name="token_id" value="${escHtml(d.id)}">
           <button class="sm danger" type="submit">下线</button>
@@ -423,7 +478,7 @@ export function renderConsolePage({
     <div class="brand-title">Any Read <span class="badge">控制台</span></div>
     <div style="display:flex;align-items:center;gap:8px">
       <span class="badge">${escHtml(username)}</span>
-      <form method="POST" action="/console/logout" style="margin:0">
+      <form method="POST" action="${escHtml(`${consoleBase}/logout`)}" style="margin:0">
         <input type="hidden" name="csrf_token" value="${escHtml(csrfToken)}">
         <button class="sm" type="submit">退出</button>
       </form>
@@ -435,7 +490,7 @@ export function renderConsolePage({
     <h2>已生成静态 Key（仅显示一次）</h2>
     <div class="code-bar">
       <code id="new-key">${escHtml(newlyCreatedToken)}</code>
-      <button class="sm primary" type="button" onclick="navigator.clipboard.writeText(document.getElementById('new-key').textContent);this.textContent='已复制'">复制</button>
+      <button class="sm primary" type="button" onclick="copyCode('new-key',this)">复制</button>
     </div>
   </div>` : ''}
 
@@ -443,7 +498,7 @@ export function renderConsolePage({
     <h2>Remote MCP 接入地址（OAuth 2.1 网页点按授权）</h2>
     <div class="code-bar">
       <code id="mcp-url">${escHtml(mcpUrl)}</code>
-      <button class="sm primary" type="button" onclick="navigator.clipboard.writeText(document.getElementById('mcp-url').textContent);this.textContent='已复制'">复制</button>
+      <button class="sm primary" type="button" onclick="copyCode('mcp-url',this)">复制</button>
     </div>
     <p class="row-meta" style="margin-top:10px">在 Claude、Cursor、Codex、ChatGPT 等支持远程 MCP OAuth 2.1 的客户端填入此地址，首次连接会自动打开本机浏览器，点击「允许访问」即可完成授权。</p>
   </div>
@@ -451,19 +506,19 @@ export function renderConsolePage({
   <div class="card">
     <h2>语音与音轨引擎（供 MCP Agent 抽轨对齐与拟真合成）</h2>
     <div style="display:flex;flex-wrap:wrap;gap:8px;margin-bottom:14px">
-      <span class="badge">Groq 对齐：${speechCapabilities?.groq_configured ? '已配置' : '未配置'}</span>
-      <span class="badge">Deepgram TTS/ASR：${speechCapabilities?.deepgram_configured ? '已配置' : '未配置'}</span>
+      <span class="badge">Groq 对齐：${escHtml(groqBadgeText)}</span>
+      <span class="badge">Deepgram TTS/ASR：${escHtml(dgBadgeText)}</span>
       <span class="badge">FFmpeg 抽轨：${speechCapabilities?.ffmpeg_available ? '就绪' : '未检测到'}</span>
     </div>
-    <form method="POST" action="/console/speech-config">
+    <form method="POST" action="${escHtml(`${consoleBase}/speech-config`)}">
       <input type="hidden" name="csrf_token" value="${escHtml(csrfToken)}">
       <div class="field">
         <label for="groq_api_key">Groq API Key（whisper-large-v3-turbo 词级对齐主引擎）</label>
-        <input id="groq_api_key" name="groq_api_key" type="password" autocomplete="off" maxlength="256" placeholder="${speechCapabilities?.groq_configured ? '已加密保存（留空保持不变，输入可更新）' : '粘贴 Groq API Key (gsk_...)'}">
+        <input id="groq_api_key" name="groq_api_key" type="password" autocomplete="off" maxlength="256" placeholder="${escHtml(groqPlaceholder)}">
       </div>
       <div class="field">
         <label for="deepgram_api_key">Deepgram API Key（Aura-2 拟真合成 + Nova-3 备选对齐共用）</label>
-        <input id="deepgram_api_key" name="deepgram_api_key" type="password" autocomplete="off" maxlength="256" placeholder="${speechCapabilities?.deepgram_configured ? '已加密保存（留空保持不变，输入可更新）' : '粘贴 Deepgram API Key'}">
+        <input id="deepgram_api_key" name="deepgram_api_key" type="password" autocomplete="off" maxlength="256" placeholder="${escHtml(dgPlaceholder)}">
       </div>
       <div class="field">
         <label for="default_voice_id">默认拟真音色（Deepgram Aura-2）</label>
@@ -478,8 +533,10 @@ export function renderConsolePage({
           <option value="deepgram_first" ${speechCapabilities?.alignment_priority === 'deepgram_first' ? 'selected' : ''}>Deepgram 优先 · Groq 备选</option>
         </select>
       </div>
-      <div class="btn-row">
-        ${(speechCapabilities?.groq_configured || speechCapabilities?.deepgram_configured) ? '<button class="danger" type="submit" name="speech_action" value="clear">清除全部语音密钥</button>' : ''}
+      <div class="btn-row" style="flex-wrap:wrap">
+        ${groqDbHasKey ? '<button class="danger" type="submit" name="speech_action" value="clear_groq">清除 Groq 密钥</button>' : ''}
+        ${dgDbHasKey ? '<button class="danger" type="submit" name="speech_action" value="clear_deepgram">清除 Deepgram 密钥</button>' : ''}
+        ${(groqDbHasKey && dgDbHasKey) ? '<button class="danger" type="submit" name="speech_action" value="clear">清除全部数据库密钥</button>' : ''}
         <button class="primary" type="submit" name="speech_action" value="save">加密保存配置</button>
       </div>
     </form>
@@ -499,7 +556,7 @@ export function renderConsolePage({
   <div class="card">
     <details>
       <summary>兼容不支持 OAuth 的旧版 Agent：手动生成静态 Key</summary>
-      <form method="POST" action="/console/create-key">
+      <form method="POST" action="${escHtml(`${consoleBase}/create-key`)}">
         <input type="hidden" name="csrf_token" value="${escHtml(csrfToken)}">
         <div class="field">
           <label for="label">Agent 名称</label>
@@ -515,6 +572,47 @@ export function renderConsolePage({
       </form>
     </details>
   </div>
-</div>`;
+</div>
+<script>
+function copyCode(id, btn) {
+  var el = document.getElementById(id);
+  if (!el) return;
+  var text = el.textContent || '';
+  var done = function() {
+    var prev = btn.getAttribute('data-orig') || '复制';
+    btn.setAttribute('data-orig', prev);
+    btn.textContent = '已复制';
+    setTimeout(function() { btn.textContent = prev; }, 1800);
+  };
+  if (navigator.clipboard && window.isSecureContext) {
+    navigator.clipboard.writeText(text).then(done).catch(function() { fallbackCopy(text, el, btn, done); });
+  } else {
+    fallbackCopy(text, el, btn, done);
+  }
+}
+function fallbackCopy(text, el, btn, done) {
+  try {
+    var ta = document.createElement('textarea');
+    ta.value = text;
+    ta.setAttribute('readonly', '');
+    ta.style.position = 'fixed';
+    ta.style.opacity = '0';
+    document.body.appendChild(ta);
+    ta.select();
+    ta.setSelectionRange(0, text.length);
+    var ok = document.execCommand('copy');
+    document.body.removeChild(ta);
+    if (ok) { done(); return; }
+  } catch (e) {}
+  try {
+    var range = document.createRange();
+    range.selectNodeContents(el);
+    var sel = window.getSelection();
+    sel.removeAllRanges();
+    sel.addRange(range);
+    btn.textContent = '请按 ⌘C / Ctrl+C';
+  } catch (e) {}
+}
+</script>`;
   return pageShell({ title: 'Agent 授权控制台', bodyHtml });
 }

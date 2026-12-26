@@ -127,17 +127,25 @@ public enum DocumentOCRService {
                 if let onPageProgress {
                     await onPageProgress(idx + 1, total)
                 }
-                let pageLines = try await Task.detached(priority: .userInitiated) {
-                    try recognizeSingleCGImage(cgImage)
-                }.value
+                let pageLines = try await recognizeSingleCGImageCancellable(cgImage)
+                try Task.checkCancellation()
                 recognizedPages.append(pageLines)
             }
 
-            let cleaned = await Task.detached(priority: .userInitiated) {
-                OCRTextPostProcessor.cleanPages(recognizedPages) { candidate in
-                    LocalDictionaryEngine.shared.hasExactWordEntry(candidate)
+            try Task.checkCancellation()
+            let pagesSnapshot = recognizedPages
+            let cleanWorker = Task.detached(priority: .userInitiated) { () throws -> String in
+                try Task.checkCancellation()
+                return OCRTextPostProcessor.cleanPages(pagesSnapshot) { candidate in
+                    LocalDictionaryEngine.shared.isRecognizedWord(candidate)
                 }
-            }.value
+            }
+            let cleaned = try await withTaskCancellationHandler {
+                try await cleanWorker.value
+            } onCancel: {
+                cleanWorker.cancel()
+            }
+            try Task.checkCancellation()
 
             let trimmed = cleaned.trimmingCharacters(in: .whitespacesAndNewlines)
             guard !trimmed.isEmpty else {
@@ -201,7 +209,71 @@ public enum DocumentOCRService {
         }
     }
 
-    private static func recognizeSingleCGImage(_ cgImage: CGImage) throws -> [OCRRecognizedLine] {
+    private final class VisionRequestCancelBox: @unchecked Sendable {
+        private let lock = NSLock()
+        private var request: VNRecognizeTextRequest?
+        private var cancelled = false
+
+        func attach(_ req: VNRecognizeTextRequest) -> Bool {
+            lock.lock()
+            defer { lock.unlock() }
+            if cancelled {
+                req.cancel()
+                return false
+            }
+            request = req
+            return true
+        }
+
+        func cancel() {
+            lock.lock()
+            cancelled = true
+            let req = request
+            lock.unlock()
+            req?.cancel()
+        }
+
+        var isCancelled: Bool {
+            lock.lock()
+            defer { lock.unlock() }
+            return cancelled
+        }
+    }
+
+    private static func recognizeSingleCGImageCancellable(_ cgImage: CGImage) async throws -> [OCRRecognizedLine] {
+        let cancelBox = VisionRequestCancelBox()
+        return try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { (cont: CheckedContinuation<[OCRRecognizedLine], Error>) in
+                DispatchQueue.global(qos: .userInitiated).async {
+                    if cancelBox.isCancelled {
+                        cont.resume(throwing: CancellationError())
+                        return
+                    }
+                    do {
+                        let lines = try recognizeSingleCGImage(cgImage, cancelBox: cancelBox)
+                        if cancelBox.isCancelled {
+                            cont.resume(throwing: CancellationError())
+                        } else {
+                            cont.resume(returning: lines)
+                        }
+                    } catch {
+                        if cancelBox.isCancelled {
+                            cont.resume(throwing: CancellationError())
+                        } else {
+                            cont.resume(throwing: error)
+                        }
+                    }
+                }
+            }
+        } onCancel: {
+            cancelBox.cancel()
+        }
+    }
+
+    private static func recognizeSingleCGImage(
+        _ cgImage: CGImage,
+        cancelBox: VisionRequestCancelBox? = nil
+    ) throws -> [OCRRecognizedLine] {
         var capturedError: Error?
         var observations: [VNRecognizedTextObservation] = []
 
@@ -217,6 +289,9 @@ public enum DocumentOCRService {
         request.recognitionLanguages = ["en-US"]
         if #available(iOS 16.0, *) {
             request.automaticallyDetectsLanguage = false
+        }
+        if let cancelBox, !cancelBox.attach(request) {
+            throw CancellationError()
         }
 
         let handler = VNImageRequestHandler(cgImage: cgImage, options: [:])
@@ -416,11 +491,59 @@ public struct MultiPhotoOCRPickerSheet: UIViewControllerRepresentable {
 
     public func updateUIViewController(_ uiViewController: PHPickerViewController, context: Context) {}
 
+    public static func dismantleUIViewController(_ uiViewController: PHPickerViewController, coordinator: Coordinator) {
+        coordinator.cancelPendingLoad()
+    }
+
     public final class Coordinator: NSObject, PHPickerViewControllerDelegate, @unchecked Sendable {
         private struct SendableProviderBox: @unchecked Sendable {
             let provider: NSItemProvider
         }
 
+        private final class ProgressCancelBox: @unchecked Sendable {
+            private let lock = NSLock()
+            private var progress: Progress?
+            private var cancelled = false
+
+            func bind(_ p: Progress?) {
+                lock.lock()
+                let alreadyCancelled = cancelled
+                progress = p
+                lock.unlock()
+                if alreadyCancelled {
+                    p?.cancel()
+                }
+            }
+
+            func cancel() {
+                lock.lock()
+                cancelled = true
+                let p = progress
+                lock.unlock()
+                p?.cancel()
+            }
+        }
+
+        private final class LoadTaskCancelBox: @unchecked Sendable {
+            private let lock = NSLock()
+            private var task: Task<Void, Never>? = nil
+
+            func replace(with next: Task<Void, Never>?) {
+                lock.lock()
+                let prev = task
+                task = next
+                lock.unlock()
+                prev?.cancel()
+            }
+
+            func clear() {
+                lock.lock()
+                task = nil
+                lock.unlock()
+            }
+        }
+
+        private let loadTaskBox = LoadTaskCancelBox()
         let onImagesLoaded: @MainActor @Sendable ([CGImage]) -> Void
         let onCancel: @MainActor @Sendable () -> Void
 
@@ -432,10 +555,27 @@ public struct MultiPhotoOCRPickerSheet: UIViewControllerRepresentable {
             self.onCancel = onCancel
         }
 
+        deinit {
+            loadTaskBox.replace(with: nil)
+        }
+
+        public nonisolated func cancelPendingLoad() {
+            loadTaskBox.replace(with: nil)
+        }
+
+        private nonisolated func setLoadTask(_ task: Task<Void, Never>?) {
+            loadTaskBox.replace(with: task)
+        }
+
+        private nonisolated func clearLoadTaskIfFinished() {
+            loadTaskBox.clear()
+        }
+
         public func picker(_ picker: PHPickerViewController, didFinishPicking results: [PHPickerResult]) {
             let onLoaded = self.onImagesLoaded
             let onCancel = self.onCancel
             guard !results.isEmpty else {
+                cancelPendingLoad()
                 Task { @MainActor in
                     onCancel()
                 }
@@ -443,14 +583,18 @@ public struct MultiPhotoOCRPickerSheet: UIViewControllerRepresentable {
             }
             let boxes = results.map { SendableProviderBox(provider: $0.itemProvider) }
 
-            Task.detached(priority: .userInitiated) {
+            let task = Task(priority: .userInitiated) { [weak self] in
                 var orderedImages: [CGImage] = []
                 orderedImages.reserveCapacity(boxes.count)
                 for box in boxes {
+                    guard !Task.isCancelled else { return }
                     if let cg = await Self.loadSingleCGImage(from: box) {
+                        guard !Task.isCancelled else { return }
                         orderedImages.append(cg)
                     }
                 }
+                guard !Task.isCancelled else { return }
+                self?.clearLoadTaskIfFinished()
                 let finalImages = orderedImages
                 await MainActor.run {
                     if finalImages.isEmpty {
@@ -460,31 +604,47 @@ public struct MultiPhotoOCRPickerSheet: UIViewControllerRepresentable {
                     }
                 }
             }
+            setLoadTask(task)
         }
 
         nonisolated private static func loadSingleCGImage(from box: SendableProviderBox) async -> CGImage? {
+            guard !Task.isCancelled else { return nil }
             let provider = box.provider
             if provider.hasItemConformingToTypeIdentifier("public.image") {
-                let rawData: Data? = await withCheckedContinuation { cont in
-                    _ = provider.loadDataRepresentation(forTypeIdentifier: "public.image") { data, _ in
-                        cont.resume(returning: data)
+                let pBox = ProgressCancelBox()
+                let rawData: Data? = await withTaskCancellationHandler {
+                    await withCheckedContinuation { cont in
+                        let prog = provider.loadDataRepresentation(forTypeIdentifier: "public.image") { data, _ in
+                            cont.resume(returning: data)
+                        }
+                        pBox.bind(prog)
                     }
+                } onCancel: {
+                    pBox.cancel()
                 }
+                guard !Task.isCancelled else { return nil }
                 if let rawData, let cg = DocumentOCRService.decodeSafeCGImage(from: rawData) {
                     return cg
                 }
             }
+            guard !Task.isCancelled else { return nil }
             if provider.canLoadObject(ofClass: UIImage.self) {
-                let cgImg: CGImage? = await withCheckedContinuation { cont in
-                    _ = provider.loadObject(ofClass: UIImage.self) { obj, _ in
-                        if let uiImg = obj as? UIImage {
-                            cont.resume(returning: DocumentOCRService.normalizedCGImage(from: uiImg))
-                        } else {
-                            cont.resume(returning: nil)
+                let pBox = ProgressCancelBox()
+                let cgImg: CGImage? = await withTaskCancellationHandler {
+                    await withCheckedContinuation { cont in
+                        let prog = provider.loadObject(ofClass: UIImage.self) { obj, _ in
+                            if let uiImg = obj as? UIImage {
+                                cont.resume(returning: DocumentOCRService.normalizedCGImage(from: uiImg))
+                            } else {
+                                cont.resume(returning: nil)
+                            }
                         }
+                        pBox.bind(prog)
                     }
+                } onCancel: {
+                    pBox.cancel()
                 }
-                if let cgImg {
+                if !Task.isCancelled, let cgImg {
                     return cgImg
                 }
             }

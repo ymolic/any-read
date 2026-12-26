@@ -8,6 +8,7 @@ import UIKit
 /// and Remote OAuth MCP browser authorization console.
 public struct SettingsView: View {
     @Binding public var selectedTab: Int
+    public let dismissModalsToken: Int
     @ObservedObject private var store = ReadLibraryStore.shared
     @ObservedObject private var speech = SpeechService.shared
     @ObservedObject private var appUpdater = AppUpdateService.shared
@@ -18,8 +19,9 @@ public struct SettingsView: View {
 
     private let dictStats = LocalDictionaryEngine.shared.stats()
 
-    public init(selectedTab: Binding<Int> = .constant(2)) {
+    public init(selectedTab: Binding<Int> = .constant(2), dismissModalsToken: Int = 0) {
         self._selectedTab = selectedTab
+        self.dismissModalsToken = dismissModalsToken
     }
 
     private var accountStatusValue: String {
@@ -45,8 +47,7 @@ public struct SettingsView: View {
         if let entry = appUpdater.decision.availableEntry {
             return "发现 v\(entry.version)"
         }
-        let ver = (Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String) ?? "0.5.4"
-        return "v\(ver)"
+        return "v\(appUpdater.localVersion)"
     }
 
     public var body: some View {
@@ -273,7 +274,7 @@ public struct SettingsView: View {
                             HStack {
                                 Spacer()
                                 let ver = (Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String)
-                                let displayVer = (ver == nil || ver == "0.1.0") ? "0.5.4" : ver!
+                                let displayVer = (ver == nil || ver == "0.1.0") ? "0.5.5" : ver!
                                 Text("Any Read · v\(displayVer)")
                                     .font(AppFont.meta)
                                     .foregroundStyle(.tertiary)
@@ -985,7 +986,14 @@ private struct TranslationProviderDetailView: View {
                 Button("完成") { AppTheme.hideKeyboard() }
             }
         }
-        .onDisappear { store.saveTranslationProviders() }
+        .onDisappear {
+            let trimmedKey = apiKeyInput.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !trimmedKey.isEmpty {
+                KeychainStore.save(trimmedKey, account: config.kind.keychainAccount)
+                apiKeyInput = ""
+            }
+            store.saveTranslationProviders()
+        }
     }
 
     private func saveConfig() {
@@ -1096,11 +1104,15 @@ public struct LLMProvidersSettingsView: View {
                         .font(.system(size: 16, weight: .semibold))
                         .foregroundStyle(.primary)
                 }
+                .accessibilityLabel("添加模型预设")
                 .accessibilityIdentifier("settings.llm.addButton")
             }
         }
         .sheet(isPresented: $showAddPresetSheet) {
             AddLLMPresetSheet()
+        }
+        .onChange(of: store.activeSessionResetToken) { _ in
+            showAddPresetSheet = false
         }
         .onDisappear { store.saveLLMProviders() }
     }
@@ -1350,7 +1362,14 @@ private struct LLMProviderDetailView: View {
                 Button("完成") { AppTheme.hideKeyboard() }
             }
         }
-        .onDisappear { store.saveLLMProviders() }
+        .onDisappear {
+            let trimmedKey = apiKeyInput.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !trimmedKey.isEmpty {
+                KeychainStore.save(trimmedKey, account: provider.keychainAccount)
+                apiKeyInput = ""
+            }
+            store.saveLLMProviders()
+        }
     }
 
     private func saveConfig() {

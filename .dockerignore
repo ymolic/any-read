@@ -10,6 +10,17 @@ tests
 dist
 data
 server/data
+server/test.mjs
+mcp/test.mjs
+.env
+.env.*
 *.env
+**/.env
+**/.env.*
+**/*.env
+!.env.example
+!**/.env.example
+**/*.key
+**/*.sqlite*
 .DS_Store
 Thumbs.db

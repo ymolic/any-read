@@ -62,7 +62,7 @@ public final class AppUpdateService: ObservableObject {
     }
 
     public var localVersion: String {
-        Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "0.4.0"
+        Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "0.5.5"
     }
 
     public var localBuild: Int {
@@ -782,6 +782,7 @@ public struct AppUpdateDetailSheet: View {
                                 .background(Color.primary.opacity(isDark ? 0.12 : 0.06), in: Circle())
                         }
                         .buttonStyle(.plain)
+                        .accessibilityLabel("关闭更新弹窗")
                     }
 
                     ScrollView(.vertical, showsIndicators: false) {
@@ -933,6 +934,7 @@ public struct AppForcedUpdateModal: View {
             .padding(.horizontal, 28)
         }
         .accessibilityElement(children: .contain)
+        .accessibilityAddTraits(.isModal)
         .accessibilityIdentifier("update.forcedModal")
     }
 }
@@ -975,6 +977,7 @@ public struct AppUpdateSettingsView: View {
                                     .background(Color.primary.opacity(isDark ? 0.12 : 0.06), in: Circle())
                             }
                             .buttonStyle(.plain)
+                            .accessibilityLabel("关闭版本更新")
                         }
                         .padding(.bottom, 2)
                     }
@@ -1079,8 +1082,15 @@ public struct AppUpdateRootHostModifier: ViewModifier {
 
     public init() {}
 
+    private var isForcedDecision: Bool {
+        if case .forcedUpdate = updater.decision { return true }
+        return false
+    }
+
     public func body(content: Content) -> some View {
         content
+            .disabled(isForcedDecision)
+            .accessibilityHidden(isForcedDecision)
             .overlay(alignment: .top) {
                 AppUpdateFloatingBannerHost(topPadding: 8)
             }
@@ -1095,23 +1105,21 @@ public struct AppUpdateRootHostModifier: ViewModifier {
                     .compatibleCompactUpdateSheet()
                     .preferredColorScheme(store.preferences.colorTheme.preferredColorScheme)
             }
+            .onChange(of: isForcedDecision) { forced in
+                if forced {
+                    updater.isUpdateSheetPresented = false
+                    SpeechService.shared.stop()
+                    AudioTrackPlayer.shared.stop()
+                    Task { @MainActor in
+                        await AppTheme.tearDownAllModalsAndPopToRoot()
+                    }
+                }
+            }
             .task {
                 await updater.checkIfNeeded(force: false)
             }
             .onReceive(NotificationCenter.default.publisher(for: UIApplication.willEnterForegroundNotification)) { _ in
                 Task { await updater.checkIfNeeded(force: false) }
-            }
-            .onReceive(NotificationCenter.default.publisher(for: UIApplication.willResignActiveNotification)) { _ in
-                updater.handleWillResignActive()
-            }
-            .onReceive(NotificationCenter.default.publisher(for: UIScene.willDeactivateNotification)) { _ in
-                updater.handleWillResignActive()
-            }
-            .onReceive(NotificationCenter.default.publisher(for: UIApplication.didBecomeActiveNotification)) { _ in
-                updater.handleDidBecomeActive()
-            }
-            .onReceive(NotificationCenter.default.publisher(for: UIScene.didActivateNotification)) { _ in
-                updater.handleDidBecomeActive()
             }
     }
 }

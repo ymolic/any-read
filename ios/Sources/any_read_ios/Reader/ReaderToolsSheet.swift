@@ -143,13 +143,14 @@ public struct ReaderToolsSheet: View {
     }
 
     public var body: some View {
-        CompatibleNavigationContainer {
+        let currentPhrases = collectedPhrases
+        return CompatibleNavigationContainer {
             ZStack {
                 AppTheme.canvasBackground(theme: store.preferences.colorTheme, scheme: colorScheme)
                     .ignoresSafeArea()
 
                 VStack(spacing: 12) {
-                    tabSwitcher
+                    tabSwitcher(phraseCount: currentPhrases.count)
                         .padding(.horizontal, 16)
                         .padding(.top, 10)
                         .frame(maxWidth: 700)
@@ -159,11 +160,11 @@ public struct ReaderToolsSheet: View {
                         .frame(maxWidth: 700)
 
                     ScrollView(.vertical, showsIndicators: true) {
-                        VStack(alignment: .leading, spacing: 12) {
+                        LazyVStack(alignment: .leading, spacing: 12) {
                             if activeTab == 0 {
                                 outlineContent
                             } else if activeTab == 1 {
-                                phrasesContent
+                                phrasesContent(currentPhrases)
                             } else {
                                 vocabContent
                             }
@@ -198,10 +199,10 @@ public struct ReaderToolsSheet: View {
         }
     }
 
-    private var tabSwitcher: some View {
+    private func tabSwitcher(phraseCount: Int) -> some View {
         HStack(spacing: 4) {
             tabPill(index: 0, title: "目录 (\(article.paragraphs.count))", id: "readerTools.tab.outline")
-            tabPill(index: 1, title: "短语 (\(collectedPhrases.count))", id: "readerTools.tab.phrases")
+            tabPill(index: 1, title: "短语 (\(phraseCount))", id: "readerTools.tab.phrases")
             tabPill(index: 2, title: "生词 (\(articleVocabMatches.count))", id: "readerTools.tab.vocab")
         }
         .padding(3)
@@ -509,7 +510,9 @@ public struct ReaderToolsSheet: View {
     }
 
     private func paragraphOutlineCard(index: Int, paragraph: ArticleParagraph) -> some View {
-        let wordCount = LocalDictionaryEngine.tokenizeWords(paragraph.fullText).count
+        let wordCount = paragraph.sentences.reduce(0) { acc, sent in
+            acc + sent.text.split(whereSeparator: \.isWhitespace).count
+        }
         let phraseCount = paragraph.sentences.reduce(0) { $0 + (phraseCache[$1.id]?.count ?? 0) }
         return Button {
             AppHaptics.selection()
@@ -536,7 +539,7 @@ public struct ReaderToolsSheet: View {
                         .foregroundStyle(.tertiary)
                 }
 
-                Text(highlightedSnippet(paragraph.fullText, query: searchQuery))
+                Text(highlightedSnippet(paragraph.fullText, query: searchQuery, baseSize: 14.5))
                     .font(.system(size: 14.5))
                     .lineSpacing(3.5)
                     .foregroundStyle(.primary)
@@ -545,7 +548,7 @@ public struct ReaderToolsSheet: View {
 
                 let zh = paragraph.combinedZh
                 if !zh.isEmpty {
-                    Text(highlightedSnippet(zh, query: searchQuery))
+                    Text(highlightedSnippet(zh, query: searchQuery, baseSize: 13.0))
                         .font(.system(size: 13))
                         .lineSpacing(3)
                         .foregroundStyle(.secondary)
@@ -570,15 +573,15 @@ public struct ReaderToolsSheet: View {
     }
 
     @ViewBuilder
-    private var phrasesContent: some View {
-        if collectedPhrases.isEmpty {
+    private func phrasesContent(_ phrases: [IndexedPhraseItem]) -> some View {
+        if phrases.isEmpty {
             Text(searchQuery.isEmpty ? "本文暂未检测到重点短语" : "未找到匹配短语")
                 .font(.subheadline)
                 .foregroundStyle(.secondary)
                 .frame(maxWidth: .infinity)
                 .padding(.vertical, 60)
         } else {
-            ForEach(collectedPhrases) { item in
+            ForEach(phrases) { item in
                 phraseRowCard(item)
             }
         }
@@ -621,6 +624,7 @@ public struct ReaderToolsSheet: View {
                         .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
+                .accessibilityLabel("朗读 \(item.phrase.text)")
 
                 Button {
                     AppHaptics.impactLight()
@@ -633,6 +637,7 @@ public struct ReaderToolsSheet: View {
                         .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
+                .accessibilityLabel(saved != nil ? "取消收藏" : "收藏短语")
             }
 
             if !item.phrase.zh.isEmpty {
@@ -679,11 +684,11 @@ public struct ReaderToolsSheet: View {
         ))
     }
 
-    private func highlightedSnippet(_ text: String, query: String) -> AttributedString {
+    private func highlightedSnippet(_ text: String, query: String, baseSize: CGFloat = 14.5) -> AttributedString {
         var attr = AttributedString(text)
         let q = query.trimmingCharacters(in: .whitespacesAndNewlines)
         if !q.isEmpty, let range = attr.range(of: q, options: [.caseInsensitive]) {
-            attr[range].font = .system(size: 14.5, weight: .semibold)
+            attr[range].font = .system(size: baseSize, weight: .semibold)
             attr[range].foregroundColor = AppTheme.warmHighlight
         }
         return attr
@@ -943,7 +948,7 @@ public struct ReaderToolsSheet: View {
                 IndexedArticleSentence(
                     paragraphIndex: pIdx,
                     text: sent.text,
-                    lowerText: sent.text.lowercased()
+                    lowerText: sent.text.lowercased().replacingOccurrences(of: "’", with: "'")
                 )
             }
         }
@@ -952,11 +957,14 @@ public struct ReaderToolsSheet: View {
             let candidates = VocabDetailSheet.inflectedHighlightCandidates(for: term)
             for sent in indexedSentences {
                 for cand in candidates {
-                    let lowerCand = cand.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+                    let lowerCand = cand
+                        .trimmingCharacters(in: .whitespacesAndNewlines)
+                        .lowercased()
+                        .replacingOccurrences(of: "’", with: "'")
                     guard !lowerCand.isEmpty, sent.lowerText.contains(lowerCand) else { continue }
-                    let pattern = "\\b" + NSRegularExpression.escapedPattern(for: lowerCand) + "\\b"
-                    if let regex = try? NSRegularExpression(pattern: pattern, options: []),
-                       regex.firstMatch(in: sent.lowerText, range: NSRange(location: 0, length: (sent.lowerText as NSString).length)) != nil {
+                    if let pattern = LookupDetailSheet.wholeTermRegexPattern(for: lowerCand),
+                       let regex = try? NSRegularExpression(pattern: pattern, options: [.caseInsensitive]),
+                       regex.firstMatch(in: sent.text, range: NSRange(location: 0, length: (sent.text as NSString).length)) != nil {
                         return (sent.paragraphIndex, sent.text)
                     }
                 }

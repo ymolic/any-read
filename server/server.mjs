@@ -1,7 +1,7 @@
 import http from 'node:http';
 import { isIP } from 'node:net';
 import { DatabaseSync } from 'node:sqlite';
-import { createHash, createHmac, randomBytes, randomUUID, scryptSync, timingSafeEqual } from 'node:crypto';
+import { createHash, createHmac, randomBytes, randomUUID, scrypt as scryptCb, scryptSync, timingSafeEqual } from 'node:crypto';
 import {
   chmodSync,
   closeSync,
@@ -18,9 +18,14 @@ import {
   writeFileSync,
   writeSync,
 } from 'node:fs';
-import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
-import { ALLOWED_SCOPES, validateAndNormalizeArticle } from './ingest-schema.mjs';
+import { pipeline } from 'node:stream/promises';
+import {
+  ALLOWED_SCOPES,
+  parseOptionalFiniteNumber,
+  validateAndNormalizeArticle,
+  withImmediateTx,
+} from './ingest-schema.mjs';
 import { createMcpRpcProcessor } from './mcp-http.mjs';
 import { renderAuthPage, renderConsolePage, renderConsentPage, renderErrorPage } from './oauth-ui.mjs';
 import {
@@ -32,6 +37,7 @@ import {
   detectMediaBinaries,
   downloadMediaSafely,
   extractNormalizedAudioTrack,
+  isAllowedPlaintextHttpHost,
   OFFICIAL_ENDPOINTS,
   sanitizeAlignmentPriority,
   sanitizeVoiceId,
@@ -81,10 +87,14 @@ function normalizeConfiguredPublicOrigin(rawOrigin) {
 }
 
 const configuredPublicOrigin = normalizeConfiguredPublicOrigin(rawConfiguredPublicOrigin);
-const MAX_CONCURRENT_AUDIO_JOBS = Math.max(1, Math.min(8, Number(process.env.READ_MAX_AUDIO_JOBS || 2)));
+const MAX_CONCURRENT_AUDIO_JOBS = Math.max(1, Math.min(8, Math.trunc(Number(process.env.READ_MAX_AUDIO_JOBS) || 2)));
 const MAX_BODY_BYTES = 4 * 1024 * 1024;
+const MAX_HEAVY_MEDIA_JSON_BYTES = 36 * 1024 * 1024;
 const MAX_AUDIO_BYTES = 25 * 1024 * 1024;
+const MAX_EARLY_DRAIN_BYTES = 64 * 1024;
+const MAX_MCP_BATCH_SIZE = 32;
 const MAX_LIMIT_ENTRIES = 2000;
+const RM_WORKDIR_OPTS = Object.freeze({ recursive: true, force: true, maxRetries: 3, retryDelay: 50 });
 const SAFE_ARTICLE_ID_RE = /^[A-Za-z0-9_-]{8,64}$/;
 const ALLOWED_AUDIO_SOURCES = new Set(['', 'original', 'deepgram_tts', 'external']);
 const ALLOWED_UPLOAD_AUDIO_SOURCES = new Set(['original', 'deepgram_tts']);
@@ -104,7 +114,10 @@ function ensurePrivateDirectory(dir) {
   mkdirSync(dir, { recursive: true, mode: 0o700 });
   const info = lstatSync(dir);
   if (!info.isDirectory() || info.isSymbolicLink()) {
-    throw new Error('Unsafe database directory');
+    throw new Error('Unsafe private directory');
+  }
+  if (typeof process.getuid === 'function' && info.uid !== process.getuid()) {
+    throw new Error('Unsafe private directory owner');
   }
   chmodSync(dir, 0o700);
 }
@@ -123,6 +136,9 @@ function protectDatabaseFiles() {
   }
 }
 
+const stagedAudioDir = join(audioDir, '.staged');
+const audioWorkRootDir = join(audioDir, '.work');
+
 ensurePrivateDirectory(dirname(file));
 ensurePrivateDirectory(audioDir);
 for (const entry of readdirSync(audioDir)) {
@@ -130,11 +146,22 @@ for (const entry of readdirSync(audioDir)) {
     try { unlinkSync(join(audioDir, entry)); } catch {}
   }
 }
+ensurePrivateDirectory(stagedAudioDir);
+ensurePrivateDirectory(audioWorkRootDir);
+for (const entry of readdirSync(audioWorkRootDir)) {
+  rmSync(join(audioWorkRootDir, entry), RM_WORKDIR_OPTS);
+}
+
+function createAudioJobWorkDir(prefixStr) {
+  ensurePrivateDirectory(audioWorkRootDir);
+  const dir = mkdtempSync(join(audioWorkRootDir, `${prefixStr}-`));
+  ensurePrivateDirectory(dir);
+  return dir;
+}
+
 protectDatabaseFiles();
 const speechVault = new SpeechSecretVault(join(dirname(file), '.speech_master.key'));
-const stagedAudioStore = new StagedAudioStore(
-  join(tmpdir(), `anyread-staged-${createHash('sha256').update(file).digest('hex').slice(0, 16)}`),
-);
+const stagedAudioStore = new StagedAudioStore(stagedAudioDir);
 stagedAudioStore.sweepExpired();
 
 const db = new DatabaseSync(file);
@@ -325,12 +352,14 @@ function normalizeEncounterObject(raw, fallbackSeenAt = Date.now()) {
   const sourceAuthor = typeof raw.source_author === 'string' ? raw.source_author.trim().slice(0, 120) : '';
   const sentence = typeof raw.sentence === 'string' ? raw.sentence.trim().slice(0, 2000) : '';
   if (!sentence && !articleTitle && !articleId) return null;
-  const pRaw = raw.paragraph_index;
-  const paragraphIndex = pRaw !== undefined && pRaw !== null && Number.isInteger(Number(pRaw)) && Number(pRaw) >= 0
-    ? Number(pRaw)
+  const pParsed = parseOptionalFiniteNumber(raw.paragraph_index);
+  const paragraphIndex = pParsed !== undefined && !Number.isNaN(pParsed) && Number.isInteger(pParsed) && pParsed >= 0
+    ? pParsed
     : undefined;
-  const seenNum = Number(raw.seen_at);
-  const seenAt = Number.isFinite(seenNum) && seenNum > 0 ? Math.round(seenNum) : fallbackSeenAt;
+  const seenParsed = parseOptionalFiniteNumber(raw.seen_at);
+  const seenAt = seenParsed !== undefined && !Number.isNaN(seenParsed) && seenParsed > 0
+    ? Math.round(seenParsed)
+    : fallbackSeenAt;
   const rawId = typeof raw.id === 'string' ? raw.id.trim().slice(0, 64) : '';
   const id = rawId || makeDeterministicEncounterId(articleId, sentence, paragraphIndex);
   const out = {
@@ -551,9 +580,59 @@ function migrateLegacyVocabFSRS({ status, reviewCount, createdAt, updatedAt }) {
     }
   }
 }
+
+db.exec(`
+  CREATE INDEX IF NOT EXISTS idx_articles_list ON articles(is_archived, is_starred DESC, updated_at DESC, id DESC);
+  CREATE INDEX IF NOT EXISTS idx_access_tokens_client ON access_tokens(client_id);
+  CREATE INDEX IF NOT EXISTS idx_access_tokens_user ON access_tokens(user_id);
+  CREATE INDEX IF NOT EXISTS idx_refresh_tokens_access ON oauth_refresh_tokens(access_token_id);
+  CREATE INDEX IF NOT EXISTS idx_refresh_tokens_client ON oauth_refresh_tokens(client_id);
+  CREATE INDEX IF NOT EXISTS idx_oauth_codes_client ON oauth_codes(client_id);
+  CREATE INDEX IF NOT EXISTS idx_oauth_codes_exp ON oauth_codes(expires_at);
+`);
 protectDatabaseFiles();
 
-const stmt = sql => db.prepare(sql);
+const ARTICLE_SUMMARY_COLS = [
+  'id',
+  'external_id',
+  'title',
+  'title_zh',
+  'source_platform',
+  'source_author',
+  'source_url',
+  'published_at',
+  'submitted_by',
+  'summary',
+  'language',
+  'cefr_level',
+  'tags_json',
+  'duration_sec',
+  'audio_url',
+  'audio_revision',
+  'audio_source',
+  'word_count',
+  'sentence_count',
+  'read_progress',
+  'last_paragraph_index',
+  'is_archived',
+  'is_starred',
+  'created_at',
+  'updated_at',
+].join(', ');
+
+const stmtCache = new Map();
+const MAX_STMT_CACHE_SIZE = 256;
+function stmt(sql) {
+  let prepared = stmtCache.get(sql);
+  if (!prepared) {
+    if (stmtCache.size >= MAX_STMT_CACHE_SIZE) {
+      stmtCache.clear();
+    }
+    prepared = db.prepare(sql);
+    stmtCache.set(sql, prepared);
+  }
+  return prepared;
+}
 const sha256 = value => createHash('sha256').update(value).digest('hex');
 const sha256Base64Url = value => createHash('sha256').update(value).digest('base64url');
 const randomToken = (prefixStr, byteLen = 32) => `${prefixStr}${randomBytes(byteLen).toString('base64url')}`;
@@ -586,17 +665,32 @@ function verifyAnonCsrf(token) {
   return a.length === b.length && timingSafeEqual(a, b);
 }
 
-function hashPassword(password) {
+function scryptAsync(password, salt, keylen) {
+  return new Promise((resolvePromise, rejectPromise) => {
+    scryptCb(password, salt, keylen, (err, derivedKey) => {
+      if (err) rejectPromise(err);
+      else resolvePromise(derivedKey);
+    });
+  });
+}
+
+const DUMMY_PASSWORD_HASH = (() => {
+  const dummySalt = randomBytes(16).toString('hex');
+  const dummyDerived = scryptSync(randomBytes(32), dummySalt, 64).toString('hex');
+  return `scrypt$${dummySalt}$${dummyDerived}`;
+})();
+
+async function hashPassword(password) {
   const salt = randomBytes(16).toString('hex');
-  const derived = scryptSync(password, salt, 64).toString('hex');
+  const derived = (await scryptAsync(password, salt, 64)).toString('hex');
   return `scrypt$${salt}$${derived}`;
 }
 
-function verifyPassword(password, stored) {
+async function verifyPassword(password, stored) {
   const parts = String(stored || '').split('$');
-  if (parts.length !== 3 || parts[0] !== 'scrypt') return false;
+  if (parts.length !== 3 || parts[0] !== 'scrypt' || !/^[0-9a-f]{128}$/i.test(parts[2])) return false;
   const [, salt, hex] = parts;
-  const derived = scryptSync(password, salt, 64);
+  const derived = await scryptAsync(password, salt, 64);
   const target = Buffer.from(hex, 'hex');
   return derived.length === target.length && timingSafeEqual(derived, target);
 }
@@ -635,6 +729,10 @@ function clearArmedPasswordReset() {
 }
 
 function isOwnerPasswordResetArmed() {
+  if (!isOwnerInitialized()) {
+    clearArmedPasswordReset();
+    return false;
+  }
   const expRow = stmt("SELECT value FROM server_meta WHERE key = 'owner_password_reset_expires_at'").get();
   const hashRow = stmt("SELECT value FROM server_meta WHERE key = 'owner_password_reset_token_hash'").get();
   const attRow = stmt("SELECT value FROM server_meta WHERE key = 'owner_password_reset_attempts'").get();
@@ -651,19 +749,22 @@ function isOwnerPasswordResetArmed() {
   return true;
 }
 
-function resetArmedOwnerPassword(username, newPassword, providedResetToken, ip) {
-  if (isRateLimited(ip, 8)) {
+async function resetArmedOwnerPassword(username, newPassword, providedResetToken, ip) {
+  if (isAuthAttemptRateLimited(ip, 8)) {
     throw httpError(429, '尝试次数过多，请 10 分钟后再试');
   }
   const err = validateCredentials(username, newPassword);
   if (err) throw httpError(400, err);
   const cleanResetToken = String(providedResetToken || '').trim();
   const candHashBuf = Buffer.from(sha256(cleanResetToken || '__missing_reset_token__'), 'hex');
-  const pwHash = hashPassword(newPassword);
+  const pwHash = await hashPassword(newPassword);
   const now = Date.now();
-  db.exec('BEGIN IMMEDIATE');
-  let committed = false;
-  try {
+
+  const txOutcome = withImmediateTx(db, () => {
+    if (!isOwnerInitialized()) {
+      clearArmedPasswordReset();
+      return { ok: false, recordFail: false, error: httpError(400, '尚未创建主账号，请先完成初始安装') };
+    }
     const expRow = stmt("SELECT value FROM server_meta WHERE key = 'owner_password_reset_expires_at'").get();
     const hashRow = stmt("SELECT value FROM server_meta WHERE key = 'owner_password_reset_token_hash'").get();
     const attRow = stmt("SELECT value FROM server_meta WHERE key = 'owner_password_reset_attempts'").get();
@@ -674,9 +775,7 @@ function resetArmedOwnerPassword(username, newPassword, providedResetToken, ip) 
     const preserveManualTokens = String(keepManualRow?.value || '0') === '1';
     if (!Number.isFinite(exp) || exp <= now || !/^[0-9a-f]{64}$/.test(storedHex) || attempts >= MAX_PASSWORD_RESET_ATTEMPTS) {
       clearArmedPasswordReset();
-      db.exec('COMMIT');
-      committed = true;
-      throw httpError(403, '单次密码重设窗口已过期或已使用，请重新执行 arm-reset');
+      return { ok: false, recordFail: false, error: httpError(403, '单次密码重设窗口已过期或已使用，请重新执行 arm-reset') };
     }
 
     const storedBuf = Buffer.from(storedHex, 'hex');
@@ -695,23 +794,16 @@ function resetArmedOwnerPassword(username, newPassword, providedResetToken, ip) 
           ON CONFLICT(key) DO UPDATE SET value = excluded.value
         `).run(String(nextAttempts));
       }
-      db.exec('COMMIT');
-      committed = true;
-      recordAuthFailure(ip);
-      throw httpError(403, '一次性重设凭证无效或主账号用户名不匹配');
+      return { ok: false, recordFail: true, error: httpError(403, '一次性重设凭证无效或主账号用户名不匹配') };
     }
 
     const consumed = stmt("DELETE FROM server_meta WHERE key = 'owner_password_reset_token_hash' AND value = ?").run(storedHex);
     clearArmedPasswordReset();
     if (consumed.changes !== 1) {
-      db.exec('ROLLBACK');
-      committed = true;
       throw httpError(403, '单次密码重设凭证已被消费');
     }
 
     stmt('UPDATE users SET password_hash = ?, updated_at = ? WHERE id = ?').run(pwHash, now, user.id);
-    // Revoke all browser sessions, unconsumed OAuth authorization codes, OAuth refresh tokens,
-    // app_session device tokens, oauth_agent access tokens, and (by default) manual_agent static API keys.
     stmt('DELETE FROM web_sessions').run();
     stmt('DELETE FROM oauth_codes WHERE used_at IS NULL').run();
     stmt('UPDATE oauth_refresh_tokens SET revoked_at = ? WHERE revoked_at IS NULL').run(now);
@@ -724,15 +816,14 @@ function resetArmedOwnerPassword(username, newPassword, providedResetToken, ip) 
     } else {
       stmt('UPDATE access_tokens SET revoked_at = ? WHERE revoked_at IS NULL').run(now);
     }
-    db.exec('COMMIT');
-    committed = true;
-    return { id: user.id, username: user.username, manualTokensPreserved: preserveManualTokens };
-  } catch (e) {
-    if (!committed) {
-      try { db.exec('ROLLBACK'); } catch {}
-    }
-    throw e;
+    return { ok: true, id: user.id, username: user.username, manualTokensPreserved: preserveManualTokens };
+  });
+
+  if (!txOutcome.ok) {
+    if (txOutcome.recordFail) recordAuthFailure(ip);
+    throw txOutcome.error;
   }
+  return txOutcome;
 }
 
 function isPrivateOrLoopbackIp(rawIp) {
@@ -888,8 +979,8 @@ function isSetupTokenRequiredFor(req) {
   return !isDirectLocalLoopbackRequest(req);
 }
 
-function registerOwnerUser(username, password, providedSetupToken = '', ip = 'unknown', requireSetupToken = true) {
-  if (isRateLimited(ip, 12)) {
+async function registerOwnerUser(username, password, providedSetupToken = '', ip = 'unknown', requireSetupToken = true) {
+  if (isAuthAttemptRateLimited(ip, 12)) {
     throw httpError(429, '尝试次数过多，请 10 分钟后再试');
   }
   const cleanProvided = String(providedSetupToken || '').trim();
@@ -909,37 +1000,27 @@ function registerOwnerUser(username, password, providedSetupToken = '', ip = 'un
   if (err) throw httpError(400, err);
   const now = Date.now();
   const id = randomUUID();
-  const pwHash = hashPassword(password);
-  db.exec('BEGIN IMMEDIATE');
-  let committed = false;
-  try {
+  const pwHash = await hashPassword(password);
+  withImmediateTx(db, () => {
     const cnt = Number(stmt('SELECT COUNT(*) AS cnt FROM users').get()?.cnt || 0);
     if (cnt > 0) {
-      db.exec('ROLLBACK');
-      committed = true;
       throw httpError(403, '主账号已存在（单人私有模式），请直接登录');
     }
     stmt('INSERT INTO users (id, username, password_hash, created_at, updated_at) VALUES (?, ?, ?, ?, ?)').run(
       id, username, pwHash, now, now,
     );
     stmt("DELETE FROM server_meta WHERE key = 'owner_setup_token_hash'").run();
-    db.exec('COMMIT');
-    committed = true;
-  } catch (e) {
-    if (!committed) {
-      try { db.exec('ROLLBACK'); } catch {}
-    }
-    throw e;
-  }
+  });
   return { id, username };
 }
 
-function authenticateOwnerUser(username, password, ip) {
-  if (isRateLimited(ip, 15)) {
+async function authenticateOwnerUser(username, password, ip) {
+  if (isAuthAttemptRateLimited(ip, 15)) {
     throw httpError(429, '登录失败次数过多，请 10 分钟后再试');
   }
   const user = stmt('SELECT id, username, password_hash FROM users WHERE LOWER(username) = LOWER(?)').get(username);
-  if (!user || !verifyPassword(password, user.password_hash)) {
+  const passwordOk = await verifyPassword(password, user ? user.password_hash : DUMMY_PASSWORD_HASH);
+  if (!user || !passwordOk) {
     recordAuthFailure(ip);
     throw httpError(401, '用户名或密码错误');
   }
@@ -979,7 +1060,12 @@ function parseCookies(req) {
     if (idx <= 0) continue;
     const k = part.slice(0, idx).trim();
     const v = part.slice(idx + 1).trim();
-    if (k) out[k] = decodeURIComponent(v);
+    if (!k) continue;
+    try {
+      out[k] = decodeURIComponent(v);
+    } catch {
+      out[k] = v;
+    }
   }
   return out;
 }
@@ -1016,16 +1102,49 @@ const SAFE_ORIGIN_HOST_RE = /^(?:\[[0-9a-fA-F:]+\]|[A-Za-z0-9.-]{1,253})(?::\d{1
 function publicOriginFor(req) {
   if (configuredPublicOrigin) return configuredPublicOrigin;
   const trusted = shouldTrustProxyHeaders(req);
-  const rawProto = trusted
-    ? String(req.headers['x-forwarded-proto'] || '').split(',')[0].trim().toLowerCase()
-    : 'http';
-  const proto = rawProto === 'https' ? 'https' : 'http';
-  const fallbackHost = `${host === '0.0.0.0' || host === '::' ? '127.0.0.1' : host}:${port}`;
-  const candidateHost = trusted
-    ? (String(req.headers['x-forwarded-host'] || '').split(',')[0].trim() || String(req.headers.host || '').trim())
-    : String(req.headers.host || '').trim();
-  const safeHost = SAFE_ORIGIN_HOST_RE.test(candidateHost) ? candidateHost : fallbackHost;
-  return `${proto}://${safeHost}`;
+  const localPort = req.socket?.localPort || port;
+  const boundHostFallback = host === '0.0.0.0' || host === '::'
+    ? (() => {
+        const sockLocal = String(req.socket?.localAddress || '').trim().replace(/^::ffff:/i, '').split('%')[0];
+        if (sockLocal && isIP(sockLocal) === 4 && isPrivateOrLoopbackIp(sockLocal)) return sockLocal;
+        if (sockLocal === '::1') return '[::1]';
+        return '127.0.0.1';
+      })()
+    : (isIP(host) === 6 && !host.startsWith('[') ? `[${host}]` : host);
+  const fallbackHost = `${boundHostFallback}:${localPort}`;
+
+  if (trusted) {
+    const rawProto = String(req.headers['x-forwarded-proto'] || '').split(',')[0].trim().toLowerCase();
+    const proto = rawProto === 'https' ? 'https' : 'http';
+    const candidateHost =
+      String(req.headers['x-forwarded-host'] || '').split(',')[0].trim() || String(req.headers.host || '').trim();
+    if (SAFE_ORIGIN_HOST_RE.test(candidateHost)) {
+      try {
+        const parsed = new URL(`${proto}://${candidateHost}`);
+        if (parsed.host.toLowerCase() === candidateHost.toLowerCase()) {
+          return parsed.origin;
+        }
+      } catch {}
+    }
+    return `${proto}://${fallbackHost}`;
+  }
+
+  // When !trusted and READ_PUBLIC_ORIGIN is unset: reflect ONLY loopback (or private LAN if bound non-loopback)
+  // matching the server's actual listening port, defeating Host-header poisoning.
+  const rawHost = String(req.headers.host || '').trim();
+  if (SAFE_ORIGIN_HOST_RE.test(rawHost)) {
+    try {
+      const parsed = new URL(`http://${rawHost}`);
+      const effectivePort = parsed.port ? Number(parsed.port) : 80;
+      const hostAllowed = isLoopbackHostname(host)
+        ? isLoopbackHostname(parsed.hostname)
+        : isAllowedPlaintextHttpHost(parsed.hostname);
+      if (hostAllowed && effectivePort === localPort && parsed.host.toLowerCase() === rawHost.toLowerCase()) {
+        return parsed.origin;
+      }
+    } catch {}
+  }
+  return `http://${fallbackHost}`;
 }
 
 // Optional env bootstrap tokens (format: label|scopes|default_submitted_by|raw_token;...)
@@ -1208,6 +1327,7 @@ function prepareRuntimeSetupTokenIfNeeded() {
     stmt("DELETE FROM server_meta WHERE key = 'owner_setup_token_hash'").run();
     return;
   }
+  clearArmedPasswordReset();
   if (setupToken) return;
   const generated = randomToken('arsetup_', 32);
   stmt(`
@@ -1221,9 +1341,23 @@ bootstrapTokensFromEnv();
 seedDemoArticlesIfEmpty();
 prepareRuntimeSetupTokenIfNeeded();
 
-// --- Rate limiters ---
+// --- Rate limiters & global failed-auth circuit breaker ---
+const AUTH_FAIL_WINDOW_MS = 10 * 60_000;
+const DCR_WINDOW_MS = 60 * 60_000;
+const GLOBAL_AUTH_FAIL_WINDOW_MS = 60_000;
+const GLOBAL_AUTH_FAIL_LIMIT = Math.max(10, Math.trunc(Number(process.env.READ_GLOBAL_AUTH_FAIL_LIMIT) || 200));
+
 const authFailBuckets = new Map();
 const dcrBuckets = new Map();
+let globalAuthFailState = { count: 0, windowStart: 0 };
+
+function sweepExpiredBuckets(map, windowMs, now = Date.now()) {
+  for (const [k, v] of map.entries()) {
+    if (now - v.windowStart > windowMs) {
+      map.delete(k);
+    }
+  }
+}
 
 function normalizeRateLimitIp(rawIp) {
   const parsed = ipToBigInt(rawIp);
@@ -1256,30 +1390,51 @@ function clientIp(req) {
           return normalizeRateLimitIp(hops[i]);
         }
       }
-      return normalizeRateLimitIp(hops[hops.length - 1]);
+      return normalizeRateLimitIp(hops[0]);
     }
   }
   return normalizeRateLimitIp(req.socket?.remoteAddress);
+}
+
+function isGlobalAuthCircuitOpen(now = Date.now()) {
+  if (now - globalAuthFailState.windowStart > GLOBAL_AUTH_FAIL_WINDOW_MS) {
+    globalAuthFailState = { count: 0, windowStart: now };
+    return false;
+  }
+  return globalAuthFailState.count >= GLOBAL_AUTH_FAIL_LIMIT;
 }
 
 function isRateLimited(ip, limit = 30) {
   const now = Date.now();
   const entry = authFailBuckets.get(ip);
   if (!entry) return false;
-  if (now - entry.windowStart > 10 * 60_000) {
+  if (now - entry.windowStart > AUTH_FAIL_WINDOW_MS) {
     authFailBuckets.delete(ip);
     return false;
   }
   return entry.count >= limit;
 }
 
+function isAuthAttemptRateLimited(ip, limit = 15) {
+  return isRateLimited(ip, limit) || isGlobalAuthCircuitOpen();
+}
+
 function recordAuthFailure(ip) {
   const now = Date.now();
+  if (now - globalAuthFailState.windowStart > GLOBAL_AUTH_FAIL_WINDOW_MS) {
+    globalAuthFailState = { count: 1, windowStart: now };
+  } else {
+    globalAuthFailState.count += 1;
+  }
+
   const entry = authFailBuckets.get(ip);
-  if (!entry || now - entry.windowStart > 10 * 60_000) {
+  if (!entry || now - entry.windowStart > AUTH_FAIL_WINDOW_MS) {
     if (authFailBuckets.size >= MAX_LIMIT_ENTRIES) {
-      const oldestKey = authFailBuckets.keys().next().value;
-      if (oldestKey) authFailBuckets.delete(oldestKey);
+      sweepExpiredBuckets(authFailBuckets, AUTH_FAIL_WINDOW_MS, now);
+      if (authFailBuckets.size >= MAX_LIMIT_ENTRIES) {
+        const oldestKey = authFailBuckets.keys().next().value;
+        if (oldestKey) authFailBuckets.delete(oldestKey);
+      }
     }
     authFailBuckets.set(ip, { count: 1, windowStart: now });
   } else {
@@ -1290,10 +1445,13 @@ function recordAuthFailure(ip) {
 function consumeDcrQuota(ip) {
   const now = Date.now();
   const entry = dcrBuckets.get(ip);
-  if (!entry || now - entry.windowStart > 60 * 60_000) {
+  if (!entry || now - entry.windowStart > DCR_WINDOW_MS) {
     if (dcrBuckets.size >= MAX_LIMIT_ENTRIES) {
-      const oldestKey = dcrBuckets.keys().next().value;
-      if (oldestKey) dcrBuckets.delete(oldestKey);
+      sweepExpiredBuckets(dcrBuckets, DCR_WINDOW_MS, now);
+      if (dcrBuckets.size >= MAX_LIMIT_ENTRIES) {
+        const oldestKey = dcrBuckets.keys().next().value;
+        if (oldestKey) dcrBuckets.delete(oldestKey);
+      }
     }
     dcrBuckets.set(ip, { count: 1, windowStart: now });
     return true;
@@ -1313,17 +1471,68 @@ function corsHeaders(extra = {}) {
   };
 }
 
+function scheduleSocketCloseAfterResponse(req, res) {
+  if (res._socketCloseScheduled) return;
+  res._socketCloseScheduled = true;
+  res.shouldKeepAlive = false;
+  let destroyed = false;
+  const destroySock = () => {
+    if (destroyed) return;
+    destroyed = true;
+    setImmediate(() => {
+      try { req?.socket?.destroy(); } catch {}
+    });
+  };
+  res.once('finish', destroySock);
+  setTimeout(destroySock, 250).unref();
+}
+
+function prepareEarlyErrorConnection(req, res, status, extraHeaders = {}, forceClose = false) {
+  const headers = { ...extraHeaders };
+  if (status < 400 && !forceClose) return headers;
+  const mustForceClose = status === 413 || forceClose || String(headers.connection || '').toLowerCase() === 'close';
+  if (!req) {
+    if (mustForceClose) headers.connection = 'close';
+    return headers;
+  }
+  if (!mustForceClose && req.complete) {
+    return headers;
+  }
+  const hasTe = req.headers['transfer-encoding'] !== undefined;
+  const rawCl = req.headers['content-length'];
+  let canDrainKeepAlive = false;
+  if (!mustForceClose && !hasTe) {
+    if (rawCl === undefined) {
+      canDrainKeepAlive = true;
+    } else if (/^\d+$/.test(String(rawCl).trim())) {
+      const parsedCl = Number(String(rawCl).trim());
+      if (Number.isSafeInteger(parsedCl) && parsedCl >= 0 && parsedCl <= MAX_EARLY_DRAIN_BYTES) {
+        canDrainKeepAlive = true;
+      }
+    }
+  }
+  if (canDrainKeepAlive) {
+    req.resume();
+    return headers;
+  }
+  headers.connection = 'close';
+  scheduleSocketCloseAfterResponse(req, res);
+  return headers;
+}
+
 function json(res, status, data, extraHeaders = {}) {
+  const finalHeaders = prepareEarlyErrorConnection(res.req, res, status, extraHeaders);
   res.writeHead(status, {
     'content-type': 'application/json; charset=utf-8',
     'cache-control': 'no-store',
     'x-content-type-options': 'nosniff',
-    ...extraHeaders,
+    ...finalHeaders,
   });
   res.end(JSON.stringify(data));
 }
 
 function html(res, status, markup, extraHeaders = {}) {
+  const finalHeaders = prepareEarlyErrorConnection(res.req, res, status, extraHeaders);
   res.writeHead(status, {
     'content-type': 'text/html; charset=utf-8',
     'cache-control': 'no-store',
@@ -1331,13 +1540,13 @@ function html(res, status, markup, extraHeaders = {}) {
     'x-frame-options': 'DENY',
     'referrer-policy': 'no-referrer',
     'content-security-policy': "default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; base-uri 'self'; frame-ancestors 'none'",
-    ...extraHeaders,
+    ...finalHeaders,
   });
   res.end(markup);
 }
 
-function redirect(res, location, extraHeaders = {}) {
-  res.writeHead(302, {
+function redirect(res, location, extraHeaders = {}, status = 302) {
+  res.writeHead(status, {
     location,
     'cache-control': 'no-store',
     'referrer-policy': 'no-referrer',
@@ -1346,41 +1555,84 @@ function redirect(res, location, extraHeaders = {}) {
   res.end();
 }
 
-function fail(res, status, error, details = undefined, extraHeaders = {}) {
+function fail(res, status, error, details = undefined, extraHeaders = {}, forceClose = false) {
+  const finalHeaders = prepareEarlyErrorConnection(res.req, res, status, extraHeaders, forceClose);
   const payload = details ? { error, details } : { error };
-  json(res, status, payload, extraHeaders);
+  json(res, status, payload, finalHeaders);
 }
 
 const httpError = (status, message, details = undefined) => Object.assign(new Error(message), { status, details });
+const oversizedError = message => Object.assign(httpError(413, message), { closeConnection: true });
 
-async function readRawBody(req, maxBytes = MAX_BODY_BYTES) {
-  if (Number(req.headers['content-length']) > maxBytes) {
-    req.resume();
-    throw httpError(413, '请求体过大');
+async function readRawBody(req, maxBytes = MAX_BODY_BYTES, { softLimitBytes = 0, onCrossSoftLimit = null } = {}) {
+  const declaredLen = req.headers['content-length'] !== undefined ? Number(req.headers['content-length']) : null;
+  if (declaredLen !== null && (!Number.isFinite(declaredLen) || declaredLen > maxBytes)) {
+    throw oversizedError('请求体过大');
   }
   let bytes = 0;
+  let softCrossed = false;
   const chunks = [];
   for await (const chunk of req.iterator({ destroyOnReturn: false })) {
     bytes += chunk.length;
     if (bytes > maxBytes) {
-      req.resume();
-      throw httpError(413, '请求体过大');
+      throw oversizedError('请求体过大');
+    }
+    if (!softCrossed && softLimitBytes > 0 && bytes > softLimitBytes) {
+      softCrossed = true;
+      if (onCrossSoftLimit) onCrossSoftLimit();
     }
     chunks.push(chunk);
   }
   return Buffer.concat(chunks);
 }
 
-async function readJSON(req, maxBytes = MAX_BODY_BYTES) {
+async function readJSONBufferAndParse(req, maxBytes = MAX_BODY_BYTES, options = undefined) {
   if (!/^application\/json(?:\s*;[^\r\n]*)?$/i.test(req.headers['content-type'] || '')) {
-    req.resume();
     throw httpError(415, '需要 Content-Type: application/json');
   }
-  const buf = await readRawBody(req, maxBytes);
+  const buf = await readRawBody(req, maxBytes, options);
   try {
-    return JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(buf));
+    return { parsed: JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(buf)), byteLength: buf.length };
   } catch {
     throw httpError(400, '无效 JSON 请求体');
+  }
+}
+
+async function readJSON(req, maxBytes = MAX_BODY_BYTES) {
+  const { parsed } = await readJSONBufferAndParse(req, maxBytes);
+  return parsed;
+}
+
+async function readHeavyCapableJSON(req, { allowHeavy = true } = {}) {
+  if (!allowHeavy) {
+    return readJSONBufferAndParse(req, MAX_BODY_BYTES);
+  }
+  const rawCl = req.headers['content-length'];
+  const declaredLen = rawCl !== undefined ? Number(rawCl) : null;
+  if (declaredLen !== null && (!Number.isFinite(declaredLen) || declaredLen < 0 || declaredLen > MAX_HEAVY_MEDIA_JSON_BYTES)) {
+    throw oversizedError('请求体过大');
+  }
+  if (declaredLen !== null && declaredLen <= MAX_BODY_BYTES) {
+    return readJSONBufferAndParse(req, MAX_BODY_BYTES);
+  }
+  if (declaredLen !== null && declaredLen > MAX_BODY_BYTES) {
+    const releaseHeavy = reserveHeavyBodySlot();
+    try {
+      return await readJSONBufferAndParse(req, MAX_HEAVY_MEDIA_JSON_BYTES);
+    } finally {
+      releaseHeavy();
+    }
+  }
+  let releaseHeavy = null;
+  try {
+    return await readJSONBufferAndParse(req, MAX_HEAVY_MEDIA_JSON_BYTES, {
+      softLimitBytes: MAX_BODY_BYTES,
+      onCrossSoftLimit: () => {
+        releaseHeavy = reserveHeavyBodySlot();
+      },
+    });
+  } finally {
+    releaseHeavy?.();
   }
 }
 
@@ -1408,6 +1660,9 @@ async function readFormOrJSON(req, maxBytes = 64 * 1024) {
   return obj;
 }
 
+const tokenLastUsedTouchMap = new Map();
+const TOKEN_LAST_USED_THROTTLE_MS = 60_000;
+
 function authenticateBearer(req) {
   const ip = clientIp(req);
   if (isRateLimited(ip)) {
@@ -1416,17 +1671,25 @@ function authenticateBearer(req) {
   const auth = String(req.headers.authorization || '');
   const m = /^Bearer\s+([A-Za-z0-9._~-]{16,160})$/.exec(auth);
   if (!m) {
+    if (isGlobalAuthCircuitOpen()) {
+      throw httpError(429, '认证失败次数过多，请稍后再试');
+    }
     recordAuthFailure(ip);
     throw httpError(401, '未登录或缺少有效凭证');
   }
   const tokenHash = sha256(m[1]);
   const row = stmt(`
-    SELECT id, token_hash, label, scopes, default_submitted_by, revoked_at, expires_at, kind, client_id, user_id, resource
+    SELECT id, token_hash, label, scopes, default_submitted_by, last_used_at, revoked_at, expires_at, kind, client_id, user_id, resource
     FROM access_tokens
     WHERE token_hash = ?
   `).get(tokenHash);
 
-  if (!row || row.revoked_at !== null || (row.expires_at && row.expires_at < Date.now())) {
+  const now = Date.now();
+  if (!row || row.revoked_at !== null || (row.expires_at && row.expires_at < now)) {
+    if (isGlobalAuthCircuitOpen(now)) {
+      recordAuthFailure(ip);
+      throw httpError(429, '认证失败次数过多，请稍后再试');
+    }
     recordAuthFailure(ip);
     throw httpError(401, '凭证无效、已过期或已吊销');
   }
@@ -1439,7 +1702,14 @@ function authenticateBearer(req) {
 
   let scopes = [];
   try { scopes = JSON.parse(row.scopes); } catch { scopes = []; }
-  stmt('UPDATE access_tokens SET last_used_at = ? WHERE id = ?').run(Date.now(), row.id);
+
+  const prevTouch = Math.max(Number(row.last_used_at || 0), tokenLastUsedTouchMap.get(row.id) || 0);
+  if (!row.last_used_at || now - prevTouch >= TOKEN_LAST_USED_THROTTLE_MS) {
+    stmt('UPDATE access_tokens SET last_used_at = ? WHERE id = ?').run(now, row.id);
+    if (tokenLastUsedTouchMap.size >= 2048) tokenLastUsedTouchMap.clear();
+    tokenLastUsedTouchMap.set(row.id, now);
+  }
+
   return {
     id: row.id,
     label: row.label,
@@ -1582,85 +1852,107 @@ function formatVocab(row) {
 }
 
 // --- Shared DB Operations (used by both REST /read/v1 and Remote Streamable HTTP MCP /read/mcp) ---
+const RELATIVE_HOSTED_AUDIO_RE = /^\/(?:read\/)?v1\/articles\/([A-Za-z0-9_-]{8,64})\/audio$/i;
+
 function upsertNormalizedArticle(a, warnings = []) {
   const now = Date.now();
-  let existing = null;
-  if (a.external_id) {
-    existing = stmt('SELECT id, created_at, duration_sec, audio_url, audio_source, paragraphs_json FROM articles WHERE external_id = ?').get(a.external_id);
-  }
-  if (existing) {
-    const hasNewAudioUrl = Boolean(a.audio_url);
-    const existingAudioUrl = existing.audio_url || '';
-    const existingAudioSource = ALLOWED_AUDIO_SOURCES.has(existing.audio_source || '')
-      ? (existing.audio_source || (/^https?:\/\//i.test(existingAudioUrl) ? 'external' : ''))
-      : (/^https?:\/\//i.test(existingAudioUrl) ? 'external' : '');
-    const hasExistingAudio = Boolean(existingAudioUrl || existingAudioSource);
+  const relMatch = RELATIVE_HOSTED_AUDIO_RE.exec(a.audio_url || '');
+  let audioCleanupTargetId = null;
 
-    const nextAudioUrl = hasNewAudioUrl ? a.audio_url : existingAudioUrl;
-    const rawCandidateSource = hasNewAudioUrl
-      ? (a.audio_source || (/^https?:\/\//i.test(a.audio_url) ? 'external' : existingAudioSource))
-      : existingAudioSource;
-    const nextAudioSource = ALLOWED_AUDIO_SOURCES.has(rawCandidateSource) ? rawCandidateSource : '';
-    const nextDurationSec = hasNewAudioUrl
-      ? (a.duration_sec ?? existing.duration_sec ?? null)
-      : hasExistingAudio
-        ? (existing.duration_sec ?? a.duration_sec ?? null)
-        : (a.duration_sec ?? existing.duration_sec ?? null);
+  const outcome = withImmediateTx(db, () => {
+    let existing = null;
+    if (a.external_id) {
+      existing = stmt('SELECT id, created_at, duration_sec, audio_url, audio_source, paragraphs_json FROM articles WHERE external_id = ?').get(a.external_id);
+    }
+    if (relMatch && (!existing || relMatch[1] !== existing.id)) {
+      throw httpError(400, '字段 audio_url 不得引用其他文章的受管音轨路径');
+    }
 
-    if (hasExistingAudio && nextAudioUrl === existingAudioUrl) {
-      const oldSentences = JSON.parse(existing.paragraphs_json).flatMap(p => p.sentences);
-      const newSentences = a.paragraphs.flatMap(p => p.sentences);
-      if (oldSentences.length === newSentences.length && newSentences.every((v, i) => v.text === oldSentences[i].text)) {
-        for (const [i, sentence] of newSentences.entries()) {
-          const old = oldSentences[i];
-          if (sentence.start_ms == null && sentence.end_ms == null && old.start_ms != null && old.end_ms != null) {
-            sentence.start_ms = old.start_ms;
-            sentence.end_ms = old.end_ms;
+    if (existing) {
+      const normalizedNewAudioUrl = relMatch ? `/v1/articles/${existing.id}/audio` : a.audio_url;
+      const hasNewAudioUrl = Boolean(normalizedNewAudioUrl);
+      const existingAudioUrl = existing.audio_url || '';
+      const existingAudioSource = ALLOWED_AUDIO_SOURCES.has(existing.audio_source || '')
+        ? (existing.audio_source || (/^https?:\/\//i.test(existingAudioUrl) ? 'external' : ''))
+        : (/^https?:\/\//i.test(existingAudioUrl) ? 'external' : '');
+      const hasExistingAudio = Boolean(existingAudioUrl || existingAudioSource);
+
+      const nextAudioUrl = hasNewAudioUrl ? normalizedNewAudioUrl : existingAudioUrl;
+      const rawCandidateSource = hasNewAudioUrl
+        ? (a.audio_source || (/^https?:\/\//i.test(normalizedNewAudioUrl) ? 'external' : existingAudioSource))
+        : existingAudioSource;
+      const nextAudioSource = ALLOWED_AUDIO_SOURCES.has(rawCandidateSource) ? rawCandidateSource : '';
+      const nextDurationSec = hasNewAudioUrl
+        ? (a.duration_sec ?? existing.duration_sec ?? null)
+        : hasExistingAudio
+          ? (existing.duration_sec ?? a.duration_sec ?? null)
+          : (a.duration_sec ?? existing.duration_sec ?? null);
+
+      const paragraphsToSave = a.paragraphs.map(p => ({
+        ...p,
+        sentences: p.sentences.map(s => ({ ...s })),
+      }));
+      if (hasExistingAudio && nextAudioUrl === existingAudioUrl) {
+        const oldSentences = parseJsonSafe(existing.paragraphs_json, []).flatMap(p => p.sentences || []);
+        const newSentences = paragraphsToSave.flatMap(p => p.sentences);
+        if (oldSentences.length === newSentences.length && newSentences.every((v, i) => v.text === oldSentences[i].text)) {
+          for (const [i, sentence] of newSentences.entries()) {
+            const old = oldSentences[i];
+            if (sentence.start_ms == null && sentence.end_ms == null && old.start_ms != null && old.end_ms != null) {
+              sentence.start_ms = old.start_ms;
+              sentence.end_ms = old.end_ms;
+            }
           }
         }
       }
-    }
-    const hadHostedAudio = existingAudioSource === 'original' || existingAudioSource === 'deepgram_tts';
-    if (hasNewAudioUrl && hadHostedAudio && nextAudioUrl !== existingAudioUrl) {
-      deleteArticleAudioFiles(existing.id);
+
+      const hadHostedAudio = existingAudioSource === 'original' || existingAudioSource === 'deepgram_tts';
+      if (hasNewAudioUrl && hadHostedAudio && nextAudioUrl !== existingAudioUrl) {
+        audioCleanupTargetId = existing.id;
+      }
+
+      stmt(`
+        UPDATE articles SET
+          title = ?, title_zh = ?, source_platform = ?, source_author = ?, source_url = ?,
+          published_at = ?, submitted_by = ?, summary = ?, language = ?, cefr_level = ?,
+          tags_json = ?, duration_sec = ?, audio_revision = audio_revision + (audio_url <> ?), audio_url = ?, audio_source = ?, paragraphs_json = ?,
+          word_count = ?, sentence_count = ?, updated_at = ?
+        WHERE id = ?
+      `).run(
+        a.title, a.title_zh, a.source_platform, a.source_author, a.source_url,
+        a.published_at, a.submitted_by, a.summary, a.language, a.cefr_level,
+        JSON.stringify(a.tags), nextDurationSec, nextAudioUrl, nextAudioUrl, nextAudioSource, JSON.stringify(paragraphsToSave),
+        a.word_count, a.sentence_count, now, existing.id,
+      );
+      const updated = stmt(`SELECT ${ARTICLE_SUMMARY_COLS} FROM articles WHERE id = ?`).get(existing.id);
+      return { action: 'updated', status: 200, warnings, article: formatArticleSummary(updated) };
     }
 
+    const id = randomUUID();
+    const initAudioSource = ALLOWED_AUDIO_SOURCES.has(a.audio_source || '')
+      ? (a.audio_source || (a.audio_url ? 'external' : ''))
+      : '';
     stmt(`
-      UPDATE articles SET
-        title = ?, title_zh = ?, source_platform = ?, source_author = ?, source_url = ?,
-        published_at = ?, submitted_by = ?, summary = ?, language = ?, cefr_level = ?,
-        tags_json = ?, duration_sec = ?, audio_revision = audio_revision + (audio_url <> ?), audio_url = ?, audio_source = ?, paragraphs_json = ?,
-        word_count = ?, sentence_count = ?, updated_at = ?
-      WHERE id = ?
+      INSERT INTO articles (
+        id, external_id, title, title_zh, source_platform, source_author, source_url,
+        published_at, submitted_by, summary, language, cefr_level, tags_json,
+        duration_sec, audio_url, audio_source, paragraphs_json, word_count, sentence_count,
+        created_at, updated_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
     `).run(
-      a.title, a.title_zh, a.source_platform, a.source_author, a.source_url,
-      a.published_at, a.submitted_by, a.summary, a.language, a.cefr_level,
-      JSON.stringify(a.tags), nextDurationSec, nextAudioUrl, nextAudioUrl, nextAudioSource, JSON.stringify(a.paragraphs),
-      a.word_count, a.sentence_count, now, existing.id,
+      id, a.external_id, a.title, a.title_zh, a.source_platform, a.source_author, a.source_url,
+      a.published_at, a.submitted_by, a.summary, a.language, a.cefr_level, JSON.stringify(a.tags),
+      a.duration_sec, a.audio_url, initAudioSource, JSON.stringify(a.paragraphs), a.word_count, a.sentence_count,
+      now, now,
     );
-    const updated = stmt('SELECT * FROM articles WHERE id = ?').get(existing.id);
-    return { action: 'updated', status: 200, warnings, article: formatArticleSummary(updated) };
-  }
+    const created = stmt(`SELECT ${ARTICLE_SUMMARY_COLS} FROM articles WHERE id = ?`).get(id);
+    return { action: 'created', status: 201, warnings, article: formatArticleSummary(created) };
+  });
 
-  const id = randomUUID();
-  const initAudioSource = ALLOWED_AUDIO_SOURCES.has(a.audio_source || '')
-    ? (a.audio_source || (a.audio_url ? 'external' : ''))
-    : '';
-  stmt(`
-    INSERT INTO articles (
-      id, external_id, title, title_zh, source_platform, source_author, source_url,
-      published_at, submitted_by, summary, language, cefr_level, tags_json,
-      duration_sec, audio_url, audio_source, paragraphs_json, word_count, sentence_count,
-      created_at, updated_at
-    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-  `).run(
-    id, a.external_id, a.title, a.title_zh, a.source_platform, a.source_author, a.source_url,
-    a.published_at, a.submitted_by, a.summary, a.language, a.cefr_level, JSON.stringify(a.tags),
-    a.duration_sec, a.audio_url, initAudioSource, JSON.stringify(a.paragraphs), a.word_count, a.sentence_count,
-    now, now,
-  );
-  const created = stmt('SELECT * FROM articles WHERE id = ?').get(id);
-  return { action: 'created', status: 201, warnings, article: formatArticleSummary(created) };
+  if (audioCleanupTargetId) {
+    deleteArticleAudioFiles(audioCleanupTargetId);
+  }
+  return outcome;
 }
 
 function resolveSafeAudioFilePath(articleId, ext) {
@@ -1743,26 +2035,19 @@ function matchesAudioMagicBytes(headBuf, family) {
   return false;
 }
 
-async function streamAudioUploadToDisk(req, articleId, declaredMime) {
+async function streamAudioUploadToStagedTemp(req, articleId, declaredMime) {
   const declaredLen = req.headers['content-length'] !== undefined ? Number(req.headers['content-length']) : null;
   if (declaredLen !== null && (!Number.isFinite(declaredLen) || declaredLen > MAX_AUDIO_BYTES)) {
-    req.resume();
-    throw httpError(413, '音频文件超过 25 MiB 上限');
+    throw oversizedError('音频文件超过 25 MiB 上限');
   }
   if (declaredLen !== null && declaredLen < 16) {
-    req.resume();
     throw httpError(400, '音频文件过小或为空');
   }
 
-  const dirInfo = lstatSync(audioDir);
-  if (!dirInfo.isDirectory() || dirInfo.isSymbolicLink()) {
-    req.resume();
-    throw httpError(500, '音频存储目录不安全');
-  }
-
+  // Validate articleId and audioDir upfront before opening any file handle
+  resolveSafeAudioFilePath(articleId, declaredMime.ext);
   const tmpPath = resolve(audioDir, `.tmp_${articleId}_${randomUUID()}`);
   if (dirname(tmpPath) !== audioDir) {
-    req.resume();
     throw httpError(400, '非法临时文件路径');
   }
 
@@ -1784,8 +2069,7 @@ async function streamAudioUploadToDisk(req, articleId, declaredMime) {
       totalBytes += chunk.length;
       if (totalBytes > MAX_AUDIO_BYTES) {
         cleanupTmp();
-        req.resume();
-        throw httpError(413, '音频文件超过 25 MiB 上限');
+        throw oversizedError('音频文件超过 25 MiB 上限');
       }
       if (!magicChecked) {
         headBuf = headBuf.length === 0 ? Buffer.from(chunk.subarray(0, 16)) : Buffer.concat([headBuf, chunk]).subarray(0, 16);
@@ -1793,7 +2077,6 @@ async function streamAudioUploadToDisk(req, articleId, declaredMime) {
           magicChecked = true;
           if (!matchesAudioMagicBytes(headBuf, declaredMime.family)) {
             cleanupTmp();
-            req.resume();
             throw httpError(415, '音频文件魔数校验未通过（非合法 M4A/MP4 或 MP3）');
           }
         }
@@ -1808,48 +2091,36 @@ async function streamAudioUploadToDisk(req, articleId, declaredMime) {
 
     closeSync(fd);
     fd = null;
-
     chmodSync(tmpPath, 0o600);
-    const finalPath = resolveSafeAudioFilePath(articleId, declaredMime.ext);
-    const otherExt = declaredMime.ext === '.m4a' ? '.mp3' : '.m4a';
-    const otherPath = resolveSafeAudioFilePath(articleId, otherExt);
 
-    renameSync(tmpPath, finalPath);
-    chmodSync(finalPath, 0o600);
-    try { unlinkSync(otherPath); } catch (e) { if (e?.code !== 'ENOENT') throw e; }
-
-    return { totalBytes, contentType: declaredMime.canonicalMime };
+    return {
+      stagePath: tmpPath,
+      ext: declaredMime.ext,
+      totalBytes,
+      contentType: declaredMime.canonicalMime,
+    };
   } catch (err) {
     cleanupTmp();
     throw err;
   }
 }
 
-async function pipeAudioStream(req, res, filePath, options = undefined) {
-  await new Promise((resolvePipe, rejectPipe) => {
-    const rs = createReadStream(filePath, options);
-    const onClose = () => {
-      rs.destroy();
-      resolvePipe();
-    };
-    res.once('close', onClose);
-    res.once('finish', () => {
-      res.removeListener('close', onClose);
-      resolvePipe();
-    });
-    rs.once('error', err => {
-      res.removeListener('close', onClose);
-      rejectPipe(err);
-    });
-    rs.pipe(res);
-  });
+async function pipeAudioStream(_req, res, filePath, options = undefined) {
+  try {
+    await pipeline(createReadStream(filePath, options), res);
+  } catch (err) {
+    if (err?.code === 'ERR_STREAM_PREMATURE_CLOSE' || res.destroyed) {
+      return;
+    }
+    throw err;
+  }
 }
 
 // ID ordering stays stable when progress, stars, or review timestamps change between pages.
 function sendSyncPage(res, table, cursor) {
   const articles = table === 'articles';
   const rows = articles
-    ? stmt('SELECT * FROM articles WHERE is_archived = 0 AND id > ? ORDER BY id LIMIT 101').all(cursor)
+    ? stmt(`SELECT ${ARTICLE_SUMMARY_COLS} FROM articles WHERE is_archived = 0 AND id > ? ORDER BY id LIMIT 101`).all(cursor)
     : stmt('SELECT * FROM vocab WHERE id > ? ORDER BY id LIMIT 101').all(cursor);
   const page = rows.slice(0, 100);
   return json(res, 200, {
@@ -1859,27 +2130,41 @@ function sendSyncPage(res, table, cursor) {
   });
 }
 
+function sanitizeIntParam(raw, fallback, min, max) {
+  if (raw === undefined || raw === null || typeof raw === 'boolean') return fallback;
+  if (typeof raw === 'string' && raw.trim() === '') return fallback;
+  const parsed = Number(raw);
+  if (!Number.isFinite(parsed)) return fallback;
+  return Math.max(min, Math.min(max, Math.trunc(parsed)));
+}
+
 function queryArticles({ platform = '', submittedBy = '', q = '', includeArchived = false, updatedAfter = 0, limit = 50, offset = 0 }) {
+  const safeLimit = sanitizeIntParam(limit, 50, 1, 200);
+  const safeOffset = sanitizeIntParam(offset, 0, 0, 1_000_000_000);
   const where = [];
   const params = [];
   if (!includeArchived) where.push('is_archived = 0');
-  if (platform) { where.push('source_platform = ?'); params.push(String(platform).trim().toLowerCase()); }
-  if (submittedBy) { where.push('submitted_by = ?'); params.push(String(submittedBy).trim()); }
-  if (Number.isFinite(updatedAfter) && updatedAfter > 0) {
+  const trimmedPlatform = String(platform || '').trim().toLowerCase();
+  if (trimmedPlatform) { where.push('source_platform = ?'); params.push(trimmedPlatform); }
+  const trimmedSubmittedBy = String(submittedBy || '').trim();
+  if (trimmedSubmittedBy) { where.push('submitted_by = ?'); params.push(trimmedSubmittedBy); }
+  const parsedUpdatedAfter = Number(updatedAfter);
+  if (Number.isFinite(parsedUpdatedAfter) && parsedUpdatedAfter > 0) {
     where.push('updated_at > ?');
-    params.push(Math.floor(updatedAfter));
+    params.push(Math.floor(parsedUpdatedAfter));
   }
-  if (q) {
+  const trimmedQ = String(q || '').trim();
+  if (trimmedQ) {
     where.push('(title LIKE ? OR title_zh LIKE ? OR source_author LIKE ? OR summary LIKE ? OR tags_json LIKE ?)');
-    const pat = `%${String(q).trim()}%`;
+    const pat = `%${trimmedQ}%`;
     params.push(pat, pat, pat, pat, pat);
   }
   const whereSql = where.length ? `WHERE ${where.join(' AND ')}` : '';
   const rows = stmt(`
-    SELECT * FROM articles ${whereSql}
-    ORDER BY is_starred DESC, updated_at DESC
+    SELECT ${ARTICLE_SUMMARY_COLS} FROM articles ${whereSql}
+    ORDER BY is_starred DESC, updated_at DESC, id DESC
     LIMIT ? OFFSET ?
-  `).all(...params, limit, offset);
+  `).all(...params, safeLimit, safeOffset);
   const totalRow = stmt(`SELECT COUNT(*) AS cnt FROM articles ${whereSql}`).get(...params);
   return { total: Number(totalRow?.cnt || 0), articles: rows.map(formatArticleSummary) };
 }
@@ -1904,9 +2189,15 @@ function getEffectiveSpeechConfig() {
   return {
     groqEnabled: row ? Boolean(row.groq_enabled) : true,
     groqApiKey: dbGroqKey || envGroqKey,
+    groqDbConfigured: Boolean(dbGroqKey),
+    groqEnvConfigured: Boolean(envGroqKey),
+    groqKeySource: dbGroqKey ? 'db' : (envGroqKey ? 'env' : 'none'),
     groqModel: (row?.groq_model || DEFAULT_GROQ_MODEL).trim() || DEFAULT_GROQ_MODEL,
     deepgramEnabled: row ? Boolean(row.deepgram_enabled) : true,
     deepgramApiKey: dbDgKey || envDgKey,
+    deepgramDbConfigured: Boolean(dbDgKey),
+    deepgramEnvConfigured: Boolean(envDgKey),
+    deepgramKeySource: dbDgKey ? 'db' : (envDgKey ? 'env' : 'none'),
     defaultVoiceId: sanitizeVoiceId(row?.deepgram_voice_id || DEFAULT_DEEPGRAM_VOICE_ID),
     deepgramAsrModel: (row?.deepgram_asr_model || DEFAULT_DEEPGRAM_ASR_MODEL).trim() || DEFAULT_DEEPGRAM_ASR_MODEL,
     alignmentPriority: sanitizeAlignmentPriority(row?.alignment_priority),
@@ -1924,9 +2215,15 @@ function getPublicSpeechCapabilities() {
     ffprobe_available: bins.ffprobe,
     groq_enabled: cfg.groqEnabled,
     groq_configured: groqConfigured,
+    groq_db_configured: cfg.groqDbConfigured,
+    groq_env_configured: cfg.groqEnvConfigured,
+    groq_key_source: cfg.groqKeySource,
     groq_model: cfg.groqModel,
     deepgram_enabled: cfg.deepgramEnabled,
     deepgram_configured: deepgramConfigured,
+    deepgram_db_configured: cfg.deepgramDbConfigured,
+    deepgram_env_configured: cfg.deepgramEnvConfigured,
+    deepgram_key_source: cfg.deepgramKeySource,
     default_voice_id: cfg.defaultVoiceId,
     alignment_priority: cfg.alignmentPriority,
     asr_ready: (cfg.groqEnabled && groqConfigured) || (cfg.deepgramEnabled && deepgramConfigured),
@@ -1993,20 +2290,21 @@ function updateSpeechSettings(patch = {}) {
   return getPublicSpeechCapabilities();
 }
 
-async function streamRawMediaToFile(req, destPath, maxBytes = 120 * 1024 * 1024) {
+async function streamRawMediaToFile(req, destPath, maxBytes = 120 * 1024 * 1024, signal = undefined) {
   const declaredLen = req.headers['content-length'] !== undefined ? Number(req.headers['content-length']) : null;
   if (declaredLen !== null && (!Number.isFinite(declaredLen) || declaredLen > maxBytes)) {
-    req.resume();
-    throw httpError(413, `上传媒体超出 ${Math.round(maxBytes / (1024 * 1024))} MiB 上限`);
+    throw oversizedError(`上传媒体超出 ${Math.round(maxBytes / (1024 * 1024))} MiB 上限`);
   }
   let fd = openSync(destPath, 'wx', 0o600);
   let totalBytes = 0;
   try {
     for await (const chunk of req.iterator({ destroyOnReturn: false })) {
+      if (signal?.aborted) {
+        throw httpError(499, '上传已取消');
+      }
       totalBytes += chunk.length;
       if (totalBytes > maxBytes) {
-        req.resume();
-        throw httpError(413, `上传媒体超出 ${Math.round(maxBytes / (1024 * 1024))} MiB 上限`);
+        throw oversizedError(`上传媒体超出 ${Math.round(maxBytes / (1024 * 1024))} MiB 上限`);
       }
       writeSync(fd, chunk);
     }
@@ -2025,47 +2323,62 @@ async function streamRawMediaToFile(req, destPath, maxBytes = 120 * 1024 * 1024)
   }
 }
 
-async function acquireSourceMediaIntoDir({ workDir, mediaUrl, referer, userAgent, mediaBase64, rawStreamReq }) {
+async function acquireSourceMediaIntoDir({ workDir, mediaUrl, referer, userAgent, mediaBase64, rawStreamReq, signal }) {
   const sourcePath = join(workDir, 'input_media.bin');
   if (rawStreamReq) {
-    await streamRawMediaToFile(rawStreamReq, sourcePath);
+    await streamRawMediaToFile(rawStreamReq, sourcePath, 120 * 1024 * 1024, signal);
     return sourcePath;
   }
   const cleanB64 = String(mediaBase64 ?? '').trim().replace(/^data:[^;]+;base64,/i, '');
   if (cleanB64) {
     if (cleanB64.length > 34 * 1024 * 1024) {
-      throw httpError(413, 'media_base64 超过 25 MiB 体积上限');
+      throw oversizedError('media_base64 超过 25 MiB 体积上限');
     }
     const buf = Buffer.from(cleanB64, 'base64');
     if (buf.length < 32) {
       throw httpError(400, 'media_base64 解码后数据为空或过短');
+    }
+    if (buf.length > MAX_AUDIO_BYTES) {
+      throw oversizedError('media_base64 解码后超过 25 MiB 体积上限');
     }
     writeFileSync(sourcePath, buf, { mode: 0o600 });
     return sourcePath;
   }
   const cleanUrl = String(mediaUrl ?? '').trim();
   if (cleanUrl) {
+    const dlTimeoutMs = Number(process.env.READ_MEDIA_DOWNLOAD_TIMEOUT_MS) || 90_000;
     await downloadMediaSafely({
       mediaUrl: cleanUrl,
       destPath: sourcePath,
       referer,
       userAgent,
+      timeoutMs: Number.isFinite(dlTimeoutMs) && dlTimeoutMs > 0 ? dlTimeoutMs : 90_000,
       allowLoopback: process.env.READ_ALLOW_LOOPBACK_MEDIA === '1',
+      signal,
     });
     return sourcePath;
   }
   throw httpError(400, '请提供 media_url、staged_audio_id 或本地媒体文件');
 }
 
-function installHostedAudioAtomically(articleId, srcPath, ext) {
+function stageHostedAudioTempFile(articleId, srcPath, ext) {
   const safeExt = ext === '.mp3' ? '.mp3' : '.m4a';
+  resolveSafeAudioFilePath(articleId, safeExt);
   const stagePath = resolve(audioDir, `.tmp_${articleId}_${randomUUID()}`);
   if (dirname(stagePath) !== audioDir) {
     throw httpError(400, '非法音频暂存路径');
   }
   copyFileSync(srcPath, stagePath);
   chmodSync(stagePath, 0o600);
+  return {
+    stagePath,
+    ext: safeExt,
+    totalBytes: statSyncSafeSize(stagePath),
+  };
+}
 
+function commitStagedHostedAudioInTx(articleId, stagePath, ext) {
+  const safeExt = ext === '.mp3' ? '.mp3' : '.m4a';
   const finalPath = resolveSafeAudioFilePath(articleId, safeExt);
   const otherPath = resolveSafeAudioFilePath(articleId, safeExt === '.m4a' ? '.mp3' : '.m4a');
   renameSync(stagePath, finalPath);
@@ -2075,7 +2388,6 @@ function installHostedAudioAtomically(articleId, srcPath, ext) {
   } catch (err) {
     if (err?.code !== 'ENOENT') throw err;
   }
-  return statSyncSafeSize(finalPath);
 }
 
 function statSyncSafeSize(filePath) {
@@ -2086,70 +2398,99 @@ function statSyncSafeSize(filePath) {
   }
 }
 
-let activeTranscribeCount = 0;
+let preBodyHeavyInflight = 0;
+const inFlightHeavyJobs = new Set();
+const activeAudioUploadByArticle = new Set();
 
 function assertHeavyAudioCapacity() {
   sweepAudioJobs();
-  if (activeAudioJobByArticle.size + activeTranscribeCount >= MAX_CONCURRENT_AUDIO_JOBS) {
+  if (inFlightHeavyJobs.size + preBodyHeavyInflight >= MAX_CONCURRENT_AUDIO_JOBS) {
     throw httpError(429, `当前已有 ${MAX_CONCURRENT_AUDIO_JOBS} 个进行中的音轨抽轨或合成任务，请稍后重试`);
   }
+}
+
+function reserveHeavyBodySlot() {
+  assertHeavyAudioCapacity();
+  preBodyHeavyInflight += 1;
+  let released = false;
+  return () => {
+    if (!released) {
+      released = true;
+      preBodyHeavyInflight = Math.max(0, preBodyHeavyInflight - 1);
+    }
+  };
 }
 
 async function transcribeMediaOp({ mediaUrl, referer, userAgent, mediaBase64, rawStreamReq }) {
   assertHeavyAudioCapacity();
   const speechConfig = getEffectiveSpeechConfig();
-  const workDir = mkdtempSync(join(tmpdir(), 'anyread-transcribe-'));
-  activeTranscribeCount += 1;
-  try {
-    const sourcePath = await acquireSourceMediaIntoDir({
-      workDir,
-      mediaUrl,
-      referer,
-      userAgent,
-      mediaBase64,
-      rawStreamReq,
-    });
-    const extracted = await extractNormalizedAudioTrack({
-      inputPath: sourcePath,
-      outputDir: workDir,
-      baseName: 'extracted',
-    });
-    try { unlinkSync(sourcePath); } catch {}
+  const workDir = createAudioJobWorkDir('transcribe');
+  const abortController = new AbortController();
+  const { signal } = abortController;
+  const heavyEntry = { abortController, promise: null };
+  inFlightHeavyJobs.add(heavyEntry);
 
-    const asr = await transcribeAudioWords({
-      audioPath: extracted.audioPath,
-      mimeType: extracted.mimeType,
-      speechConfig,
-      endpoints: getSpeechEndpoints(),
-    });
-    const finalDur = extracted.durationSec ?? asr.durationSec ?? null;
-    const staged = stagedAudioStore.save({
-      audioPath: extracted.audioPath,
-      ext: extracted.ext,
-      mimeType: extracted.mimeType,
-      sizeBytes: extracted.sizeBytes,
-      durationSec: finalDur,
-      providerUsed: asr.providerUsed,
-      words: asr.words,
-      segments: asr.segments,
-      transcriptText: asr.transcriptText,
-    });
+  const runPromise = (async () => {
+    try {
+      const sourcePath = await acquireSourceMediaIntoDir({
+        workDir,
+        mediaUrl,
+        referer,
+        userAgent,
+        mediaBase64,
+        rawStreamReq,
+        signal,
+      });
+      const extracted = await extractNormalizedAudioTrack({
+        inputPath: sourcePath,
+        outputDir: workDir,
+        baseName: 'extracted',
+        signal,
+      });
+      try { unlinkSync(sourcePath); } catch {}
 
-    return {
-      staged_audio_id: staged.id,
-      expires_at: staged.expiresAt,
-      provider_used: asr.providerUsed,
-      did_fallback: asr.didFallback,
-      duration_sec: finalDur ? Math.max(1, Math.round(finalDur)) : null,
-      audio_bytes: extracted.sizeBytes,
-      word_count: asr.words.length,
-      transcript_text: asr.transcriptText,
-      segments: asr.segments,
-    };
-  } finally {
-    activeTranscribeCount = Math.max(0, activeTranscribeCount - 1);
-    rmSync(workDir, { recursive: true, force: true });
-  }
+      const asr = await transcribeAudioWords({
+        audioPath: extracted.audioPath,
+        mimeType: extracted.mimeType,
+        speechConfig,
+        endpoints: getSpeechEndpoints(),
+        signal,
+      });
+      const finalDur = extracted.durationSec ?? asr.durationSec ?? null;
+      const staged = stagedAudioStore.save({
+        audioPath: extracted.audioPath,
+        ext: extracted.ext,
+        mimeType: extracted.mimeType,
+        sizeBytes: extracted.sizeBytes,
+        durationSec: finalDur,
+        providerUsed: asr.providerUsed,
+        words: asr.words,
+        segments: asr.segments,
+        transcriptText: asr.transcriptText,
+      });
+
+      return {
+        staged_audio_id: staged.id,
+        expires_at: staged.expiresAt,
+        provider_used: asr.providerUsed,
+        did_fallback: asr.didFallback,
+        duration_sec: finalDur ? Math.max(1, Math.round(finalDur)) : null,
+        audio_bytes: extracted.sizeBytes,
+        word_count: asr.words.length,
+        transcript_text: asr.transcriptText,
+        segments: asr.segments,
+      };
+    } finally {
+      try {
+        rmSync(workDir, RM_WORKDIR_OPTS);
+      } finally {
+        inFlightHeavyJobs.delete(heavyEntry);
+      }
+    }
+  })();
+
+  heavyEntry.promise = runPromise;
+  return runPromise;
 }
 
 const AUDIO_JOB_TTL_MS = 30 * 60 * 1000;
@@ -2176,7 +2517,7 @@ function logAudioJob(event, fields = {}) {
 }
 
 function resolveAudioWaitMs(rawWaitSec, fallbackMs = DEFAULT_AUDIO_WAIT_MS) {
-  if (rawWaitSec === undefined || rawWaitSec === null || rawWaitSec === '') return fallbackMs;
+  if (rawWaitSec === undefined || rawWaitSec === null || rawWaitSec === '' || typeof rawWaitSec === 'boolean') return fallbackMs;
   const sec = Number(rawWaitSec);
   if (!Number.isFinite(sec)) return fallbackMs;
   return Math.max(0, Math.min(MAX_AUDIO_WAIT_MS, Math.round(sec * 1000)));
@@ -2282,6 +2623,7 @@ async function waitForAudioJob(job, waitMs) {
 function startTrackedAudioJob({ articleId, kind, voiceId = '', initialStage = 'queued', runner }) {
   assertHeavyAudioCapacity();
   const now = Date.now();
+  const abortController = new AbortController();
   const job = {
     id: `ajob_${randomBytes(10).toString('hex')}`,
     articleId,
@@ -2297,6 +2639,8 @@ function startTrackedAudioJob({ articleId, kind, voiceId = '', initialStage = 'q
     result: null,
     error: null,
     promise: null,
+    abortController,
+    signal: abortController.signal,
   };
 
   const updateProgress = patch => {
@@ -2308,6 +2652,8 @@ function startTrackedAudioJob({ articleId, kind, voiceId = '', initialStage = 'q
     job.updatedAt = Date.now();
   };
 
+  const heavyEntry = { abortController, promise: null };
+  inFlightHeavyJobs.add(heavyEntry);
   audioJobsById.set(job.id, job);
   activeAudioJobByArticle.set(articleId, job);
   latestAudioJobByArticle.set(articleId, job);
@@ -2333,6 +2679,7 @@ function startTrackedAudioJob({ articleId, kind, voiceId = '', initialStage = 'q
         elapsed_ms: job.finishedAt - job.createdAt,
       });
     } catch (err) {
+      const failedStage = job.stage;
       job.status = 'failed';
       job.stage = 'failed';
       job.error = {
@@ -2346,17 +2693,19 @@ function startTrackedAudioJob({ articleId, kind, voiceId = '', initialStage = 'q
         job_id: job.id,
         article_id: articleId,
         kind,
-        stage: job.stage,
+        stage: failedStage,
         status: job.error.status,
         code: job.error.code,
         elapsed_ms: job.finishedAt - job.createdAt,
       });
     } finally {
+      inFlightHeavyJobs.delete(heavyEntry);
       if (activeAudioJobByArticle.get(articleId)?.id === job.id) {
         activeAudioJobByArticle.delete(articleId);
       }
     }
   })();
+  heavyEntry.promise = job.promise;
 
   return job;
 }
@@ -2404,7 +2753,7 @@ async function getAudioJobOp({ jobId, articleId, waitSec } = {}) {
 
   // Fallback across server restarts / TTL expiry: inspect SQLite & disk for the target article
   if (cleanArticleId) {
-    const row = stmt('SELECT * FROM articles WHERE id = ?').get(cleanArticleId);
+    const row = stmt(`SELECT ${ARTICLE_SUMMARY_COLS} FROM articles WHERE id = ?`).get(cleanArticleId);
     if (!row) throw httpError(404, '文章不存在');
     const existingDisk = findHostedAudioOnDisk(cleanArticleId);
     if (existingDisk && (row.audio_source === 'original' || row.audio_source === 'deepgram_tts')) {
@@ -2450,45 +2799,48 @@ async function attachArticleAudioOp({
   rawStreamReq,
 }) {
   if (!SAFE_ARTICLE_ID_RE.test(articleId)) {
-    if (rawStreamReq) rawStreamReq.resume();
     throw httpError(400, '非法 article_id');
+  }
+  if (activeAudioUploadByArticle.has(articleId)) {
+    throw httpError(409, '该文章正在接收音轨上传，请稍后重试');
   }
   const row = stmt('SELECT * FROM articles WHERE id = ?').get(articleId);
   if (!row) {
-    if (rawStreamReq) rawStreamReq.resume();
     throw httpError(404, '文章不存在');
   }
 
   sweepAudioJobs();
   const activeJob = activeAudioJobByArticle.get(articleId);
   if (activeJob) {
-    if (rawStreamReq) rawStreamReq.resume();
     if (activeJob.kind !== 'extract') {
       throw httpError(
         409,
         `该文章已有进行中的音轨合成任务（job_id=${activeJob.id}），请先调用 anyread_get_audio_job 等待其完成后再操作`,
       );
     }
+    if (rawStreamReq) rawStreamReq.resume();
     logAudioJob('dedup_attach', { job_id: activeJob.id, article_id: articleId, kind: 'extract' });
     await waitForAudioJob(activeJob, resolveAudioWaitMs(waitSec));
     return finalizeOrReturnAudioJob(activeJob, { deduplicated: true, throwOnFailure: true });
   }
 
-  if (!force && row.audio_source === 'original' && findHostedAudioOnDisk(articleId)) {
+  const existingDisk = findHostedAudioOnDisk(articleId);
+  if (!force && row.audio_source === 'original' && existingDisk) {
     if (rawStreamReq) rawStreamReq.resume();
-    const anns = stmt('SELECT * FROM annotations WHERE article_id = ? ORDER BY updated_at DESC').all(articleId);
     return {
       status: 'completed',
       action: 'already_exists',
+      article_id: articleId,
       audio_source: 'original',
       duration_sec: row.duration_sec,
-      article: formatArticleDetail(row, anns),
+      audio_bytes: existingDisk.size,
+      sentence_count: Number(row.sentence_count || 0),
+      article: formatArticleSummary(row),
     };
   }
 
   const paragraphs = parseJsonSafe(row.paragraphs_json, []);
   if (!paragraphs.length) {
-    if (rawStreamReq) rawStreamReq.resume();
     throw httpError(400, '该文章无有效段落，无法执行句子时间轴对齐');
   }
 
@@ -2501,28 +2853,41 @@ async function attachArticleAudioOp({
       asrWords: staged.meta.words,
       audioDurationSec: staged.meta.durationSec,
     });
-    const audioBytes = installHostedAudioAtomically(articleId, staged.audioPath, staged.meta.ext);
+    const stagedTmp = stageHostedAudioTempFile(articleId, staged.audioPath, staged.meta.ext);
+
+    let updated;
+    try {
+      updated = withImmediateTx(db, () => {
+        verifyAudioJobInput(row);
+        const now = Date.now();
+        const canonicalPath = `/v1/articles/${articleId}/audio`;
+        const upd = stmt(`
+          UPDATE articles SET
+            audio_revision = audio_revision + 1, audio_url = ?, audio_source = 'original', duration_sec = ?, paragraphs_json = ?, updated_at = ?
+          WHERE id = ?
+        `).run(canonicalPath, alignment.durationSec, JSON.stringify(alignment.paragraphs), now, articleId);
+        if (upd.changes === 0) {
+          throw httpError(404, '文章已被删除，已中止音轨写入');
+        }
+        commitStagedHostedAudioInTx(articleId, stagedTmp.stagePath, stagedTmp.ext);
+        return stmt(`SELECT ${ARTICLE_SUMMARY_COLS} FROM articles WHERE id = ?`).get(articleId);
+      });
+    } finally {
+      try { unlinkSync(stagedTmp.stagePath); } catch {}
+    }
     staged.cleanup();
 
-    const now = Date.now();
-    const canonicalPath = `/v1/articles/${articleId}/audio`;
-    stmt(`
-      UPDATE articles SET
-        audio_revision = audio_revision + 1, audio_url = ?, audio_source = 'original', duration_sec = ?, paragraphs_json = ?, updated_at = ?
-      WHERE id = ?
-    `).run(canonicalPath, alignment.durationSec, JSON.stringify(alignment.paragraphs), now, articleId);
-
-    const updated = stmt('SELECT * FROM articles WHERE id = ?').get(articleId);
     return {
       status: 'completed',
       action: 'attached_from_staged',
+      article_id: articleId,
       audio_source: 'original',
       provider_used: staged.meta.providerUsed,
       matched_words: alignment.matchedWords,
       total_words: alignment.totalArticleWords,
       matched_ratio: alignment.matchedRatio,
       duration_sec: alignment.durationSec,
-      audio_bytes: audioBytes,
+      audio_bytes: stagedTmp.totalBytes,
       sentence_count: alignment.timestamps.length,
       article: formatArticleSummary(updated),
     };
@@ -2532,7 +2897,6 @@ async function attachArticleAudioOp({
   const canGroq = speechConfig?.groqEnabled !== false && Boolean(String(speechConfig?.groqApiKey ?? '').trim());
   const canDeepgram = speechConfig?.deepgramEnabled !== false && Boolean(String(speechConfig?.deepgramApiKey ?? '').trim());
   if (!canGroq && !canDeepgram) {
-    if (rawStreamReq) rawStreamReq.resume();
     const consoleHint = configuredPublicOrigin ? `${configuredPublicOrigin}/console` : '服务端网页控制台 (/console)';
     throw httpError(
       400,
@@ -2546,14 +2910,9 @@ async function attachArticleAudioOp({
     throw httpError(400, '请提供 media_url、staged_audio_id 或本地媒体文件');
   }
 
-  try {
-    assertHeavyAudioCapacity();
-  } catch (err) {
-    if (rawStreamReq) rawStreamReq.resume();
-    throw err;
-  }
+  assertHeavyAudioCapacity();
 
-  const workDir = mkdtempSync(join(tmpdir(), 'anyread-attach-'));
+  const workDir = createAudioJobWorkDir('attach');
   // Register the job before awaiting the upload. Keep the initiating HTTP request
   // open until its body has been consumed, even when wait_sec is zero.
   let finishUpload;
@@ -2565,70 +2924,92 @@ async function attachArticleAudioOp({
       articleId,
       kind: 'extract',
       initialStage: 'downloading',
-      runner: async updateProgress => {
-      try {
-        const sourcePath = await acquireSourceMediaIntoDir({
-          workDir,
-          mediaUrl,
-          referer,
-          userAgent,
-          mediaBase64,
-          rawStreamReq,
-        }).finally(() => finishUpload?.());
-        updateProgress({ stage: 'extracting' });
-        const extracted = await extractNormalizedAudioTrack({
-          inputPath: sourcePath,
-          outputDir: workDir,
-          baseName: 'extracted',
-        });
-        try { unlinkSync(sourcePath); } catch {}
+      runner: async (updateProgress, trackedJob) => {
+        try {
+          const sourcePath = await acquireSourceMediaIntoDir({
+            workDir,
+            mediaUrl,
+            referer,
+            userAgent,
+            mediaBase64,
+            rawStreamReq,
+            signal: trackedJob.signal,
+          }).finally(() => finishUpload?.());
+          updateProgress({ stage: 'extracting' });
+          const extracted = await extractNormalizedAudioTrack({
+            inputPath: sourcePath,
+            outputDir: workDir,
+            baseName: 'extracted',
+            signal: trackedJob.signal,
+          });
+          try { unlinkSync(sourcePath); } catch {}
 
-        updateProgress({ stage: 'aligning' });
-        const asr = await transcribeAudioWords({
-          audioPath: extracted.audioPath,
-          mimeType: extracted.mimeType,
-          speechConfig,
-          endpoints: getSpeechEndpoints(),
-        });
-        const alignment = alignTranscript({
-          paragraphs,
-          asrWords: asr.words,
-          audioDurationSec: extracted.durationSec ?? asr.durationSec,
-        });
+          updateProgress({ stage: 'aligning' });
+          const asr = await transcribeAudioWords({
+            audioPath: extracted.audioPath,
+            mimeType: extracted.mimeType,
+            speechConfig,
+            endpoints: getSpeechEndpoints(),
+            signal: trackedJob.signal,
+          });
+          if (trackedJob.signal.aborted) {
+            throw httpError(499, '原声抽轨任务已取消');
+          }
+          const alignment = alignTranscript({
+            paragraphs,
+            asrWords: asr.words,
+            audioDurationSec: extracted.durationSec ?? asr.durationSec,
+          });
 
-        updateProgress({ stage: 'saving' });
-        verifyAudioJobInput(row);
-        const audioBytes = installHostedAudioAtomically(articleId, extracted.audioPath, extracted.ext);
+          updateProgress({ stage: 'saving' });
+          if (trackedJob.signal.aborted) {
+            throw httpError(499, '原声抽轨任务已取消');
+          }
+          verifyAudioJobInput(row);
+          const stagedTmp = stageHostedAudioTempFile(articleId, extracted.audioPath, extracted.ext);
 
-        const now = Date.now();
-        const canonicalPath = `/v1/articles/${articleId}/audio`;
-        stmt(`
-          UPDATE articles SET
-            audio_revision = audio_revision + 1, audio_url = ?, audio_source = 'original', duration_sec = ?, paragraphs_json = ?, updated_at = ?
-          WHERE id = ?
-        `).run(canonicalPath, alignment.durationSec, JSON.stringify(alignment.paragraphs), now, articleId);
+          let updated;
+          try {
+            updated = withImmediateTx(db, () => {
+              verifyAudioJobInput(row);
+              const now = Date.now();
+              const canonicalPath = `/v1/articles/${articleId}/audio`;
+              const upd = stmt(`
+                UPDATE articles SET
+                  audio_revision = audio_revision + 1, audio_url = ?, audio_source = 'original', duration_sec = ?, paragraphs_json = ?, updated_at = ?
+                WHERE id = ?
+              `).run(canonicalPath, alignment.durationSec, JSON.stringify(alignment.paragraphs), now, articleId);
+              if (upd.changes === 0) {
+                throw httpError(404, '文章已被删除，已中止音轨写入');
+              }
+              commitStagedHostedAudioInTx(articleId, stagedTmp.stagePath, stagedTmp.ext);
+              return stmt(`SELECT ${ARTICLE_SUMMARY_COLS} FROM articles WHERE id = ?`).get(articleId);
+            });
+          } finally {
+            try { unlinkSync(stagedTmp.stagePath); } catch {}
+          }
 
-        const updated = stmt('SELECT * FROM articles WHERE id = ?').get(articleId);
-        return {
-          action: 'extracted_and_aligned',
-          audio_source: 'original',
-          provider_used: asr.providerUsed,
-          did_fallback: asr.didFallback,
-          matched_words: alignment.matchedWords,
-          total_words: alignment.totalArticleWords,
-          matched_ratio: alignment.matchedRatio,
-          duration_sec: alignment.durationSec,
-          audio_bytes: audioBytes,
-          sentence_count: alignment.timestamps.length,
-          article: formatArticleSummary(updated),
-        };
-      } finally {
-        rmSync(workDir, { recursive: true, force: true });
-      }
-    },
+          return {
+            action: 'extracted_and_aligned',
+            article_id: articleId,
+            audio_source: 'original',
+            provider_used: asr.providerUsed,
+            did_fallback: asr.didFallback,
+            matched_words: alignment.matchedWords,
+            total_words: alignment.totalArticleWords,
+            matched_ratio: alignment.matchedRatio,
+            duration_sec: alignment.durationSec,
+            audio_bytes: stagedTmp.totalBytes,
+            sentence_count: alignment.timestamps.length,
+            article: formatArticleSummary(updated),
+          };
+        } finally {
+          rmSync(workDir, RM_WORKDIR_OPTS);
+        }
+      },
     });
   } catch (err) {
-    rmSync(workDir, { recursive: true, force: true });
+    rmSync(workDir, RM_WORKDIR_OPTS);
     throw err;
   }
 
@@ -2640,6 +3021,9 @@ async function attachArticleAudioOp({
 async function synthesizeArticleAudioOp({ articleId, voiceId, force = false, waitSec }) {
   if (!SAFE_ARTICLE_ID_RE.test(articleId)) {
     throw httpError(400, '非法 article_id');
+  }
+  if (activeAudioUploadByArticle.has(articleId)) {
+    throw httpError(409, '该文章正在接收音轨上传，请稍后重试');
   }
   const row = stmt('SELECT * FROM articles WHERE id = ?').get(articleId);
   if (!row) {
@@ -2670,9 +3054,11 @@ async function synthesizeArticleAudioOp({ articleId, voiceId, force = false, wai
       return {
         status: 'completed',
         action: 'already_exists',
+        article_id: articleId,
         audio_source: 'deepgram_tts',
         duration_sec: row.duration_sec,
         audio_bytes: existingDisk.size,
+        sentence_count: Number(row.sentence_count || 0),
         article: formatArticleSummary(row),
       };
     }
@@ -2699,8 +3085,8 @@ async function synthesizeArticleAudioOp({ articleId, voiceId, force = false, wai
     kind: 'synthesize',
     voiceId: resolvedVoice,
     initialStage: 'tts',
-    runner: async updateProgress => {
-      const workDir = mkdtempSync(join(tmpdir(), 'anyread-tts-'));
+    runner: async (updateProgress, trackedJob) => {
+      const workDir = createAudioJobWorkDir('tts');
       try {
         const synth = await synthesizeAuraAudio({
           paragraphs,
@@ -2709,35 +3095,52 @@ async function synthesizeArticleAudioOp({ articleId, voiceId, force = false, wai
           workDir,
           endpoints: getSpeechEndpoints(),
           onProgress: updateProgress,
+          signal: trackedJob.signal,
         });
 
         updateProgress({ stage: 'saving' });
+        if (trackedJob.signal.aborted) {
+          throw httpError(499, '拟真音轨合成任务已取消');
+        }
         verifyAudioJobInput(row);
-        const audioBytes = installHostedAudioAtomically(articleId, synth.audioPath, synth.ext);
+        const stagedTmp = stageHostedAudioTempFile(articleId, synth.audioPath, synth.ext);
 
-        const now = Date.now();
-        const canonicalPath = `/v1/articles/${articleId}/audio`;
-        stmt(`
-          UPDATE articles SET
-            audio_revision = audio_revision + 1, audio_url = ?, audio_source = 'deepgram_tts', duration_sec = ?, paragraphs_json = ?, updated_at = ?
-          WHERE id = ?
-        `).run(canonicalPath, synth.alignment.durationSec, JSON.stringify(synth.alignment.paragraphs), now, articleId);
+        let updated;
+        try {
+          updated = withImmediateTx(db, () => {
+            verifyAudioJobInput(row);
+            const now = Date.now();
+            const canonicalPath = `/v1/articles/${articleId}/audio`;
+            const upd = stmt(`
+              UPDATE articles SET
+                audio_revision = audio_revision + 1, audio_url = ?, audio_source = 'deepgram_tts', duration_sec = ?, paragraphs_json = ?, updated_at = ?
+              WHERE id = ?
+            `).run(canonicalPath, synth.alignment.durationSec, JSON.stringify(synth.alignment.paragraphs), now, articleId);
+            if (upd.changes === 0) {
+              throw httpError(404, '文章已被删除，已中止音轨写入');
+            }
+            commitStagedHostedAudioInTx(articleId, stagedTmp.stagePath, synth.ext);
+            return stmt(`SELECT ${ARTICLE_SUMMARY_COLS} FROM articles WHERE id = ?`).get(articleId);
+          });
+        } finally {
+          try { unlinkSync(stagedTmp.stagePath); } catch {}
+        }
 
-        const updated = stmt('SELECT * FROM articles WHERE id = ?').get(articleId);
         return {
           action: 'synthesized',
+          article_id: articleId,
           audio_source: 'deepgram_tts',
           voice_id: synth.voiceId,
           chunk_count: synth.chunkCount,
           alignment_engine: synth.alignmentEngine,
           matched_ratio: synth.alignment.matchedRatio,
           duration_sec: synth.alignment.durationSec,
-          audio_bytes: audioBytes,
+          audio_bytes: stagedTmp.totalBytes,
           sentence_count: synth.alignment.timestamps.length,
           article: formatArticleSummary(updated),
         };
       } finally {
-        rmSync(workDir, { recursive: true, force: true });
+        rmSync(workDir, RM_WORKDIR_OPTS);
       }
     },
   });
@@ -3002,19 +3405,165 @@ function verifyRegisteredOAuthClient(cid, authInfo) {
 }
 
 // --- OAuth Discovery, DCR, Consent, Token, Remote MCP & Web Console Handlers ---
-function normalizeDedicatedPath(rawPath) {
-  if (rawPath === '/read' || rawPath === '/read/') return '/console';
-  if (rawPath === '/read/mcp') return '/mcp';
-  if (rawPath.startsWith('/read/oauth/')) return rawPath.slice('/read'.length);
-  if (rawPath === '/read/console' || rawPath.startsWith('/read/console/')) return rawPath.slice('/read'.length);
-  return rawPath;
+const consoleKeyFlashBySession = new Map();
+const CONSOLE_KEY_FLASH_TTL_MS = 60_000;
+
+function setConsoleKeyFlash(sessionId, token, label) {
+  const now = Date.now();
+  for (const [k, v] of consoleKeyFlashBySession.entries()) {
+    if (v.expiresAt <= now) consoleKeyFlashBySession.delete(k);
+  }
+  consoleKeyFlashBySession.set(sessionId, {
+    token,
+    label,
+    expiresAt: now + CONSOLE_KEY_FLASH_TTL_MS,
+  });
+}
+
+function consumeConsoleKeyFlash(sessionId) {
+  const item = consoleKeyFlashBySession.get(sessionId);
+  if (!item) return null;
+  consoleKeyFlashBySession.delete(sessionId);
+  if (item.expiresAt <= Date.now()) return null;
+  return item;
+}
+
+function resolveMountAndPath(rawPath) {
+  if (rawPath === '/read' || rawPath === '/read/') return { mountPrefix: '/read', path: '/' };
+  if (rawPath === '/read/mcp') return { mountPrefix: '/read', path: '/mcp' };
+  if (
+    rawPath === '/.well-known/oauth-protected-resource/read/mcp'
+    || rawPath === '/read/.well-known/oauth-protected-resource'
+    || rawPath === '/read/.well-known/oauth-protected-resource/mcp'
+  ) {
+    return { mountPrefix: '/read', path: '/.well-known/oauth-protected-resource/read/mcp' };
+  }
+  if (
+    rawPath === '/.well-known/oauth-authorization-server/read/oauth'
+    || rawPath === '/read/.well-known/oauth-authorization-server'
+    || rawPath === '/read/.well-known/openid-configuration'
+    || rawPath === '/read/oauth/.well-known/oauth-authorization-server'
+    || rawPath === '/read/oauth/.well-known/openid-configuration'
+  ) {
+    return { mountPrefix: '/read', path: '/.well-known/oauth-authorization-server/read/oauth' };
+  }
+  if (rawPath.startsWith('/read/oauth/')) return { mountPrefix: '/read', path: rawPath.slice('/read'.length) };
+  if (rawPath === '/read/console' || rawPath.startsWith('/read/console/')) {
+    return { mountPrefix: '/read', path: rawPath.slice('/read'.length) };
+  }
+  return { mountPrefix: '', path: rawPath };
+}
+
+function revokeTokenGrantById(targetId, now = Date.now()) {
+  const cleanId = String(targetId || '').trim();
+  if (!cleanId) return { accessRevoked: 0, refreshRevoked: 0 };
+  return withImmediateTx(db, () => {
+    let accessRevoked = stmt('UPDATE access_tokens SET revoked_at = ? WHERE id = ? AND revoked_at IS NULL').run(now, cleanId).changes;
+    const linked = stmt(
+      'SELECT access_token_id FROM oauth_refresh_tokens WHERE (id = ? OR access_token_id = ?) AND access_token_id IS NOT NULL',
+    ).all(cleanId, cleanId);
+    const refreshRevoked = stmt(
+      'UPDATE oauth_refresh_tokens SET revoked_at = ? WHERE (access_token_id = ? OR id = ?) AND revoked_at IS NULL',
+    ).run(now, cleanId, cleanId).changes;
+    for (const row of linked) {
+      if (row.access_token_id && row.access_token_id !== cleanId) {
+        accessRevoked += stmt('UPDATE access_tokens SET revoked_at = ? WHERE id = ? AND revoked_at IS NULL').run(now, row.access_token_id).changes;
+      }
+    }
+    return { accessRevoked, refreshRevoked };
+  });
+}
+
+function listActiveConsolePrincipals(now = Date.now()) {
+  const rows = stmt(`
+    SELECT
+      at.id,
+      at.label,
+      at.scopes,
+      at.default_submitted_by,
+      at.kind,
+      at.created_at,
+      at.last_used_at,
+      at.expires_at,
+      (
+        SELECT rt.id
+        FROM oauth_refresh_tokens rt
+        WHERE rt.access_token_id = at.id
+          AND rt.revoked_at IS NULL
+          AND rt.expires_at > ?
+        ORDER BY rt.expires_at DESC
+        LIMIT 1
+      ) AS refresh_token_id,
+      (
+        SELECT rt.scopes_json
+        FROM oauth_refresh_tokens rt
+        WHERE rt.access_token_id = at.id
+          AND rt.revoked_at IS NULL
+          AND rt.expires_at > ?
+        ORDER BY rt.expires_at DESC
+        LIMIT 1
+      ) AS refresh_scopes_json,
+      0 AS is_orphan_refresh
+    FROM access_tokens at
+    WHERE at.revoked_at IS NULL
+      AND (
+        at.expires_at IS NULL
+        OR at.expires_at > ?
+        OR EXISTS (
+          SELECT 1
+          FROM oauth_refresh_tokens rt
+          WHERE rt.access_token_id = at.id
+            AND rt.revoked_at IS NULL
+            AND rt.expires_at > ?
+        )
+      )
+  `).all(now, now, now, now);
+
+  const orphanRefreshRows = stmt(`
+    SELECT
+      rt.id,
+      rt.label,
+      rt.scopes_json AS scopes,
+      rt.default_submitted_by,
+      'oauth_agent' AS kind,
+      rt.created_at,
+      at.last_used_at AS last_used_at,
+      at.expires_at AS expires_at,
+      rt.id AS refresh_token_id,
+      rt.scopes_json AS refresh_scopes_json,
+      1 AS is_orphan_refresh
+    FROM oauth_refresh_tokens rt
+    LEFT JOIN access_tokens at ON at.id = rt.access_token_id
+    WHERE rt.revoked_at IS NULL
+      AND rt.expires_at > ?
+      AND (at.id IS NULL OR at.revoked_at IS NOT NULL)
+  `).all(now);
+
+  const combined = [...rows, ...orphanRefreshRows].map(t => {
+    const baseScopes = parseJsonSafe(t.scopes, []);
+    const rtScopes = t.refresh_scopes_json ? parseJsonSafe(t.refresh_scopes_json, []) : [];
+    const mergedScopes = [...new Set([
+      ...(Array.isArray(baseScopes) ? baseScopes : []),
+      ...(Array.isArray(rtScopes) ? rtScopes : []),
+    ])];
+    return {
+      ...t,
+      scopes: mergedScopes,
+      access_expired: t.is_orphan_refresh ? true : Boolean(!t.expires_at ? false : t.expires_at <= now),
+      refresh_active: Boolean(t.refresh_token_id),
+    };
+  });
+  combined.sort((a, b) => Number(b.last_used_at || b.created_at || 0) - Number(a.last_used_at || a.created_at || 0));
+  return combined;
 }
 
 async function handleOAuthAndMcp(req, res, url, rawPath, method) {
-  const path = normalizeDedicatedPath(rawPath);
+  const { mountPrefix, path } = resolveMountAndPath(rawPath);
   const origin = publicOriginFor(req);
-  const mcpUrl = `${origin}/mcp`;
-  const prmUrl = `${origin}/.well-known/oauth-protected-resource/mcp`;
+  const mcpUrl = `${origin}${mountPrefix}/mcp`;
+  const prmUrl = `${origin}/.well-known/oauth-protected-resource${mountPrefix}/mcp`;
+  const consoleBase = `${mountPrefix}/console`;
+  const oauthAuthorizePath = `${mountPrefix}/oauth/authorize`;
 
   // CORS preflight for well-known, oauth token/register/revoke, and /mcp
   if (method === 'OPTIONS' && (path.startsWith('/.well-known/') || path === '/mcp' || path.startsWith('/oauth/'))) {
@@ -3032,7 +3581,7 @@ async function handleOAuthAndMcp(req, res, url, rawPath, method) {
   ) {
     json(res, 200, {
       resource: mcpUrl,
-      authorization_servers: [origin],
+      authorization_servers: [mountPrefix === '/read' ? `${origin}/read/oauth` : origin],
       scopes_supported: ['read', 'ingest'],
       bearer_methods_supported: ['header'],
       resource_name: 'Any Read MCP',
@@ -3048,19 +3597,21 @@ async function handleOAuthAndMcp(req, res, url, rawPath, method) {
       path === '/.well-known/oauth-authorization-server/read/oauth' ||
       path === '/.well-known/openid-configuration')
   ) {
+    const asPrefix = mountPrefix;
+    const asIssuer = path === '/.well-known/oauth-authorization-server/read/oauth' ? `${origin}/read/oauth` : origin;
     json(res, 200, {
-      issuer: origin,
-      authorization_endpoint: `${origin}/oauth/authorize`,
-      token_endpoint: `${origin}/oauth/token`,
-      registration_endpoint: `${origin}/oauth/register`,
-      revocation_endpoint: `${origin}/oauth/revoke`,
+      issuer: asIssuer,
+      authorization_endpoint: `${origin}${asPrefix}/oauth/authorize`,
+      token_endpoint: `${origin}${asPrefix}/oauth/token`,
+      registration_endpoint: `${origin}${asPrefix}/oauth/register`,
+      revocation_endpoint: `${origin}${asPrefix}/oauth/revoke`,
       response_types_supported: ['code'],
       response_modes_supported: ['query'],
       grant_types_supported: ['authorization_code', 'refresh_token'],
       token_endpoint_auth_methods_supported: ['none', 'client_secret_post', 'client_secret_basic'],
       code_challenge_methods_supported: ['S256'],
       scopes_supported: ['read', 'ingest'],
-      service_documentation: `${origin}/console`,
+      service_documentation: `${origin}${asPrefix}/console`,
     }, corsHeaders());
     return true;
   }
@@ -3145,12 +3696,12 @@ async function handleOAuthAndMcp(req, res, url, rawPath, method) {
 
     const client = clientId ? stmt('SELECT * FROM oauth_clients WHERE client_id = ?').get(clientId) : null;
     if (!client) {
-      html(res, 400, renderErrorPage({ title: '未知的 Agent 客户端', message: 'client_id 未注册，请返回客户端重试。' }));
+      html(res, 400, renderErrorPage({ title: '未知的 Agent 客户端', message: 'client_id 未注册，请返回客户端重试。', mountPrefix }));
       return true;
     }
     const registeredUris = parseJsonSafe(client.redirect_uris_json, []);
     if (!redirectUri || !redirectUriMatches(registeredUris, redirectUri)) {
-      html(res, 400, renderErrorPage({ title: '回调地址不匹配', message: 'redirect_uri 与客户端注册信息不符，已拒绝授权。' }));
+      html(res, 400, renderErrorPage({ title: '回调地址不匹配', message: 'redirect_uri 与客户端注册信息不符，已拒绝授权。', mountPrefix }));
       return true;
     }
     if (responseType !== 'code') {
@@ -3198,7 +3749,7 @@ async function handleOAuthAndMcp(req, res, url, rawPath, method) {
       resource: normalizedResource,
     };
     if (method === 'POST' && !verifyOAuthAuthRequestSig(params.auth_req_sig, sigFields)) {
-      html(res, 403, renderErrorPage({ title: '授权请求校验失败', message: '授权上下文签名无效或已被篡改，请返回客户端重新发起授权。' }));
+      html(res, 403, renderErrorPage({ title: '授权请求校验失败', message: '授权上下文签名无效或已被篡改，请返回客户端重新发起授权。', mountPrefix }));
       return true;
     }
     const authReqSig = signOAuthAuthRequest(sigFields);
@@ -3224,7 +3775,7 @@ async function handleOAuthAndMcp(req, res, url, rawPath, method) {
     let session = getWebSession(req);
     let setCookieHeader = null;
 
-    // Handle inline setup/login submission on /read/oauth/authorize
+    // Handle inline setup/login submission on /oauth/authorize or /read/oauth/authorize
     if (method === 'POST' && (params.auth_action === 'login' || params.auth_action === 'setup')) {
       const needSetupToken = isSetupTokenRequiredFor(req);
       const ownerReady = isOwnerInitialized();
@@ -3232,7 +3783,7 @@ async function handleOAuthAndMcp(req, res, url, rawPath, method) {
         html(res, 403, renderAuthPage({
           initialized: ownerReady,
           setupTokenRequired: needSetupToken,
-          actionPath: '/oauth/authorize',
+          actionPath: oauthAuthorizePath,
           hiddenFields: oauthHidden,
           csrfToken: mintAnonCsrf(),
           error: '页面已过期，请重新提交。',
@@ -3248,9 +3799,9 @@ async function handleOAuthAndMcp(req, res, url, rawPath, method) {
           if (password !== String(params.password_confirm || '')) {
             throw httpError(400, '两次输入的密码不一致');
           }
-          user = registerOwnerUser(username, password, params.setup_token, clientIp(req), needSetupToken);
+          user = await registerOwnerUser(username, password, params.setup_token, clientIp(req), needSetupToken);
         } else {
-          user = authenticateOwnerUser(username, password, clientIp(req));
+          user = await authenticateOwnerUser(username, password, clientIp(req));
         }
         const created = createWebSession(user.id);
         session = { id: created.id, userId: user.id, username: user.username, csrfToken: created.csrfToken };
@@ -3260,7 +3811,7 @@ async function handleOAuthAndMcp(req, res, url, rawPath, method) {
         html(res, e?.status || 400, renderAuthPage({
           initialized: nowInit,
           setupTokenRequired: isSetupTokenRequiredFor(req),
-          actionPath: '/oauth/authorize',
+          actionPath: oauthAuthorizePath,
           hiddenFields: oauthHidden,
           csrfToken: mintAnonCsrf(),
           error: e?.message || '认证失败',
@@ -3276,7 +3827,7 @@ async function handleOAuthAndMcp(req, res, url, rawPath, method) {
       html(res, 200, renderAuthPage({
         initialized: ownerReady,
         setupTokenRequired: isSetupTokenRequiredFor(req),
-        actionPath: '/oauth/authorize',
+        actionPath: oauthAuthorizePath,
         hiddenFields: oauthHidden,
         csrfToken: mintAnonCsrf(),
         subtitle: `授权「${client.client_name}」接入 Any Read 前请先验证身份。`,
@@ -3289,7 +3840,7 @@ async function handleOAuthAndMcp(req, res, url, rawPath, method) {
       const a = Buffer.from(String(params.csrf_token || ''));
       const b = Buffer.from(session.csrfToken);
       if (a.length !== b.length || !timingSafeEqual(a, b)) {
-        html(res, 403, renderErrorPage({ title: '安全校验失败', message: 'CSRF 校验未通过，请刷新后重试。' }));
+        html(res, 403, renderErrorPage({ title: '安全校验失败', message: 'CSRF 校验未通过，请刷新后重试。', mountPrefix }));
         return true;
       }
       if (params.decision === 'deny') {
@@ -3308,27 +3859,31 @@ async function handleOAuthAndMcp(req, res, url, rawPath, method) {
             hiddenFields: oauthHidden,
             csrfToken: session.csrfToken,
             error: '请至少勾选一项要授予的权限，或点击「拒绝」取消授权。',
+            mountPrefix,
+            actionPath: oauthAuthorizePath,
           }));
           return true;
         }
-        html(res, 400, renderErrorPage({ title: '授权范围非法', message: '批准的权限超出了客户端申请的范围，已拒绝授权。' }));
+        html(res, 400, renderErrorPage({ title: '授权范围非法', message: '批准的权限超出了客户端申请的范围，已拒绝授权。', mountPrefix }));
         return true;
       }
       const grantedScopes = approvedCheck.scopes;
       const submittedBy = String(params.submitted_by || '').trim().slice(0, 40) || deriveSubmittedBy(client.client_name);
       const rawCode = randomToken('ar_code_', 24);
       const now = Date.now();
-      stmt('DELETE FROM oauth_codes WHERE expires_at < ?').run(now);
-      stmt(`
-        INSERT INTO oauth_codes (
-          code_hash, client_id, user_id, redirect_uri, code_challenge, code_challenge_method,
-          scopes_json, default_submitted_by, resource, created_at, expires_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-      `).run(
-        sha256(rawCode), client.client_id, session.userId, redirectUri, codeChallenge, codeChallengeMethod,
-        JSON.stringify(grantedScopes), submittedBy, normalizedResource, now, now + OAUTH_CODE_TTL_MS,
-      );
-      stmt('UPDATE oauth_clients SET last_used_at = ? WHERE client_id = ?').run(now, client.client_id);
+      withImmediateTx(db, () => {
+        stmt('DELETE FROM oauth_codes WHERE expires_at < ?').run(now);
+        stmt(`
+          INSERT INTO oauth_codes (
+            code_hash, client_id, user_id, redirect_uri, code_challenge, code_challenge_method,
+            scopes_json, default_submitted_by, resource, created_at, expires_at
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        `).run(
+          sha256(rawCode), client.client_id, session.userId, redirectUri, codeChallenge, codeChallengeMethod,
+          JSON.stringify(grantedScopes), submittedBy, normalizedResource, now, now + OAUTH_CODE_TTL_MS,
+        );
+        stmt('UPDATE oauth_clients SET last_used_at = ? WHERE client_id = ?').run(now, client.client_id);
+      });
       redirect(res, appendQuery(redirectUri, { code: rawCode, state }));
       return true;
     }
@@ -3343,6 +3898,8 @@ async function handleOAuthAndMcp(req, res, url, rawPath, method) {
       defaultSubmittedBy: deriveSubmittedBy(client.client_name),
       hiddenFields: oauthHidden,
       csrfToken: session.csrfToken,
+      mountPrefix,
+      actionPath: oauthAuthorizePath,
     }), headers);
     return true;
   }
@@ -3350,7 +3907,7 @@ async function handleOAuthAndMcp(req, res, url, rawPath, method) {
   // 5. OAuth 2.1 Token Endpoint (authorization_code + refresh_token)
   if (method === 'POST' && path === '/oauth/token') {
     const ip = clientIp(req);
-    if (isRateLimited(ip, 30)) {
+    if (isAuthAttemptRateLimited(ip, 30)) {
       json(res, 429, { error: 'too_many_requests', error_description: 'Too many failed token attempts' }, corsHeaders());
       return true;
     }
@@ -3443,41 +4000,49 @@ async function handleOAuthAndMcp(req, res, url, rawPath, method) {
         return true;
       }
 
-      // Atomically consume single-use code
+      // Atomically consume single-use code & mint paired access + refresh tokens
       const now = Date.now();
-      const consumed = stmt('UPDATE oauth_codes SET used_at = ? WHERE code_hash = ? AND used_at IS NULL').run(now, codeHash);
-      if (consumed.changes !== 1) {
+      const minted = withImmediateTx(db, () => {
+        const consumed = stmt('UPDATE oauth_codes SET used_at = ? WHERE code_hash = ? AND used_at IS NULL AND expires_at >= ?').run(
+          now,
+          codeHash,
+          now,
+        );
+        if (consumed.changes !== 1) return null;
+
+        const access = issueAccessToken({
+          kind: 'oauth_agent',
+          label: client.client_name,
+          scopes,
+          defaultSubmittedBy: row.default_submitted_by,
+          clientId: client.client_id,
+          userId: row.user_id,
+          ttlMs: OAUTH_ACCESS_TTL_SEC * 1000,
+          resource: effectiveResource,
+        });
+        const rawRefresh = randomToken('arr_', 32);
+        stmt(`
+          INSERT INTO oauth_refresh_tokens (
+            id, token_hash, access_token_id, client_id, user_id, label, scopes_json,
+            default_submitted_by, resource, created_at, expires_at
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        `).run(
+          randomUUID(), sha256(rawRefresh), access.id, client.client_id, row.user_id, client.client_name,
+          JSON.stringify(scopes), row.default_submitted_by, effectiveResource, now, now + OAUTH_REFRESH_TTL_MS,
+        );
+        stmt('UPDATE oauth_clients SET last_used_at = ? WHERE client_id = ?').run(now, client.client_id);
+        return { accessRaw: access.raw, rawRefresh };
+      });
+      if (!minted) {
         json(res, 400, { error: 'invalid_grant', error_description: 'Authorization code already consumed' }, corsHeaders());
         return true;
       }
 
-      const access = issueAccessToken({
-        kind: 'oauth_agent',
-        label: client.client_name,
-        scopes,
-        defaultSubmittedBy: row.default_submitted_by,
-        clientId: client.client_id,
-        userId: row.user_id,
-        ttlMs: OAUTH_ACCESS_TTL_SEC * 1000,
-        resource: effectiveResource,
-      });
-      const rawRefresh = randomToken('arr_', 32);
-      stmt(`
-        INSERT INTO oauth_refresh_tokens (
-          id, token_hash, access_token_id, client_id, user_id, label, scopes_json,
-          default_submitted_by, resource, created_at, expires_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-      `).run(
-        randomUUID(), sha256(rawRefresh), access.id, client.client_id, row.user_id, client.client_name,
-        JSON.stringify(scopes), row.default_submitted_by, effectiveResource, now, now + OAUTH_REFRESH_TTL_MS,
-      );
-      stmt('UPDATE oauth_clients SET last_used_at = ? WHERE client_id = ?').run(now, client.client_id);
-
       json(res, 200, {
-        access_token: access.raw,
+        access_token: minted.accessRaw,
         token_type: 'Bearer',
         expires_in: OAUTH_ACCESS_TTL_SEC,
-        refresh_token: rawRefresh,
+        refresh_token: minted.rawRefresh,
         scope: scopes.join(' '),
       }, corsHeaders());
       return true;
@@ -3532,41 +4097,50 @@ async function handleOAuthAndMcp(req, res, url, rawPath, method) {
       const effectiveRtResource = boundRtResource || refreshResCheck.resource || '';
 
       const now = Date.now();
-      const rotated = stmt('UPDATE oauth_refresh_tokens SET revoked_at = ? WHERE id = ? AND revoked_at IS NULL').run(now, rt.id);
-      if (rotated.changes !== 1) {
+      const rotatedTokens = withImmediateTx(db, () => {
+        const rotated = stmt('UPDATE oauth_refresh_tokens SET revoked_at = ? WHERE id = ? AND revoked_at IS NULL AND expires_at >= ?').run(
+          now,
+          rt.id,
+          now,
+        );
+        if (rotated.changes !== 1) return null;
+        if (rt.access_token_id) {
+          stmt('UPDATE access_tokens SET revoked_at = ? WHERE id = ? AND revoked_at IS NULL').run(now, rt.access_token_id);
+        }
+
+        const access = issueAccessToken({
+          kind: 'oauth_agent',
+          label: rt.label,
+          scopes: effectiveScopes,
+          defaultSubmittedBy: rt.default_submitted_by,
+          clientId: rt.client_id,
+          userId: rt.user_id,
+          ttlMs: OAUTH_ACCESS_TTL_SEC * 1000,
+          resource: effectiveRtResource,
+        });
+        const nextRefresh = randomToken('arr_', 32);
+        stmt(`
+          INSERT INTO oauth_refresh_tokens (
+            id, token_hash, access_token_id, client_id, user_id, label, scopes_json,
+            default_submitted_by, resource, created_at, expires_at
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        `).run(
+          randomUUID(), sha256(nextRefresh), access.id, rt.client_id, rt.user_id, rt.label,
+          JSON.stringify(grantedScopes), rt.default_submitted_by, effectiveRtResource, now, now + OAUTH_REFRESH_TTL_MS,
+        );
+        stmt('UPDATE oauth_clients SET last_used_at = ? WHERE client_id = ?').run(now, rt.client_id);
+        return { accessRaw: access.raw, nextRefresh };
+      });
+      if (!rotatedTokens) {
         json(res, 400, { error: 'invalid_grant', error_description: 'Refresh token already rotated' }, corsHeaders());
         return true;
       }
-      if (rt.access_token_id) {
-        stmt('UPDATE access_tokens SET revoked_at = ? WHERE id = ? AND revoked_at IS NULL').run(now, rt.access_token_id);
-      }
-
-      const access = issueAccessToken({
-        kind: 'oauth_agent',
-        label: rt.label,
-        scopes: effectiveScopes,
-        defaultSubmittedBy: rt.default_submitted_by,
-        clientId: rt.client_id,
-        userId: rt.user_id,
-        ttlMs: OAUTH_ACCESS_TTL_SEC * 1000,
-        resource: effectiveRtResource,
-      });
-      const nextRefresh = randomToken('arr_', 32);
-      stmt(`
-        INSERT INTO oauth_refresh_tokens (
-          id, token_hash, access_token_id, client_id, user_id, label, scopes_json,
-          default_submitted_by, resource, created_at, expires_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-      `).run(
-        randomUUID(), sha256(nextRefresh), access.id, rt.client_id, rt.user_id, rt.label,
-        JSON.stringify(effectiveScopes), rt.default_submitted_by, effectiveRtResource, now, now + OAUTH_REFRESH_TTL_MS,
-      );
 
       json(res, 200, {
-        access_token: access.raw,
+        access_token: rotatedTokens.accessRaw,
         token_type: 'Bearer',
         expires_in: OAUTH_ACCESS_TTL_SEC,
-        refresh_token: nextRefresh,
+        refresh_token: rotatedTokens.nextRefresh,
         scope: effectiveScopes.join(' '),
       }, corsHeaders());
       return true;
@@ -3597,34 +4171,36 @@ async function handleOAuthAndMcp(req, res, url, rawPath, method) {
     if (token) {
       const h = sha256(token);
       const now = Date.now();
-      const at = stmt('SELECT id, client_id FROM access_tokens WHERE token_hash = ?').get(h);
-      const rt = stmt('SELECT id, access_token_id, client_id FROM oauth_refresh_tokens WHERE token_hash = ?').get(h);
-      const ownerClientId = at?.client_id || rt?.client_id || null;
-      if (ownerClientId) {
-        const clientRow = stmt('SELECT token_endpoint_auth_method FROM oauth_clients WHERE client_id = ?').get(ownerClientId);
-        if (clientRow && clientRow.token_endpoint_auth_method !== 'none') {
-          if (!verifyRegisteredOAuthClient(ownerClientId, authInfo)) {
-            const extra = clientRow.token_endpoint_auth_method === 'client_secret_basic'
-              ? { 'www-authenticate': 'Basic realm="Any Read OAuth"' }
-              : {};
-            json(res, 401, { error: 'invalid_client', error_description: 'Client authentication failed' }, corsHeaders(extra));
-            return true;
+      const revokeCheck = withImmediateTx(db, () => {
+        const at = stmt('SELECT id, client_id FROM access_tokens WHERE token_hash = ?').get(h);
+        const rt = stmt('SELECT id, access_token_id, client_id FROM oauth_refresh_tokens WHERE token_hash = ?').get(h);
+        const ownerClientId = at?.client_id || rt?.client_id || null;
+        if (ownerClientId) {
+          const clientRow = stmt('SELECT token_endpoint_auth_method FROM oauth_clients WHERE client_id = ?').get(ownerClientId);
+          if (clientRow && clientRow.token_endpoint_auth_method !== 'none') {
+            if (!verifyRegisteredOAuthClient(ownerClientId, authInfo)) {
+              return { unauthorizedBasic: clientRow.token_endpoint_auth_method === 'client_secret_basic', invalidClient: true };
+            }
+          } else if (authInfo.clientId && authInfo.clientId !== ownerClientId) {
+            return { noop: true };
           }
-        } else if (authInfo.clientId && authInfo.clientId !== ownerClientId) {
-          res.writeHead(200, corsHeaders({ 'cache-control': 'no-store' }));
-          res.end();
-          return true;
         }
-      }
-      if (at) {
-        stmt('UPDATE access_tokens SET revoked_at = ? WHERE id = ? AND revoked_at IS NULL').run(now, at.id);
-        stmt('UPDATE oauth_refresh_tokens SET revoked_at = ? WHERE access_token_id = ? AND revoked_at IS NULL').run(now, at.id);
-      }
-      if (rt) {
-        stmt('UPDATE oauth_refresh_tokens SET revoked_at = ? WHERE id = ? AND revoked_at IS NULL').run(now, rt.id);
-        if (rt.access_token_id) {
-          stmt('UPDATE access_tokens SET revoked_at = ? WHERE id = ? AND revoked_at IS NULL').run(now, rt.access_token_id);
+        if (at) {
+          stmt('UPDATE access_tokens SET revoked_at = ? WHERE id = ? AND revoked_at IS NULL').run(now, at.id);
+          stmt('UPDATE oauth_refresh_tokens SET revoked_at = ? WHERE access_token_id = ? AND revoked_at IS NULL').run(now, at.id);
         }
+        if (rt) {
+          stmt('UPDATE oauth_refresh_tokens SET revoked_at = ? WHERE id = ? AND revoked_at IS NULL').run(now, rt.id);
+          if (rt.access_token_id) {
+            stmt('UPDATE access_tokens SET revoked_at = ? WHERE id = ? AND revoked_at IS NULL').run(now, rt.access_token_id);
+          }
+        }
+        return { ok: true };
+      });
+      if (revokeCheck.invalidClient) {
+        const extra = revokeCheck.unauthorizedBasic ? { 'www-authenticate': 'Basic realm="Any Read OAuth"' } : {};
+        json(res, 401, { error: 'invalid_client', error_description: 'Client authentication failed' }, corsHeaders(extra));
+        return true;
       }
     }
     res.writeHead(200, corsHeaders({ 'cache-control': 'no-store' }));
@@ -3635,7 +4211,8 @@ async function handleOAuthAndMcp(req, res, url, rawPath, method) {
   // 7. Remote Streamable HTTP MCP Endpoint (/mcp & /read/mcp)
   if (path === '/mcp') {
     if (method === 'GET') {
-      res.writeHead(405, corsHeaders({ allow: 'POST, DELETE, OPTIONS', 'cache-control': 'no-store' }));
+      const hdrs = prepareEarlyErrorConnection(req, res, 405, corsHeaders({ allow: 'POST, DELETE, OPTIONS', 'cache-control': 'no-store' }));
+      res.writeHead(405, hdrs);
       res.end();
       return true;
     }
@@ -3645,7 +4222,8 @@ async function handleOAuthAndMcp(req, res, url, rawPath, method) {
       return true;
     }
     if (method !== 'POST') {
-      res.writeHead(405, corsHeaders({ allow: 'POST, DELETE, OPTIONS' }));
+      const hdrs = prepareEarlyErrorConnection(req, res, 405, corsHeaders({ allow: 'POST, DELETE, OPTIONS' }));
+      res.writeHead(405, hdrs);
       res.end();
       return true;
     }
@@ -3669,8 +4247,55 @@ async function handleOAuthAndMcp(req, res, url, rawPath, method) {
       return true;
     }
 
-    const payload = await readJSON(req, MAX_BODY_BYTES);
+    const canIngestMcp = principal.scopes.includes('admin') || principal.scopes.includes('ingest');
+
+    let payload;
+    let payloadBytes = 0;
+    try {
+      ({ parsed: payload, byteLength: payloadBytes } = await readHeavyCapableJSON(req, {
+        allowHeavy: canIngestMcp,
+      }));
+    } catch (e) {
+      if (e?.status === 429) {
+        json(res, 429, { error: 'too_many_requests', error_description: e.message }, corsHeaders());
+        return true;
+      }
+      throw e;
+    }
+
+    if (Array.isArray(payload)) {
+      if (payload.length === 0) {
+        json(
+          res,
+          200,
+          { jsonrpc: '2.0', id: null, error: { code: -32600, message: 'Invalid Request: empty batch' } },
+          corsHeaders(),
+        );
+        return true;
+      }
+      if (payload.length > MAX_MCP_BATCH_SIZE) {
+        json(
+          res,
+          200,
+          { jsonrpc: '2.0', id: null, error: { code: -32600, message: `Invalid Request: batch size exceeds ${MAX_MCP_BATCH_SIZE}` } },
+          corsHeaders(),
+        );
+        return true;
+      }
+    }
+
     const messages = Array.isArray(payload) ? payload : [payload];
+    if (payloadBytes > MAX_BODY_BYTES) {
+      const allowedHeavyMediaCall =
+        !Array.isArray(payload) &&
+        payload &&
+        typeof payload === 'object' &&
+        payload.method === 'tools/call' &&
+        (payload.params?.name === 'anyread_transcribe_media' || payload.params?.name === 'anyread_attach_article_audio');
+      if (!allowedHeavyMediaCall) {
+        throw oversizedError('请求体过大（仅单条媒体抽轨工具调用允许超过 4 MiB 的 media_base64 载荷）');
+      }
+    }
     const results = [];
     let newSessionId = null;
 
@@ -3693,7 +4318,7 @@ async function handleOAuthAndMcp(req, res, url, rawPath, method) {
 
   // 8. Web Agent & Device Console (/, /console*, /read, /read/console*)
   if (method === 'GET' && path === '/') {
-    redirect(res, '/console');
+    redirect(res, consoleBase);
     return true;
   }
 
@@ -3710,7 +4335,7 @@ async function handleOAuthAndMcp(req, res, url, rawPath, method) {
           initialized: ownerReady,
           isReset: resetArmed,
           setupTokenRequired: needSetupToken,
-          actionPath: '/console/auth',
+          actionPath: `${consoleBase}/auth`,
           csrfToken: mintAnonCsrf(),
           error: '页面已过期，请重试。',
         }));
@@ -3720,19 +4345,19 @@ async function handleOAuthAndMcp(req, res, url, rawPath, method) {
       const password = String(body.password || '');
       try {
         let user;
-        let targetUrl = '/console';
+        let targetUrl = consoleBase;
         if (body.auth_action === 'setup') {
           if (password !== String(body.password_confirm || '')) throw httpError(400, '两次输入的密码不一致');
-          user = registerOwnerUser(username, password, body.setup_token, clientIp(req), needSetupToken);
+          user = await registerOwnerUser(username, password, body.setup_token, clientIp(req), needSetupToken);
         } else if (body.auth_action === 'reset') {
           if (password !== String(body.password_confirm || '')) throw httpError(400, '两次输入的新密码不一致');
-          user = resetArmedOwnerPassword(username, password, body.reset_token, clientIp(req));
+          user = await resetArmedOwnerPassword(username, password, body.reset_token, clientIp(req));
           const resetMsg = user.manualTokensPreserved
             ? '主账号密码已更新；所有旧网页会话、设备会话及 OAuth 令牌/授权码已吊销（按 CLI 指定保留手动静态 API Key）'
             : '主账号密码已更新；所有旧网页会话、设备会话、OAuth 令牌/授权码及手动静态 API Key 已全部吊销';
-          targetUrl = '/console?msg=' + encodeURIComponent(resetMsg);
+          targetUrl = `${consoleBase}?msg=${encodeURIComponent(resetMsg)}`;
         } else {
-          user = authenticateOwnerUser(username, password, clientIp(req));
+          user = await authenticateOwnerUser(username, password, clientIp(req));
         }
         const sess = createWebSession(user.id);
         redirect(res, targetUrl, { 'set-cookie': buildSessionCookie(sess.raw, origin, false) });
@@ -3743,7 +4368,7 @@ async function handleOAuthAndMcp(req, res, url, rawPath, method) {
           initialized: nowInit,
           isReset: isOwnerPasswordResetArmed(),
           setupTokenRequired: isSetupTokenRequiredFor(req),
-          actionPath: '/console/auth',
+          actionPath: `${consoleBase}/auth`,
           csrfToken: mintAnonCsrf(),
           error: e?.message || '认证失败',
         }));
@@ -3759,7 +4384,7 @@ async function handleOAuthAndMcp(req, res, url, rawPath, method) {
         initialized: ownerReady,
         isReset: resetArmed,
         setupTokenRequired: isSetupTokenRequiredFor(req),
-        actionPath: '/console/auth',
+        actionPath: `${consoleBase}/auth`,
         csrfToken: mintAnonCsrf(),
         subtitle: resetArmed
           ? '单次密码重设模式已开启（需输入 CLI 输出的一次性重设凭证；成功后立即锁定，吊销所有旧网页/设备会话、OAuth 授权码/访问与刷新令牌，并默认吊销手动静态 API Key）。'
@@ -3778,39 +4403,50 @@ async function handleOAuthAndMcp(req, res, url, rawPath, method) {
       const body = await readFormOrJSON(req, 8 * 1024);
       if (checkSessionCsrf(body.csrf_token)) {
         stmt('DELETE FROM web_sessions WHERE id = ?').run(session.id);
+        consoleKeyFlashBySession.delete(session.id);
       }
-      redirect(res, '/console', { 'set-cookie': buildSessionCookie('', origin, true) });
+      redirect(res, consoleBase, { 'set-cookie': buildSessionCookie('', origin, true) });
       return true;
     }
 
     if (method === 'POST' && sub === '/revoke') {
       const body = await readFormOrJSON(req, 8 * 1024);
       if (!checkSessionCsrf(body.csrf_token)) {
-        html(res, 403, renderErrorPage({ title: '安全校验失败', message: '请返回控制台刷新重试。' }));
+        html(res, 403, renderErrorPage({ title: '安全校验失败', message: '请返回控制台刷新重试。', mountPrefix }));
         return true;
       }
       const tokenId = String(body.token_id || '').trim();
       if (tokenId) {
-        const now = Date.now();
-        stmt('UPDATE access_tokens SET revoked_at = ? WHERE id = ? AND revoked_at IS NULL').run(now, tokenId);
-        stmt('UPDATE oauth_refresh_tokens SET revoked_at = ? WHERE access_token_id = ? AND revoked_at IS NULL').run(now, tokenId);
+        revokeTokenGrantById(tokenId, Date.now());
       }
-      redirect(res, '/console?msg=' + encodeURIComponent('已吊销该授权'));
+      redirect(res, `${consoleBase}?msg=${encodeURIComponent('已吊销该授权')}`);
       return true;
     }
-
-    let newlyCreatedToken = null;
-    let flashMessage = url.searchParams.get('msg') || '';
 
     if (method === 'POST' && sub === '/speech-config') {
       const body = await readFormOrJSON(req, 16 * 1024);
       if (!checkSessionCsrf(body.csrf_token)) {
-        html(res, 403, renderErrorPage({ title: '安全校验失败', message: '请返回控制台刷新重试。' }));
+        html(res, 403, renderErrorPage({ title: '安全校验失败', message: '请返回控制台刷新重试。', mountPrefix }));
         return true;
       }
       if (body.speech_action === 'clear') {
-        updateSpeechSettings({ clear_all_keys: true });
-        redirect(res, '/console?msg=' + encodeURIComponent('已清除服务端语音密钥'));
+        const after = updateSpeechSettings({ clear_all_keys: true });
+        const envFallbackNote = (after.groq_env_configured || after.deepgram_env_configured)
+          ? '（环境变量注入的密钥仍保持生效）'
+          : '';
+        redirect(res, `${consoleBase}?msg=${encodeURIComponent(`已清除数据库中的语音密钥${envFallbackNote}`)}`);
+        return true;
+      }
+      if (body.speech_action === 'clear_groq') {
+        const after = updateSpeechSettings({ clear_groq_key: true });
+        const note = after.groq_env_configured ? '（当前仍由环境变量提供 Groq 密钥）' : '';
+        redirect(res, `${consoleBase}?msg=${encodeURIComponent(`已清除数据库中的 Groq 密钥${note}`)}`);
+        return true;
+      }
+      if (body.speech_action === 'clear_deepgram') {
+        const after = updateSpeechSettings({ clear_deepgram_key: true });
+        const note = after.deepgram_env_configured ? '（当前仍由环境变量提供 Deepgram 密钥）' : '';
+        redirect(res, `${consoleBase}?msg=${encodeURIComponent(`已清除数据库中的 Deepgram 密钥${note}`)}`);
         return true;
       }
       updateSpeechSettings({
@@ -3819,14 +4455,14 @@ async function handleOAuthAndMcp(req, res, url, rawPath, method) {
         default_voice_id: body.default_voice_id,
         alignment_priority: body.alignment_priority,
       });
-      redirect(res, '/console?msg=' + encodeURIComponent('已加密保存语音与音轨配置'));
+      redirect(res, `${consoleBase}?msg=${encodeURIComponent('已加密保存语音与音轨配置')}`);
       return true;
     }
 
     if (method === 'POST' && sub === '/create-key') {
       const body = await readFormOrJSON(req, 8 * 1024);
       if (!checkSessionCsrf(body.csrf_token)) {
-        html(res, 403, renderErrorPage({ title: '安全校验失败', message: '请返回控制台刷新重试。' }));
+        html(res, 403, renderErrorPage({ title: '安全校验失败', message: '请返回控制台刷新重试。', mountPrefix }));
         return true;
       }
       const label = String(body.label || '').trim().slice(0, 40) || 'legacy-agent';
@@ -3838,21 +4474,18 @@ async function handleOAuthAndMcp(req, res, url, rawPath, method) {
         defaultSubmittedBy: submitter,
         userId: session.userId,
       });
-      newlyCreatedToken = created.raw;
-      flashMessage = `已为 ${label} 创建静态 Key，请立即复制保存。`;
+      setConsoleKeyFlash(session.id, created.raw, label);
+      redirect(res, consoleBase, {}, 303);
+      return true;
     }
 
-    const now = Date.now();
-    const activeTokens = stmt(`
-      SELECT id, label, scopes, default_submitted_by, kind, created_at, last_used_at, expires_at
-      FROM access_tokens
-      WHERE revoked_at IS NULL AND (expires_at IS NULL OR expires_at > ?)
-      ORDER BY COALESCE(last_used_at, created_at) DESC
-    `).all(now).map(t => ({
-      ...t,
-      scopes: parseJsonSafe(t.scopes, []),
-    }));
+    const keyFlash = consumeConsoleKeyFlash(session.id);
+    const newlyCreatedToken = keyFlash ? keyFlash.token : null;
+    const flashMessage = keyFlash
+      ? `已为 ${keyFlash.label} 创建静态 Key，请立即复制保存。`
+      : (url.searchParams.get('msg') || '');
 
+    const activeTokens = listActiveConsolePrincipals(Date.now());
     const agents = activeTokens.filter(t => t.kind !== 'app_session');
     const devices = activeTokens.filter(t => t.kind === 'app_session');
 
@@ -3866,6 +4499,7 @@ async function handleOAuthAndMcp(req, res, url, rawPath, method) {
       csrfToken: session.csrfToken,
       flashMessage,
       newlyCreatedToken,
+      mountPrefix,
     }));
     return true;
   }
@@ -3891,7 +4525,7 @@ async function handleRequest(req, res) {
       return json(res, 200, {
         ok: true,
         service: 'anyread-server',
-        version: '0.5.4',
+        version: '0.5.5',
         initialized: isOwnerInitialized(),
         articles: Number(counts?.articles || 0),
         vocab: Number(counts?.vocab || 0),
@@ -3901,7 +4535,7 @@ async function handleRequest(req, res) {
     return json(res, 200, {
       ok: true,
       service: 'anyread-server',
-      version: '0.5.4',
+      version: '0.5.5',
     });
   }
 
@@ -3917,12 +4551,13 @@ async function handleRequest(req, res) {
   // Public account auth endpoints for iOS / iPadOS App (no manual token minting!)
   if (method === 'GET' && sub === '/auth/status') {
     const initialized = isOwnerInitialized();
+    const apiMountPrefix = path.startsWith(`${prefix}/`) ? '/read' : '';
     return json(res, 200, {
       ok: true,
       initialized,
       setup_token_required: isSetupTokenRequiredFor(req),
-      remote_mcp_url: `${origin}/mcp`,
-      console_url: `${origin}/console`,
+      remote_mcp_url: `${origin}${apiMountPrefix}/mcp`,
+      console_url: `${origin}${apiMountPrefix}/console`,
     });
   }
 
@@ -3931,7 +4566,7 @@ async function handleRequest(req, res) {
     const username = normalizeUsername(body.username);
     const password = String(body.password || '');
     const deviceLabel = String(body.device_name || 'Any Read App').trim().slice(0, 60) || 'Any Read App';
-    const user = registerOwnerUser(username, password, body.setup_token, clientIp(req), isSetupTokenRequiredFor(req));
+    const user = await registerOwnerUser(username, password, body.setup_token, clientIp(req), isSetupTokenRequiredFor(req));
     const session = issueAccessToken({
       kind: 'app_session',
       label: deviceLabel,
@@ -3953,7 +4588,7 @@ async function handleRequest(req, res) {
     const username = normalizeUsername(body.username);
     const password = String(body.password || '');
     const deviceLabel = String(body.device_name || 'Any Read App').trim().slice(0, 60) || 'Any Read App';
-    const user = authenticateOwnerUser(username, password, clientIp(req));
+    const user = await authenticateOwnerUser(username, password, clientIp(req));
     const session = issueAccessToken({
       kind: 'app_session',
       label: deviceLabel,
@@ -3975,7 +4610,7 @@ async function handleRequest(req, res) {
   enforceOAuthResourceAudience(principal, origin, 'v1');
 
   if (method === 'POST' && sub === '/auth/logout') {
-    stmt('UPDATE access_tokens SET revoked_at = ? WHERE id = ? AND revoked_at IS NULL').run(Date.now(), principal.id);
+    revokeTokenGrantById(principal.id, Date.now());
     return json(res, 200, { ok: true });
   }
 
@@ -3984,7 +4619,7 @@ async function handleRequest(req, res) {
       return fail(res, 403, '仅账号登录会话支持修改密码');
     }
     const ip = clientIp(req);
-    if (isRateLimited(ip, 15)) {
+    if (isAuthAttemptRateLimited(ip, 15)) {
       return fail(res, 429, '尝试次数过多，请 10 分钟后再试');
     }
     const body = await readJSON(req, 16 * 1024);
@@ -3992,19 +4627,23 @@ async function handleRequest(req, res) {
     const newPassword = String(body.new_password || '');
     if (newPassword.length < 8 || newPassword.length > 128) return fail(res, 400, '新密码长度需为 8–128 位');
     const user = stmt('SELECT id, username, password_hash FROM users WHERE id = ?').get(principal.userId);
-    if (!user || !verifyPassword(oldPassword, user.password_hash)) {
+    const oldOk = await verifyPassword(oldPassword, user ? user.password_hash : DUMMY_PASSWORD_HASH);
+    if (!user || !oldOk) {
       recordAuthFailure(ip);
       return fail(res, 401, '原密码不正确');
     }
+    const nextPwHash = await hashPassword(newPassword);
     const now = Date.now();
-    stmt('UPDATE users SET password_hash = ?, updated_at = ? WHERE id = ?').run(hashPassword(newPassword), now, user.id);
-    stmt("UPDATE access_tokens SET revoked_at = ? WHERE user_id = ? AND kind = 'app_session' AND id != ? AND revoked_at IS NULL").run(now, user.id, principal.id);
-    stmt('DELETE FROM web_sessions WHERE user_id = ?').run(user.id);
-    stmt('DELETE FROM oauth_codes WHERE used_at IS NULL').run();
-    if (body.revoke_oauth === true) {
-      stmt("UPDATE access_tokens SET revoked_at = ? WHERE kind = 'oauth_agent' AND revoked_at IS NULL").run(now);
-      stmt('UPDATE oauth_refresh_tokens SET revoked_at = ? WHERE revoked_at IS NULL').run(now);
-    }
+    withImmediateTx(db, () => {
+      stmt('UPDATE users SET password_hash = ?, updated_at = ? WHERE id = ?').run(nextPwHash, now, user.id);
+      stmt("UPDATE access_tokens SET revoked_at = ? WHERE user_id = ? AND kind = 'app_session' AND id != ? AND revoked_at IS NULL").run(now, user.id, principal.id);
+      stmt('DELETE FROM web_sessions WHERE user_id = ?').run(user.id);
+      stmt('DELETE FROM oauth_codes WHERE used_at IS NULL').run();
+      if (body.revoke_oauth === true) {
+        stmt("UPDATE access_tokens SET revoked_at = ? WHERE kind = 'oauth_agent' AND revoked_at IS NULL").run(now);
+        stmt('UPDATE oauth_refresh_tokens SET revoked_at = ? WHERE revoked_at IS NULL').run(now);
+      }
+    });
     return json(res, 200, { ok: true });
   }
 
@@ -4029,7 +4668,6 @@ async function handleRequest(req, res) {
   // 1b. Owner-only encrypted speech provider config sync (never accessible to Agent tokens, never returns raw keys)
   if (sub === '/speech/config') {
     if (principal.kind !== 'app_session') {
-      req.resume();
       return fail(res, 403, '仅车主设备登录会话可读写语音密钥配置');
     }
     if (method === 'GET') {
@@ -4048,7 +4686,7 @@ async function handleRequest(req, res) {
     const ctype = String(req.headers['content-type'] || '').toLowerCase();
     let result;
     if (ctype.startsWith('application/json')) {
-      const body = await readJSON(req, 36 * 1024 * 1024);
+      const { parsed: body } = await readHeavyCapableJSON(req, { allowHeavy: true });
       result = await transcribeMediaOp({
         mediaUrl: body.media_url,
         referer: body.referer,
@@ -4093,7 +4731,7 @@ async function handleRequest(req, res) {
       const ctype = String(req.headers['content-type'] || '').toLowerCase();
       let result;
       if (ctype.startsWith('application/json')) {
-        const body = await readJSON(req, 36 * 1024 * 1024);
+        const { parsed: body } = await readHeavyCapableJSON(req, { allowHeavy: true });
         result = await attachArticleAudioOp({
           articleId: targetArticleId,
           stagedAudioId: body.staged_audio_id,
@@ -4149,14 +4787,15 @@ async function handleRequest(req, res) {
   if (method === 'GET' && sub === '/articles') {
     requireScope(principal, 'read');
     if (url.searchParams.has('sync_after')) return sendSyncPage(res, 'articles', url.searchParams.get('sync_after'));
+    const rawUpdatedAfter = url.searchParams.get('updated_after');
     const resList = queryArticles({
       platform: url.searchParams.get('platform') || '',
       submittedBy: url.searchParams.get('submitted_by') || '',
       q: url.searchParams.get('q') || '',
       includeArchived: url.searchParams.get('archived') === '1',
-      updatedAfter: Number(url.searchParams.get('updated_after') || 0),
-      limit: Math.max(1, Math.min(200, Number(url.searchParams.get('limit') || 50))),
-      offset: Math.max(0, Number(url.searchParams.get('offset') || 0)),
+      updatedAfter: rawUpdatedAfter ? Number(rawUpdatedAfter) : 0,
+      limit: sanitizeIntParam(url.searchParams.get('limit'), 50, 1, 200),
+      offset: sanitizeIntParam(url.searchParams.get('offset'), 0, 0, 1_000_000_000),
     });
     return json(res, 200, { ok: true, ...resList });
   }
@@ -4180,6 +4819,11 @@ async function handleRequest(req, res) {
 
     if (!subResource && method === 'DELETE') {
       requireScope(principal, 'ingest');
+      const activeJob = activeAudioJobByArticle.get(articleId);
+      if (activeJob) {
+        try { activeJob.abortController?.abort(new Error('article_deleted')); } catch {}
+        activeAudioJobByArticle.delete(articleId);
+      }
       const resDel = stmt('DELETE FROM articles WHERE id = ?').run(articleId);
       if (resDel.changes === 0) return fail(res, 404, '文章不存在');
       deleteArticleAudioFiles(articleId);
@@ -4190,40 +4834,60 @@ async function handleRequest(req, res) {
     if (subResource === 'audio') {
       if (method === 'PUT') {
         requireScope(principal, 'ingest');
+        sweepAudioJobs();
+        if (activeAudioJobByArticle.has(articleId) || activeAudioUploadByArticle.has(articleId)) {
+          return fail(res, 409, '该文章当前有正在进行的音轨任务，请等待完成后再上传');
+        }
         const row = stmt('SELECT id, duration_sec FROM articles WHERE id = ?').get(articleId);
         if (!row) {
-          req.resume();
           return fail(res, 404, '文章不存在');
         }
         const declaredMime = classifyDeclaredAudioMime(req.headers['content-type']);
         if (!declaredMime) {
-          req.resume();
           return fail(res, 415, '仅支持 audio/mp4、audio/x-m4a 或 audio/mpeg 音频格式');
         }
         const rawSource = String(req.headers['x-audio-source'] || 'original').trim().toLowerCase();
         if (!ALLOWED_UPLOAD_AUDIO_SOURCES.has(rawSource)) {
-          req.resume();
           return fail(res, 400, '非法 X-Audio-Source（仅支持 original 或 deepgram_tts）');
         }
-        let nextDurationSec = row.duration_sec;
+        let explicitDurationSec;
         const rawDurHdr = req.headers['x-audio-duration-sec'];
         if (rawDurHdr !== undefined && String(rawDurHdr).trim() !== '') {
-          const parsedDur = Number(rawDurHdr);
-          if (!Number.isFinite(parsedDur) || parsedDur < 0 || parsedDur > 86400 * 7) {
-            req.resume();
+          const parsedDur = parseOptionalFiniteNumber(String(rawDurHdr));
+          if (parsedDur === undefined || Number.isNaN(parsedDur) || parsedDur < 0 || parsedDur > 86400 * 7) {
             return fail(res, 400, '非法 X-Audio-Duration-Sec');
           }
-          nextDurationSec = Math.round(parsedDur);
+          explicitDurationSec = Math.round(parsedDur);
         }
 
-        const uploaded = await streamAudioUploadToDisk(req, articleId, declaredMime);
-        const now = Date.now();
-        const canonicalAudioPath = `/v1/articles/${articleId}/audio`;
-        stmt(`
-          UPDATE articles SET audio_revision = audio_revision + 1, audio_url = ?, audio_source = ?, duration_sec = ?, updated_at = ?
-          WHERE id = ?
-        `).run(canonicalAudioPath, rawSource, nextDurationSec, now, articleId);
-        const updated = stmt('SELECT * FROM articles WHERE id = ?').get(articleId);
+        activeAudioUploadByArticle.add(articleId);
+        let uploaded = null;
+        let updated = null;
+        try {
+          uploaded = await streamAudioUploadToStagedTemp(req, articleId, declaredMime);
+          const now = Date.now();
+          const canonicalAudioPath = `/v1/articles/${articleId}/audio`;
+          updated = withImmediateTx(db, () => {
+            const curRow = stmt('SELECT id, duration_sec FROM articles WHERE id = ?').get(articleId);
+            if (!curRow) return null;
+            const nextDurationSec = explicitDurationSec !== undefined ? explicitDurationSec : curRow.duration_sec;
+            const upd = stmt(`
+              UPDATE articles SET audio_revision = audio_revision + 1, audio_url = ?, audio_source = ?, duration_sec = ?, updated_at = ?
+              WHERE id = ?
+            `).run(canonicalAudioPath, rawSource, nextDurationSec, now, articleId);
+            if (upd.changes === 0) return null;
+            commitStagedHostedAudioInTx(articleId, uploaded.stagePath, uploaded.ext);
+            return stmt(`SELECT ${ARTICLE_SUMMARY_COLS} FROM articles WHERE id = ?`).get(articleId);
+          });
+        } finally {
+          activeAudioUploadByArticle.delete(articleId);
+          if (uploaded?.stagePath) {
+            try { unlinkSync(uploaded.stagePath); } catch {}
+          }
+        }
+        if (!updated) {
+          return fail(res, 404, '文章不存在');
+        }
         return json(res, 200, {
           ok: true,
           audio_bytes: uploaded.totalBytes,
@@ -4234,12 +4898,13 @@ async function handleRequest(req, res) {
 
       if (method === 'GET' || method === 'HEAD') {
         requireScope(principal, 'read');
-        const row = stmt('SELECT id FROM articles WHERE id = ?').get(articleId);
+        const row = stmt('SELECT id, audio_revision FROM articles WHERE id = ?').get(articleId);
         if (!row) return fail(res, 404, '文章不存在');
         const audio = findHostedAudioOnDisk(articleId);
         if (!audio) return fail(res, 404, '该文章暂无托管音频');
 
-        const etag = `"${audio.size.toString(16)}-${Math.trunc(audio.mtimeMs).toString(16)}"`;
+        const rev = Number(row.audio_revision || 1);
+        const etag = `"r${rev.toString(16)}-${audio.size.toString(16)}-${Math.trunc(audio.mtimeMs).toString(16)}"`;
         const baseHeaders = {
           'content-type': audio.contentType,
           'accept-ranges': 'bytes',
@@ -4248,15 +4913,28 @@ async function handleRequest(req, res) {
           'x-content-type-options': 'nosniff',
         };
 
-        const rawRange = req.headers.range ? String(req.headers.range).trim() : '';
-        const ifRange = req.headers['if-range'] ? String(req.headers['if-range']).trim() : '';
-        const honorRange = Boolean(rawRange) && (!ifRange || !ifRange.startsWith('"') || ifRange === etag);
-
-        if (!honorRange) {
-          if (req.headers['if-none-match'] === etag) {
+        // RFC 9110: evaluate If-None-Match BEFORE Range / If-Range
+        const rawInm = req.headers['if-none-match'] ? String(req.headers['if-none-match']).trim() : '';
+        if (rawInm) {
+          const inmHit =
+            rawInm === '*' ||
+            rawInm
+              .split(',')
+              .map(s => s.trim().replace(/^W\//i, ''))
+              .some(tag => tag === etag);
+          if (inmHit) {
             res.writeHead(304, baseHeaders);
             return res.end();
           }
+        }
+
+        const rawRange = req.headers.range ? String(req.headers.range).trim() : '';
+        const ifRange = req.headers['if-range'] ? String(req.headers['if-range']).trim() : '';
+        // RFC 9110 §13.1.5: If-Range MUST use strong ETag comparison; ignore Range on multi-range or unsupported units
+        const ifRangeMatches = !ifRange || ifRange === etag;
+        const isSingleBytesUnit = Boolean(rawRange) && /^bytes=/i.test(rawRange) && !rawRange.includes(',');
+
+        if (!isSingleBytesUnit || !ifRangeMatches) {
           res.writeHead(200, {
             ...baseHeaders,
             'content-length': String(audio.size),
@@ -4317,6 +4995,9 @@ async function handleRequest(req, res) {
 
       if (method === 'DELETE') {
         requireScope(principal, 'ingest');
+        if (activeAudioJobByArticle.has(articleId) || activeAudioUploadByArticle.has(articleId)) {
+          return fail(res, 409, '该文章当前有正在进行的音轨任务，请等待完成后再删除音轨');
+        }
         const row = stmt('SELECT id FROM articles WHERE id = ?').get(articleId);
         if (!row) return fail(res, 404, '文章不存在');
         deleteArticleAudioFiles(articleId);
@@ -4325,41 +5006,43 @@ async function handleRequest(req, res) {
           UPDATE articles SET audio_revision = audio_revision + 1, audio_url = '', audio_source = '', duration_sec = NULL, updated_at = ?
           WHERE id = ?
         `).run(now, articleId);
-        const updated = stmt('SELECT * FROM articles WHERE id = ?').get(articleId);
+        const updated = stmt(`SELECT ${ARTICLE_SUMMARY_COLS} FROM articles WHERE id = ?`).get(articleId);
         return json(res, 200, { ok: true, article: formatArticleSummary(updated) });
       }
     }
 
     if (subResource === 'timestamps' && method === 'PATCH') {
       requireScope(principal, 'ingest');
-      const row = stmt('SELECT * FROM articles WHERE id = ?').get(articleId);
-      if (!row) return fail(res, 404, '文章不存在');
       const body = await readJSON(req, 1024 * 1024);
 
       const MAX_MS = 86_400_000 * 7;
       const byId = new Map();
       const byCoord = new Map();
+      const parseNonNegativeIntIndex = v => {
+        const n = parseOptionalFiniteNumber(v);
+        return n !== undefined && Number.isInteger(n) && n >= 0 ? n : undefined;
+      };
 
       const registerItem = (rawItem, fallbackPIdx) => {
         if (!rawItem || typeof rawItem !== 'object') return;
-        const rawStart = rawItem.start_ms ?? rawItem.startMs;
-        const rawEnd = rawItem.end_ms ?? rawItem.endMs;
+        const rawStart = rawItem.start_ms !== undefined ? rawItem.start_ms : rawItem.startMs;
+        const rawEnd = rawItem.end_ms !== undefined ? rawItem.end_ms : rawItem.endMs;
         let startMs;
         let endMs;
         if (rawStart === null) {
           startMs = null;
-        } else if (rawStart !== undefined) {
-          const n = Number(rawStart);
-          if (!Number.isFinite(n) || n < 0 || n > MAX_MS) {
+        } else if (rawStart !== undefined && rawStart !== '') {
+          const n = parseOptionalFiniteNumber(rawStart);
+          if (n === undefined || Number.isNaN(n) || n < 0 || n > MAX_MS) {
             throw httpError(400, '非法 start_ms（需为非负毫秒数或 null）');
           }
           startMs = Math.round(n);
         }
         if (rawEnd === null) {
           endMs = null;
-        } else if (rawEnd !== undefined) {
-          const n = Number(rawEnd);
-          if (!Number.isFinite(n) || n < 0 || n > MAX_MS) {
+        } else if (rawEnd !== undefined && rawEnd !== '') {
+          const n = parseOptionalFiniteNumber(rawEnd);
+          if (n === undefined || Number.isNaN(n) || n < 0 || n > MAX_MS) {
             throw httpError(400, '非法 end_ms（需为非负毫秒数或 null）');
           }
           endMs = Math.round(n);
@@ -4373,10 +5056,10 @@ async function handleRequest(req, res) {
         const sid = typeof rawItem.id === 'string' ? rawItem.id.trim() : '';
         if (sid) byId.set(sid, patch);
 
-        const pIdx = rawItem.paragraph_index ?? rawItem.paragraphIndex ?? fallbackPIdx;
-        const sIdx = rawItem.sentence_index ?? rawItem.sentenceIndex ?? rawItem.index;
-        if (Number.isInteger(Number(pIdx)) && Number.isInteger(Number(sIdx)) && Number(pIdx) >= 0 && Number(sIdx) >= 0) {
-          byCoord.set(`${Number(pIdx)}_${Number(sIdx)}`, patch);
+        const pIdx = parseNonNegativeIntIndex(rawItem.paragraph_index ?? rawItem.paragraphIndex) ?? fallbackPIdx;
+        const sIdx = parseNonNegativeIntIndex(rawItem.sentence_index ?? rawItem.sentenceIndex ?? rawItem.index);
+        if (pIdx !== undefined && sIdx !== undefined) {
+          byCoord.set(`${pIdx}_${sIdx}`, patch);
         }
       };
 
@@ -4386,69 +5069,82 @@ async function handleRequest(req, res) {
       if (Array.isArray(body.paragraphs)) {
         body.paragraphs.forEach((p, pPos) => {
           if (!p || typeof p !== 'object' || !Array.isArray(p.sentences)) return;
-          const pIdx = Number.isInteger(Number(p.index)) ? Number(p.index) : pPos;
+          const pIdx = parseNonNegativeIntIndex(p.index) ?? pPos;
           p.sentences.forEach((s, sPos) => {
-            const sIdx = s && typeof s === 'object' && Number.isInteger(Number(s.index)) ? Number(s.index) : sPos;
+            if (!s || typeof s !== 'object') return;
+            const sIdx = parseNonNegativeIntIndex(s.index) ?? sPos;
             registerItem({ ...s, sentence_index: sIdx }, pIdx);
           });
         });
       }
 
-      let nextDurationSec = row.duration_sec;
-      const rawDur = body.duration_sec ?? body.durationSec;
+      const rawDur = body.duration_sec !== undefined ? body.duration_sec : body.durationSec;
+      let explicitDurationSec;
       if (rawDur === null) {
-        nextDurationSec = null;
-      } else if (rawDur !== undefined) {
-        const parsed = Number(rawDur);
-        if (!Number.isFinite(parsed) || parsed < 0 || parsed > 86400 * 7) {
+        explicitDurationSec = null;
+      } else if (rawDur !== undefined && rawDur !== '') {
+        const parsed = parseOptionalFiniteNumber(rawDur);
+        if (parsed === undefined || Number.isNaN(parsed) || parsed < 0 || parsed > 86400 * 7) {
           return fail(res, 400, '非法 duration_sec');
         }
-        nextDurationSec = Math.round(parsed);
+        explicitDurationSec = Math.round(parsed);
       }
 
       if (byId.size === 0 && byCoord.size === 0 && rawDur === undefined) {
         return fail(res, 400, '请至少提供 sentences 时间戳数组或 duration_sec');
       }
 
-      const paragraphs = parseJsonSafe(row.paragraphs_json, []);
-      let updatedSentences = 0;
-      for (let pPos = 0; pPos < paragraphs.length; pPos++) {
-        const para = paragraphs[pPos];
-        if (!para || !Array.isArray(para.sentences)) continue;
-        const pIdx = Number.isInteger(para.index) ? para.index : pPos;
-        for (let sPos = 0; sPos < para.sentences.length; sPos++) {
-          const sent = para.sentences[sPos];
-          if (!sent || typeof sent !== 'object') continue;
-          const sIdx = Number.isInteger(sent.index) ? sent.index : sPos;
-          const patch = (typeof sent.id === 'string' && byId.get(sent.id)) || byCoord.get(`${pIdx}_${sIdx}`);
-          if (!patch) continue;
-          if (patch.startMs === null) delete sent.start_ms;
-          else if (patch.startMs !== undefined) sent.start_ms = patch.startMs;
-          if (patch.endMs === null) delete sent.end_ms;
-          else if (patch.endMs !== undefined) sent.end_ms = patch.endMs;
-          updatedSentences += 1;
+      const txOut = withImmediateTx(db, () => {
+        const row = stmt('SELECT * FROM articles WHERE id = ?').get(articleId);
+        if (!row) return { notFound: true };
+
+        const nextDurationSec = explicitDurationSec !== undefined ? explicitDurationSec : row.duration_sec;
+        const paragraphs = parseJsonSafe(row.paragraphs_json, []);
+        let updatedSentences = 0;
+        for (let pPos = 0; pPos < paragraphs.length; pPos++) {
+          const para = paragraphs[pPos];
+          if (!para || !Array.isArray(para.sentences)) continue;
+          const pIdx = Number.isInteger(para.index) ? para.index : pPos;
+          for (let sPos = 0; sPos < para.sentences.length; sPos++) {
+            const sent = para.sentences[sPos];
+            if (!sent || typeof sent !== 'object') continue;
+            const sIdx = Number.isInteger(sent.index) ? sent.index : sPos;
+            const patch = (typeof sent.id === 'string' && byId.get(sent.id)) || byCoord.get(`${pIdx}_${sIdx}`);
+            if (!patch) continue;
+            if (patch.startMs === null) delete sent.start_ms;
+            else if (patch.startMs !== undefined) sent.start_ms = patch.startMs;
+            if (patch.endMs === null) delete sent.end_ms;
+            else if (patch.endMs !== undefined) sent.end_ms = patch.endMs;
+            if (typeof sent.start_ms === 'number' && typeof sent.end_ms === 'number' && sent.end_ms < sent.start_ms) {
+              return { badRange: true };
+            }
+            updatedSentences += 1;
+          }
         }
-      }
 
-      const now = Date.now();
-      stmt(`
-        UPDATE articles SET paragraphs_json = ?, duration_sec = ?, updated_at = ?
-        WHERE id = ?
-      `).run(JSON.stringify(paragraphs), nextDurationSec, now, articleId);
+        const now = Date.now();
+        const upd = stmt(`
+          UPDATE articles SET paragraphs_json = ?, duration_sec = ?, updated_at = ?
+          WHERE id = ?
+        `).run(JSON.stringify(paragraphs), nextDurationSec, now, articleId);
+        if (upd.changes === 0) return { notFound: true };
 
-      const updatedRow = stmt('SELECT * FROM articles WHERE id = ?').get(articleId);
-      const anns = stmt('SELECT * FROM annotations WHERE article_id = ? ORDER BY updated_at DESC').all(articleId);
+        const updatedRow = stmt('SELECT * FROM articles WHERE id = ?').get(articleId);
+        const anns = stmt('SELECT * FROM annotations WHERE article_id = ? ORDER BY updated_at DESC').all(articleId);
+        return { updatedSentences, article: formatArticleDetail(updatedRow, anns) };
+      });
+
+      if (txOut.notFound) return fail(res, 404, '文章不存在');
+      if (txOut.badRange) return fail(res, 400, '非法时间区间：end_ms 不能小于 start_ms');
       return json(res, 200, {
         ok: true,
-        updated_sentences: updatedSentences,
-        article: formatArticleDetail(updatedRow, anns),
+        updated_sentences: txOut.updatedSentences,
+        article: txOut.article,
       });
     }
 
     if (subResource === 'progress' && method === 'PUT') {
       requireScope(principal, 'ingest');
-      const row = stmt('SELECT id FROM articles WHERE id = ?').get(articleId);
-      if (!row) return fail(res, 404, '文章不存在');
       const body = await readJSON(req, 64 * 1024);
       const progress = body.read_progress !== undefined ? Math.max(0, Math.min(1, Number(body.read_progress) || 0)) : undefined;
       const lastPara = body.last_paragraph_index !== undefined ? Math.max(0, Math.round(Number(body.last_paragraph_index) || 0)) : undefined;
@@ -4463,8 +5159,12 @@ async function handleRequest(req, res) {
       if (isArchived !== undefined) { sets.push('is_archived = ?'); vals.push(isArchived); }
       vals.push(articleId);
 
-      stmt(`UPDATE articles SET ${sets.join(', ')} WHERE id = ?`).run(...vals);
-      const updated = stmt('SELECT * FROM articles WHERE id = ?').get(articleId);
+      const updated = withImmediateTx(db, () => {
+        const upd = stmt(`UPDATE articles SET ${sets.join(', ')} WHERE id = ?`).run(...vals);
+        if (upd.changes === 0) return null;
+        return stmt(`SELECT ${ARTICLE_SUMMARY_COLS} FROM articles WHERE id = ?`).get(articleId);
+      });
+      if (!updated) return fail(res, 404, '文章不存在');
       return json(res, 200, { ok: true, article: formatArticleSummary(updated) });
     }
 
@@ -4478,8 +5178,6 @@ async function handleRequest(req, res) {
 
     if (subResource === 'annotations' && method === 'PUT') {
       requireScope(principal, 'ingest');
-      const row = stmt('SELECT id FROM articles WHERE id = ?').get(articleId);
-      if (!row) return fail(res, 404, '文章不存在');
       const body = await readJSON(req, 512 * 1024);
       const scopeType = String(body.scope_type || '').trim();
       const rangeKey = String(body.range_key || '').trim().slice(0, 128);
@@ -4494,24 +5192,25 @@ async function handleRequest(req, res) {
       if (!rangeKey || !engineId || !resultText) return fail(res, 400, '缺少 range_key / engine_id / result_text');
 
       const now = Date.now();
-      const existing = stmt(`
-        SELECT id FROM annotations
-        WHERE article_id = ? AND scope_type = ? AND range_key = ? AND kind = ? AND engine_id = ?
-      `).get(articleId, scopeType, rangeKey, kind, engineId);
-
-      const id = existing ? existing.id : randomUUID();
-      if (existing) {
-        stmt(`
-          UPDATE annotations SET source_text = ?, result_text = ?, meta_json = ?, updated_at = ?
-          WHERE id = ?
-        `).run(sourceText, resultText, JSON.stringify(meta), now, id);
-      } else {
+      const saved = withImmediateTx(db, () => {
+        const exists = stmt('SELECT id FROM articles WHERE id = ?').get(articleId);
+        if (!exists) return null;
+        const candidateId = randomUUID();
         stmt(`
           INSERT INTO annotations (id, article_id, scope_type, range_key, kind, engine_id, source_text, result_text, meta_json, created_at, updated_at)
           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-        `).run(id, articleId, scopeType, rangeKey, kind, engineId, sourceText, resultText, JSON.stringify(meta), now, now);
-      }
-      const saved = stmt('SELECT * FROM annotations WHERE id = ?').get(id);
+          ON CONFLICT(article_id, scope_type, range_key, kind, engine_id) DO UPDATE SET
+            source_text = excluded.source_text,
+            result_text = excluded.result_text,
+            meta_json = excluded.meta_json,
+            updated_at = excluded.updated_at
+        `).run(candidateId, articleId, scopeType, rangeKey, kind, engineId, sourceText, resultText, JSON.stringify(meta), now, now);
+        return stmt(`
+          SELECT * FROM annotations
+          WHERE article_id = ? AND scope_type = ? AND range_key = ? AND kind = ? AND engine_id = ?
+        `).get(articleId, scopeType, rangeKey, kind, engineId);
+      });
+      if (!saved) return fail(res, 404, '文章不存在');
       return json(res, 200, { ok: true, annotation: formatAnnotation(saved) });
     }
   }
@@ -4528,17 +5227,39 @@ async function handleRequest(req, res) {
     return json(res, 200, { ok: true, items: rows.map(formatVocab) });
   }
 
+  const parseVocabNumericFields = body => {
+    const nums = {
+      stability: parseOptionalFiniteNumber(body.stability),
+      difficulty: parseOptionalFiniteNumber(body.difficulty),
+      reps: parseOptionalFiniteNumber(body.reps),
+      lapses: parseOptionalFiniteNumber(body.lapses),
+      scheduled_days: parseOptionalFiniteNumber(body.scheduled_days),
+      due_at: parseOptionalFiniteNumber(body.due_at),
+      last_reviewed_at: parseOptionalFiniteNumber(body.last_reviewed_at),
+      review_count: parseOptionalFiniteNumber(body.review_count),
+      updated_at: parseOptionalFiniteNumber(body.updated_at),
+      paragraph_index: parseOptionalFiniteNumber(body.paragraph_index),
+    };
+    for (const [k, v] of Object.entries(nums)) {
+      if (v !== undefined && Number.isNaN(v)) {
+        throw httpError(400, `生词数值字段 ${k} 格式非法`);
+      }
+    }
+    return nums;
+  };
+
   if (method === 'POST' && sub === '/vocab') {
     requireScope(principal, 'ingest');
     const body = await readJSON(req, 256 * 1024);
     const term = String(body.term || '').trim().slice(0, 120);
     if (!term) return fail(res, 400, '缺少词条 term');
+    const nums = parseVocabNumericFields(body);
     const normalized = term.toLowerCase().replace(/\s+/g, ' ');
     const itemType = body.item_type === 'phrase' || normalized.includes(' ') ? 'phrase' : 'word';
     const rawStatus = ['new', 'learning', 'mastered'].includes(body.status) ? body.status : 'new';
     const phonetic = String(body.phonetic || '').trim().slice(0, 120);
-    const meaning = String(body.meaning || '').trim().slice(0, 1500);
-    const aiNote = String(body.ai_note || '').trim().slice(0, 8000);
+    const meaning = typeof body.meaning === 'string' ? body.meaning.trim().slice(0, 1500) : '';
+    const aiNote = typeof body.ai_note === 'string' ? body.ai_note.trim().slice(0, 8000) : '';
     const contextSentence = String(body.context_sentence || '').trim().slice(0, 2000);
     const sourceArticleId = body.source_article_id ? String(body.source_article_id).trim().slice(0, 64) : null;
     const sourceTitle = String(body.source_title || '').trim().slice(0, 240);
@@ -4560,168 +5281,235 @@ async function handleRequest(req, res) {
         source_platform: sourcePlatform,
         source_author: sourceAuthor,
         sentence: contextSentence,
-        paragraph_index: body.paragraph_index,
+        paragraph_index: nums.paragraph_index,
         seen_at: now,
       }, now);
       if (singleEnc) incomingEncounters.push(singleEnc);
     }
 
-    const hasExplicitFsrs = ALLOWED_FSRS_STATES.has(body.fsrs_state)
-      || Number.isFinite(Number(body.stability))
-      || Number.isFinite(Number(body.reps));
+    const hasExplicitFsrs =
+      ALLOWED_FSRS_STATES.has(body.fsrs_state)
+      || nums.stability !== undefined
+      || nums.difficulty !== undefined
+      || nums.reps !== undefined
+      || nums.lapses !== undefined
+      || nums.scheduled_days !== undefined
+      || nums.due_at !== undefined
+      || nums.last_reviewed_at !== undefined;
 
-    const existing = stmt('SELECT * FROM vocab WHERE normalized_term = ?').get(normalized);
-    if (existing) {
-      const existingEncounters = parseEncountersFromRow(existing);
-      const mergedEncounters = mergeEncountersList(existingEncounters, incomingEncounters);
-      const primaryEnc = mergedEncounters[0] || null;
+    const outcome = withImmediateTx(db, () => {
+      const existing = stmt('SELECT * FROM vocab WHERE normalized_term = ?').get(normalized);
+      if (existing) {
+        const exUpdatedAt = Number(existing.updated_at || 0);
+        const isFreshPayload = nums.updated_at === undefined || nums.updated_at >= exUpdatedAt;
+        const hasExplicitUpdatedAtFresh = nums.updated_at !== undefined && nums.updated_at >= exUpdatedAt;
 
-      let nextFsrsState = ALLOWED_FSRS_STATES.has(existing.fsrs_state) ? existing.fsrs_state : 'new';
-      let nextStability = Number(existing.stability || 0);
-      let nextDifficulty = Number(existing.difficulty || 0);
-      let nextReps = Number(existing.reps || 0);
-      let nextLapses = Number(existing.lapses || 0);
-      let nextDueAt = Number(existing.due_at || existing.created_at || now);
-      let nextLastReviewedAt = existing.last_reviewed_at ?? null;
-      let nextScheduledDays = Number(existing.scheduled_days || 0);
-      let nextReviewCount = Number(existing.review_count || 0);
-      let nextStatus = existing.status;
+        const existingEncounters = parseEncountersFromRow(existing);
+        const mergedEncounters = mergeEncountersList(existingEncounters, incomingEncounters);
+        const primaryEnc = mergedEncounters[0] || null;
 
-      if (hasExplicitFsrs) {
-        const inLastRev = body.last_reviewed_at !== undefined && body.last_reviewed_at !== null
-          ? Number(body.last_reviewed_at)
-          : 0;
-        const exLastRev = nextLastReviewedAt ? Number(nextLastReviewedAt) : 0;
-        const inReps = Math.max(0, Math.round(Number(body.reps || 0)));
-        if (inLastRev >= exLastRev && (inReps > 0 || nextReps === 0)) {
-          nextFsrsState = ALLOWED_FSRS_STATES.has(body.fsrs_state) ? body.fsrs_state : nextFsrsState;
-          nextStability = Math.max(0, Math.min(36500, Number(body.stability ?? nextStability) || 0));
-          nextDifficulty = Math.max(0, Math.min(10, Number(body.difficulty ?? nextDifficulty) || 0));
-          nextReps = Math.max(nextReps, inReps);
-          nextLapses = Math.max(0, Math.round(Number(body.lapses ?? nextLapses) || 0));
-          nextScheduledDays = Math.max(0, Math.min(36500, Number(body.scheduled_days ?? nextScheduledDays) || 0));
-          if (Number.isFinite(Number(body.due_at)) && Number(body.due_at) > 0) {
-            nextDueAt = Math.round(Number(body.due_at));
+        let nextFsrsState = ALLOWED_FSRS_STATES.has(existing.fsrs_state) ? existing.fsrs_state : 'new';
+        let nextStability = Number(existing.stability || 0);
+        let nextDifficulty = Number(existing.difficulty || 0);
+        let nextReps = Number(existing.reps || 0);
+        let nextLapses = Number(existing.lapses || 0);
+        let nextDueAt = Number(existing.due_at || existing.created_at || now);
+        let nextLastReviewedAt = existing.last_reviewed_at ?? null;
+        let nextScheduledDays = Number(existing.scheduled_days || 0);
+        let nextReviewCount = Number(existing.review_count || 0);
+        let nextStatus = existing.status;
+
+        const exLastRev = nextLastReviewedAt !== null && nextLastReviewedAt !== undefined ? Number(nextLastReviewedAt) : 0;
+        const inLastRev = nums.last_reviewed_at !== undefined ? Math.round(nums.last_reviewed_at) : undefined;
+        const inReps = nums.reps !== undefined ? Math.max(0, Math.round(nums.reps)) : undefined;
+        const isExplicitResetToNew =
+          body.fsrs_state === 'new'
+          && inReps === 0
+          && (body.status === undefined || body.status === 'new')
+          && hasExplicitUpdatedAtFresh;
+
+        if (hasExplicitFsrs) {
+          if (isExplicitResetToNew) {
+            nextFsrsState = 'new';
+            nextStability = 0;
+            nextDifficulty = 0;
+            nextReps = 0;
+            nextLapses = nums.lapses !== undefined ? Math.max(0, Math.round(nums.lapses)) : 0;
+            nextScheduledDays = 0;
+            nextDueAt = nums.due_at !== undefined && nums.due_at > 0 ? Math.round(nums.due_at) : Number(existing.created_at || now);
+            nextLastReviewedAt = null;
+            nextReviewCount = nums.review_count !== undefined ? Math.max(0, Math.round(nums.review_count)) : 0;
+            nextStatus = 'new';
+          } else if (exLastRev === 0 || (inLastRev !== undefined && inLastRev > 0 && inLastRev >= exLastRev)) {
+            if (ALLOWED_FSRS_STATES.has(body.fsrs_state)) nextFsrsState = body.fsrs_state;
+            if (nums.stability !== undefined) nextStability = Math.max(0, Math.min(36500, nums.stability));
+            if (nums.difficulty !== undefined) nextDifficulty = Math.max(0, Math.min(10, nums.difficulty));
+            if (inReps !== undefined) nextReps = Math.max(nextReps, inReps);
+            if (nums.lapses !== undefined) nextLapses = Math.max(0, Math.round(nums.lapses));
+            if (nums.scheduled_days !== undefined) nextScheduledDays = Math.max(0, Math.min(36500, nums.scheduled_days));
+            if (nums.due_at !== undefined && nums.due_at > 0) {
+              nextDueAt = Math.round(nums.due_at);
+            }
+            if (inLastRev !== undefined && inLastRev > 0) {
+              nextLastReviewedAt = inLastRev;
+            }
+            if (nextFsrsState === 'new' && nextReps === 0 && exLastRev === 0) {
+              nextLastReviewedAt = null;
+              nextStatus = 'new';
+            } else {
+              nextReviewCount = Math.max(
+                nextReviewCount,
+                nums.review_count !== undefined ? Math.round(nums.review_count) : 0,
+                nextReps,
+              );
+              nextStatus = deriveVocabStatusFromFSRS(nextFsrsState, nextStability, nextScheduledDays);
+            }
           }
-          if (inLastRev > 0) {
-            nextLastReviewedAt = Math.round(inLastRev);
-          }
-          nextReviewCount = Math.max(nextReviewCount, Math.round(Number(body.review_count || 0)), nextReps);
-          nextStatus = deriveVocabStatusFromFSRS(nextFsrsState, nextStability, nextScheduledDays);
+        } else if (body.status === 'new' && hasExplicitUpdatedAtFresh) {
+          nextFsrsState = 'new';
+          nextStability = 0;
+          nextDifficulty = 0;
+          nextReps = 0;
+          nextLapses = 0;
+          nextScheduledDays = 0;
+          nextDueAt = Number(existing.created_at || now);
+          nextLastReviewedAt = null;
+          nextReviewCount = 0;
+          nextStatus = 'new';
+        } else if (body.status && ['new', 'learning', 'mastered'].includes(body.status) && nextReps === 0 && isFreshPayload) {
+          nextStatus = body.status;
         }
-      } else if (body.status && ['new', 'learning', 'mastered'].includes(body.status) && nextReps === 0) {
-        nextStatus = body.status;
+
+        let nextAiNote = existing.ai_note;
+        if (typeof body.ai_note === 'string') {
+          if (aiNote === '') {
+            if (hasExplicitUpdatedAtFresh) nextAiNote = '';
+          } else if (isFreshPayload || !existing.ai_note) {
+            nextAiNote = aiNote;
+          }
+        }
+
+        let nextMeaning = existing.meaning;
+        if (typeof body.meaning === 'string' && meaning) {
+          if (isFreshPayload || !existing.meaning) nextMeaning = meaning;
+        }
+
+        const nextUpdatedAt = Math.max(now, exUpdatedAt, nums.updated_at !== undefined ? Math.round(nums.updated_at) : 0);
+
+        stmt(`
+          UPDATE vocab SET
+            term = ?, phonetic = ?, meaning = ?, ai_note = ?, status = ?,
+            context_sentence = ?, source_article_id = ?, source_title = ?,
+            source_platform = ?, source_author = ?, encounters_json = ?,
+            review_count = ?, fsrs_state = ?, stability = ?, difficulty = ?,
+            reps = ?, lapses = ?, due_at = ?, last_reviewed_at = ?, scheduled_days = ?,
+            updated_at = ?
+          WHERE id = ?
+        `).run(
+          term,
+          phonetic || existing.phonetic,
+          nextMeaning,
+          nextAiNote,
+          nextStatus,
+          existing.context_sentence || contextSentence || (primaryEnc?.sentence ?? ''),
+          existing.source_article_id || sourceArticleId || (primaryEnc?.article_id ?? null),
+          existing.source_title || sourceTitle || (primaryEnc?.article_title ?? ''),
+          existing.source_platform || sourcePlatform || (primaryEnc?.source_platform ?? ''),
+          existing.source_author || sourceAuthor || (primaryEnc?.source_author ?? ''),
+          JSON.stringify(mergedEncounters),
+          nextReviewCount,
+          nextFsrsState,
+          nextStability,
+          nextDifficulty,
+          nextReps,
+          nextLapses,
+          nextDueAt,
+          nextLastReviewedAt,
+          nextScheduledDays,
+          nextUpdatedAt,
+          existing.id,
+        );
+        const updated = stmt('SELECT * FROM vocab WHERE id = ?').get(existing.id);
+        return { status: 200, action: 'updated', item: formatVocab(updated) };
       }
 
+      const id = randomUUID();
+      const dedupedInitialEncounters = mergeEncountersList([], incomingEncounters);
+      const primaryEnc = dedupedInitialEncounters[0] || null;
+      const baseReviewCount = nums.review_count !== undefined ? Math.max(0, Math.round(nums.review_count)) : 0;
+      const migratedInit = migrateLegacyVocabFSRS({
+        status: rawStatus,
+        reviewCount: baseReviewCount,
+        createdAt: now,
+        updatedAt: now,
+      });
+      const initFsrsState = ALLOWED_FSRS_STATES.has(body.fsrs_state) ? body.fsrs_state : migratedInit.fsrs_state;
+      const initStability = nums.stability !== undefined
+        ? Math.max(0, Math.min(36500, nums.stability))
+        : migratedInit.stability;
+      const initDifficulty = nums.difficulty !== undefined
+        ? Math.max(0, Math.min(10, nums.difficulty))
+        : migratedInit.difficulty;
+      const initReps = nums.reps !== undefined
+        ? Math.max(0, Math.round(nums.reps))
+        : migratedInit.reps;
+      const initLapses = nums.lapses !== undefined
+        ? Math.max(0, Math.round(nums.lapses))
+        : migratedInit.lapses;
+      const initScheduledDays = nums.scheduled_days !== undefined
+        ? Math.max(0, Math.min(36500, nums.scheduled_days))
+        : migratedInit.scheduled_days;
+      const initDueAt = nums.due_at !== undefined && nums.due_at > 0
+        ? Math.round(nums.due_at)
+        : migratedInit.due_at;
+      const initLastReviewedAt = nums.last_reviewed_at !== undefined && nums.last_reviewed_at > 0
+        ? Math.round(nums.last_reviewed_at)
+        : (initFsrsState === 'new' && initReps === 0 ? null : migratedInit.last_reviewed_at);
+      const initReviewCount = Math.max(0, baseReviewCount, initReps);
+      const initStatus = hasExplicitFsrs
+        ? deriveVocabStatusFromFSRS(initFsrsState, initStability, initScheduledDays)
+        : rawStatus;
+      const initUpdatedAt = nums.updated_at !== undefined && nums.updated_at > 0 ? Math.max(now, Math.round(nums.updated_at)) : now;
+
       stmt(`
-        UPDATE vocab SET
-          term = ?, phonetic = ?, meaning = ?, ai_note = ?, status = ?,
-          context_sentence = ?, source_article_id = ?, source_title = ?,
-          source_platform = ?, source_author = ?, encounters_json = ?,
-          review_count = ?, fsrs_state = ?, stability = ?, difficulty = ?,
-          reps = ?, lapses = ?, due_at = ?, last_reviewed_at = ?, scheduled_days = ?,
-          updated_at = ?
-        WHERE id = ?
+        INSERT INTO vocab (
+          id, term, normalized_term, item_type, phonetic, meaning, ai_note, status,
+          context_sentence, source_article_id, source_title, source_platform, source_author,
+          encounters_json, review_count, fsrs_state, stability, difficulty, reps, lapses,
+          due_at, last_reviewed_at, scheduled_days, created_at, updated_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
       `).run(
+        id,
         term,
-        phonetic || existing.phonetic,
-        meaning || existing.meaning,
-        aiNote || existing.ai_note,
-        nextStatus,
-        existing.context_sentence || contextSentence || (primaryEnc?.sentence ?? ''),
-        existing.source_article_id || sourceArticleId || (primaryEnc?.article_id ?? null),
-        existing.source_title || sourceTitle || (primaryEnc?.article_title ?? ''),
-        existing.source_platform || sourcePlatform || (primaryEnc?.source_platform ?? ''),
-        existing.source_author || sourceAuthor || (primaryEnc?.source_author ?? ''),
-        JSON.stringify(mergedEncounters),
-        nextReviewCount,
-        nextFsrsState,
-        nextStability,
-        nextDifficulty,
-        nextReps,
-        nextLapses,
-        nextDueAt,
-        nextLastReviewedAt,
-        nextScheduledDays,
+        normalized,
+        itemType,
+        phonetic,
+        meaning,
+        aiNote,
+        initStatus,
+        contextSentence || (primaryEnc?.sentence ?? ''),
+        sourceArticleId || (primaryEnc?.article_id ?? null),
+        sourceTitle || (primaryEnc?.article_title ?? ''),
+        sourcePlatform || (primaryEnc?.source_platform ?? ''),
+        sourceAuthor || (primaryEnc?.source_author ?? ''),
+        JSON.stringify(dedupedInitialEncounters),
+        initReviewCount,
+        initFsrsState,
+        initStability,
+        initDifficulty,
+        initReps,
+        initLapses,
+        initDueAt,
+        initLastReviewedAt,
+        initScheduledDays,
         now,
-        existing.id,
+        initUpdatedAt,
       );
-      const updated = stmt('SELECT * FROM vocab WHERE id = ?').get(existing.id);
-      return json(res, 200, { ok: true, action: 'updated', item: formatVocab(updated) });
-    }
-
-    const id = randomUUID();
-    const dedupedInitialEncounters = mergeEncountersList([], incomingEncounters);
-    const primaryEnc = dedupedInitialEncounters[0] || null;
-    const migratedInit = migrateLegacyVocabFSRS({
-      status: rawStatus,
-      reviewCount: Number(body.review_count || 0),
-      createdAt: now,
-      updatedAt: now,
+      const created = stmt('SELECT * FROM vocab WHERE id = ?').get(id);
+      return { status: 201, action: 'created', item: formatVocab(created) };
     });
-    const initFsrsState = ALLOWED_FSRS_STATES.has(body.fsrs_state) ? body.fsrs_state : migratedInit.fsrs_state;
-    const initStability = Number.isFinite(Number(body.stability))
-      ? Math.max(0, Math.min(36500, Number(body.stability)))
-      : migratedInit.stability;
-    const initDifficulty = Number.isFinite(Number(body.difficulty))
-      ? Math.max(0, Math.min(10, Number(body.difficulty)))
-      : migratedInit.difficulty;
-    const initReps = Number.isFinite(Number(body.reps))
-      ? Math.max(0, Math.round(Number(body.reps)))
-      : migratedInit.reps;
-    const initLapses = Number.isFinite(Number(body.lapses))
-      ? Math.max(0, Math.round(Number(body.lapses)))
-      : migratedInit.lapses;
-    const initScheduledDays = Number.isFinite(Number(body.scheduled_days))
-      ? Math.max(0, Math.min(36500, Number(body.scheduled_days)))
-      : migratedInit.scheduled_days;
-    const initDueAt = Number.isFinite(Number(body.due_at)) && Number(body.due_at) > 0
-      ? Math.round(Number(body.due_at))
-      : migratedInit.due_at;
-    const initLastReviewedAt = body.last_reviewed_at !== undefined && body.last_reviewed_at !== null && Number.isFinite(Number(body.last_reviewed_at))
-      ? Math.round(Number(body.last_reviewed_at))
-      : migratedInit.last_reviewed_at;
-    const initReviewCount = Math.max(0, Math.round(Number(body.review_count || 0)), initReps);
-    const initStatus = hasExplicitFsrs
-      ? deriveVocabStatusFromFSRS(initFsrsState, initStability, initScheduledDays)
-      : rawStatus;
 
-    stmt(`
-      INSERT INTO vocab (
-        id, term, normalized_term, item_type, phonetic, meaning, ai_note, status,
-        context_sentence, source_article_id, source_title, source_platform, source_author,
-        encounters_json, review_count, fsrs_state, stability, difficulty, reps, lapses,
-        due_at, last_reviewed_at, scheduled_days, created_at, updated_at
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-    `).run(
-      id,
-      term,
-      normalized,
-      itemType,
-      phonetic,
-      meaning,
-      aiNote,
-      initStatus,
-      contextSentence || (primaryEnc?.sentence ?? ''),
-      sourceArticleId || (primaryEnc?.article_id ?? null),
-      sourceTitle || (primaryEnc?.article_title ?? ''),
-      sourcePlatform || (primaryEnc?.source_platform ?? ''),
-      sourceAuthor || (primaryEnc?.source_author ?? ''),
-      JSON.stringify(dedupedInitialEncounters),
-      initReviewCount,
-      initFsrsState,
-      initStability,
-      initDifficulty,
-      initReps,
-      initLapses,
-      initDueAt,
-      initLastReviewedAt,
-      initScheduledDays,
-      now,
-      now,
-    );
-    const created = stmt('SELECT * FROM vocab WHERE id = ?').get(id);
-    return json(res, 201, { ok: true, action: 'created', item: formatVocab(created) });
+    return json(res, outcome.status, { ok: true, action: outcome.action, item: outcome.item });
   }
 
   const vocabMatch = /^\/vocab\/([A-Za-z0-9_-]{8,64})$/.exec(sub);
@@ -4729,96 +5517,169 @@ async function handleRequest(req, res) {
     const vocabId = vocabMatch[1];
     if (method === 'PATCH') {
       requireScope(principal, 'ingest');
-      const existing = stmt('SELECT * FROM vocab WHERE id = ?').get(vocabId);
-      if (!existing) return fail(res, 404, '生词不存在');
       const body = await readJSON(req, 256 * 1024);
+      const nums = parseVocabNumericFields(body);
       const now = Date.now();
-      const meaning = typeof body.meaning === 'string' ? body.meaning.trim().slice(0, 1500) : existing.meaning;
-      const aiNote = typeof body.ai_note === 'string' ? body.ai_note.trim().slice(0, 8000) : existing.ai_note;
 
-      const existingEncounters = parseEncountersFromRow(existing);
-      const incomingEncounters = Array.isArray(body.encounters)
-        ? body.encounters.slice(0, 40).map(e => normalizeEncounterObject(e, now)).filter(Boolean)
-        : [];
-      const mergedEncounters = mergeEncountersList(existingEncounters, incomingEncounters);
+      const updatedItem = withImmediateTx(db, () => {
+        const existing = stmt('SELECT * FROM vocab WHERE id = ?').get(vocabId);
+        if (!existing) return null;
 
-      let nextFsrsState = ALLOWED_FSRS_STATES.has(existing.fsrs_state) ? existing.fsrs_state : 'new';
-      let nextStability = Number(existing.stability || 0);
-      let nextDifficulty = Number(existing.difficulty || 0);
-      let nextReps = Number(existing.reps || 0);
-      let nextLapses = Number(existing.lapses || 0);
-      let nextDueAt = Number(existing.due_at || existing.created_at || now);
-      let nextLastReviewedAt = existing.last_reviewed_at ?? null;
-      let nextScheduledDays = Number(existing.scheduled_days || 0);
-      let nextReviewCount = body.increment_review
-        ? Number(existing.review_count || 0) + 1
-        : (Number.isFinite(Number(body.review_count)) ? Math.max(Number(existing.review_count || 0), Math.round(Number(body.review_count))) : Number(existing.review_count || 0));
-      let nextStatus = ['new', 'learning', 'mastered'].includes(body.status) ? body.status : existing.status;
+        const exUpdatedAt = Number(existing.updated_at || 0);
+        const isFreshPayload = nums.updated_at === undefined || nums.updated_at >= exUpdatedAt;
+        const hasExplicitUpdatedAtFresh = nums.updated_at !== undefined && nums.updated_at >= exUpdatedAt;
 
-      const hasExplicitFsrs = ALLOWED_FSRS_STATES.has(body.fsrs_state)
-        || Number.isFinite(Number(body.stability))
-        || Number.isFinite(Number(body.reps))
-        || Number.isFinite(Number(body.due_at));
-
-      if (hasExplicitFsrs) {
-        const inLastRev = body.last_reviewed_at !== undefined && body.last_reviewed_at !== null && Number.isFinite(Number(body.last_reviewed_at))
-          ? Math.round(Number(body.last_reviewed_at))
-          : 0;
-        const exLastRev = nextLastReviewedAt ? Number(nextLastReviewedAt) : 0;
-        if (exLastRev === 0 || inLastRev === 0 || inLastRev >= exLastRev) {
-          if (ALLOWED_FSRS_STATES.has(body.fsrs_state)) nextFsrsState = body.fsrs_state;
-          if (Number.isFinite(Number(body.stability))) nextStability = Math.max(0, Math.min(36500, Number(body.stability)));
-          if (Number.isFinite(Number(body.difficulty))) nextDifficulty = Math.max(0, Math.min(10, Number(body.difficulty)));
-          if (Number.isFinite(Number(body.reps))) nextReps = Math.max(0, Math.round(Number(body.reps)));
-          if (Number.isFinite(Number(body.lapses))) nextLapses = Math.max(0, Math.round(Number(body.lapses)));
-          if (Number.isFinite(Number(body.scheduled_days))) nextScheduledDays = Math.max(0, Math.min(36500, Number(body.scheduled_days)));
-          if (Number.isFinite(Number(body.due_at)) && Number(body.due_at) > 0) nextDueAt = Math.round(Number(body.due_at));
-          if (inLastRev > 0) nextLastReviewedAt = inLastRev;
-          nextReviewCount = Math.max(nextReviewCount, nextReps);
-          nextStatus = deriveVocabStatusFromFSRS(nextFsrsState, nextStability, nextScheduledDays);
+        let meaning = existing.meaning;
+        if (typeof body.meaning === 'string') {
+          const trimmedMeaning = body.meaning.trim().slice(0, 1500);
+          if (isFreshPayload || (!existing.meaning && trimmedMeaning)) {
+            meaning = trimmedMeaning;
+          }
         }
-      } else if (body.increment_review || (body.status && body.status !== existing.status)) {
-        const legacyMig = migrateLegacyVocabFSRS({
-          status: nextStatus,
-          reviewCount: nextReviewCount,
-          createdAt: existing.created_at,
-          updatedAt: now,
-        });
-        nextFsrsState = legacyMig.fsrs_state;
-        nextStability = legacyMig.stability;
-        nextDifficulty = legacyMig.difficulty;
-        nextReps = legacyMig.reps;
-        nextScheduledDays = legacyMig.scheduled_days;
-        nextDueAt = legacyMig.due_at;
-        nextLastReviewedAt = legacyMig.last_reviewed_at;
-      }
 
-      stmt(`
-        UPDATE vocab SET
-          status = ?, meaning = ?, ai_note = ?, encounters_json = ?,
-          review_count = ?, fsrs_state = ?, stability = ?, difficulty = ?,
-          reps = ?, lapses = ?, due_at = ?, last_reviewed_at = ?,
-          scheduled_days = ?, updated_at = ?
-        WHERE id = ?
-      `).run(
-        nextStatus,
-        meaning,
-        aiNote,
-        JSON.stringify(mergedEncounters),
-        nextReviewCount,
-        nextFsrsState,
-        nextStability,
-        nextDifficulty,
-        nextReps,
-        nextLapses,
-        nextDueAt,
-        nextLastReviewedAt,
-        nextScheduledDays,
-        now,
-        vocabId,
-      );
-      const updated = stmt('SELECT * FROM vocab WHERE id = ?').get(vocabId);
-      return json(res, 200, { ok: true, item: formatVocab(updated) });
+        let aiNote = existing.ai_note;
+        if (typeof body.ai_note === 'string') {
+          const trimmedNote = body.ai_note.trim().slice(0, 8000);
+          if (trimmedNote === '') {
+            if (isFreshPayload) aiNote = '';
+          } else if (isFreshPayload || !existing.ai_note) {
+            aiNote = trimmedNote;
+          }
+        }
+
+        const existingEncounters = parseEncountersFromRow(existing);
+        const incomingEncounters = Array.isArray(body.encounters)
+          ? body.encounters.slice(0, 40).map(e => normalizeEncounterObject(e, now)).filter(Boolean)
+          : [];
+        const mergedEncounters = mergeEncountersList(existingEncounters, incomingEncounters);
+
+        let nextFsrsState = ALLOWED_FSRS_STATES.has(existing.fsrs_state) ? existing.fsrs_state : 'new';
+        let nextStability = Number(existing.stability || 0);
+        let nextDifficulty = Number(existing.difficulty || 0);
+        let nextReps = Number(existing.reps || 0);
+        let nextLapses = Number(existing.lapses || 0);
+        let nextDueAt = Number(existing.due_at || existing.created_at || now);
+        let nextLastReviewedAt = existing.last_reviewed_at ?? null;
+        let nextScheduledDays = Number(existing.scheduled_days || 0);
+        let nextReviewCount = body.increment_review
+          ? Number(existing.review_count || 0) + 1
+          : (nums.review_count !== undefined
+              ? Math.max(Number(existing.review_count || 0), Math.round(nums.review_count))
+              : Number(existing.review_count || 0));
+        let nextStatus = existing.status;
+
+        const hasExplicitFsrs =
+          ALLOWED_FSRS_STATES.has(body.fsrs_state)
+          || nums.stability !== undefined
+          || nums.difficulty !== undefined
+          || nums.reps !== undefined
+          || nums.lapses !== undefined
+          || nums.scheduled_days !== undefined
+          || nums.due_at !== undefined
+          || nums.last_reviewed_at !== undefined;
+
+        const exLastRev = nextLastReviewedAt !== null && nextLastReviewedAt !== undefined ? Number(nextLastReviewedAt) : 0;
+        const inLastRev = nums.last_reviewed_at !== undefined ? Math.round(nums.last_reviewed_at) : undefined;
+        const inReps = nums.reps !== undefined ? Math.max(0, Math.round(nums.reps)) : undefined;
+        const isExplicitResetToNew =
+          body.fsrs_state === 'new'
+          && inReps === 0
+          && (body.status === undefined || body.status === 'new')
+          && hasExplicitUpdatedAtFresh;
+
+        if (hasExplicitFsrs) {
+          if (isExplicitResetToNew) {
+            nextFsrsState = 'new';
+            nextStability = 0;
+            nextDifficulty = 0;
+            nextReps = 0;
+            nextLapses = nums.lapses !== undefined ? Math.max(0, Math.round(nums.lapses)) : 0;
+            nextScheduledDays = 0;
+            nextDueAt = nums.due_at !== undefined && nums.due_at > 0 ? Math.round(nums.due_at) : Number(existing.created_at || now);
+            nextLastReviewedAt = null;
+            nextReviewCount = nums.review_count !== undefined ? Math.max(0, Math.round(nums.review_count)) : 0;
+            nextStatus = 'new';
+          } else if (exLastRev === 0 || (inLastRev !== undefined && inLastRev > 0 && inLastRev >= exLastRev)) {
+            if (ALLOWED_FSRS_STATES.has(body.fsrs_state)) nextFsrsState = body.fsrs_state;
+            if (nums.stability !== undefined) nextStability = Math.max(0, Math.min(36500, nums.stability));
+            if (nums.difficulty !== undefined) nextDifficulty = Math.max(0, Math.min(10, nums.difficulty));
+            if (inReps !== undefined) nextReps = inReps;
+            if (nums.lapses !== undefined) nextLapses = Math.max(0, Math.round(nums.lapses));
+            if (nums.scheduled_days !== undefined) nextScheduledDays = Math.max(0, Math.min(36500, nums.scheduled_days));
+            if (nums.due_at !== undefined && nums.due_at > 0) nextDueAt = Math.round(nums.due_at);
+            if (inLastRev !== undefined && inLastRev > 0) nextLastReviewedAt = inLastRev;
+            if (nextFsrsState === 'new' && nextReps === 0 && exLastRev === 0) {
+              nextLastReviewedAt = null;
+              nextStatus = 'new';
+            } else {
+              nextReviewCount = Math.max(nextReviewCount, nextReps);
+              nextStatus = deriveVocabStatusFromFSRS(nextFsrsState, nextStability, nextScheduledDays);
+            }
+          }
+        } else if (body.status === 'new' && !body.increment_review && (exLastRev === 0 || hasExplicitUpdatedAtFresh)) {
+          nextFsrsState = 'new';
+          nextStability = 0;
+          nextDifficulty = 0;
+          nextReps = 0;
+          nextLapses = 0;
+          nextScheduledDays = 0;
+          nextDueAt = Number(existing.created_at || now);
+          nextLastReviewedAt = null;
+          nextReviewCount = 0;
+          nextStatus = 'new';
+        } else if (
+          body.increment_review
+          || (body.status && ['learning', 'mastered'].includes(body.status) && body.status !== existing.status && isFreshPayload)
+        ) {
+          const requestedStatus = ['new', 'learning', 'mastered'].includes(body.status) ? body.status : existing.status;
+          const legacyMig = migrateLegacyVocabFSRS({
+            status: requestedStatus,
+            reviewCount: nextReviewCount,
+            createdAt: existing.created_at,
+            updatedAt: now,
+          });
+          nextStatus = requestedStatus;
+          nextFsrsState = legacyMig.fsrs_state;
+          nextStability = legacyMig.stability;
+          nextDifficulty = legacyMig.difficulty;
+          nextReps = legacyMig.reps;
+          nextScheduledDays = legacyMig.scheduled_days;
+          nextDueAt = legacyMig.due_at;
+          nextLastReviewedAt = legacyMig.last_reviewed_at;
+        }
+
+        const nextUpdatedAt = Math.max(now, exUpdatedAt, nums.updated_at !== undefined ? Math.round(nums.updated_at) : 0);
+
+        stmt(`
+          UPDATE vocab SET
+            status = ?, meaning = ?, ai_note = ?, encounters_json = ?,
+            review_count = ?, fsrs_state = ?, stability = ?, difficulty = ?,
+            reps = ?, lapses = ?, due_at = ?, last_reviewed_at = ?,
+            scheduled_days = ?, updated_at = ?
+          WHERE id = ?
+        `).run(
+          nextStatus,
+          meaning,
+          aiNote,
+          JSON.stringify(mergedEncounters),
+          nextReviewCount,
+          nextFsrsState,
+          nextStability,
+          nextDifficulty,
+          nextReps,
+          nextLapses,
+          nextDueAt,
+          nextLastReviewedAt,
+          nextScheduledDays,
+          nextUpdatedAt,
+          vocabId,
+        );
+        const updated = stmt('SELECT * FROM vocab WHERE id = ?').get(vocabId);
+        return formatVocab(updated);
+      });
+
+      if (!updatedItem) return fail(res, 404, '生词不存在');
+      return json(res, 200, { ok: true, item: updatedItem });
     }
     if (method === 'DELETE') {
       requireScope(principal, 'ingest');
@@ -4831,7 +5692,46 @@ async function handleRequest(req, res) {
   return fail(res, 404, 'Not Found');
 }
 
+const PRUNE_TOKEN_RETENTION_MS = 30 * DAY_MS;
+
+function runPeriodicMaintenance(now = Date.now()) {
+  const cutoff = now - PRUNE_TOKEN_RETENTION_MS;
+  withImmediateTx(db, () => {
+    stmt('DELETE FROM web_sessions WHERE expires_at < ?').run(now);
+    stmt('DELETE FROM oauth_codes WHERE expires_at < ?').run(now - DAY_MS);
+    stmt(
+      'DELETE FROM oauth_refresh_tokens WHERE (revoked_at IS NOT NULL AND revoked_at < ?) OR expires_at < ?',
+    ).run(cutoff, cutoff);
+    stmt(`
+      DELETE FROM access_tokens
+      WHERE (
+        (revoked_at IS NOT NULL AND revoked_at < ?)
+        OR (expires_at IS NOT NULL AND expires_at < ?)
+      )
+      AND NOT EXISTS (
+        SELECT 1 FROM oauth_refresh_tokens rt
+        WHERE rt.access_token_id = access_tokens.id
+          AND rt.revoked_at IS NULL
+          AND rt.expires_at > ?
+      )
+    `).run(cutoff, cutoff, now);
+  });
+  stagedAudioStore.sweepExpired(now);
+  sweepAudioJobs(now);
+  sweepExpiredBuckets(authFailBuckets, AUTH_FAIL_WINDOW_MS, now);
+  sweepExpiredBuckets(dcrBuckets, DCR_WINDOW_MS, now);
+}
+
+runPeriodicMaintenance();
+let maintenanceTimer = setInterval(() => {
+  try {
+    runPeriodicMaintenance();
+  } catch {}
+}, 15 * 60_000);
+maintenanceTimer.unref();
+
 const server = http.createServer(async (req, res) => {
+  res.req = req;
   try {
     await handleRequest(req, res);
   } catch (err) {
@@ -4840,7 +5740,9 @@ const server = http.createServer(async (req, res) => {
       process.stderr.write(`[anyread-server] ${new Date().toISOString()} internal error: ${err?.message || err}\n`);
     }
     if (!res.headersSent) {
-      fail(res, status, status >= 500 ? '服务内部错误' : err.message, err?.details);
+      fail(res, status, status >= 500 ? '服务内部错误' : err.message, err?.details, {}, Boolean(err?.closeConnection));
+    } else {
+      try { res.destroy(); } catch {}
     }
   }
 });
@@ -4859,11 +5761,42 @@ server.listen(port, host, () => {
   process.stdout.write(`[anyread-server] listening on http://${host}:${port}${prefix} (mcp=/read/mcp, db=${file})\n`);
 });
 
-function shutdown() {
-  server.close(() => {
-    try { db.close(); } catch {}
-    process.exit(0);
+let shuttingDown = false;
+async function shutdown() {
+  if (shuttingDown) return;
+  shuttingDown = true;
+  if (maintenanceTimer) {
+    clearInterval(maintenanceTimer);
+    maintenanceTimer = null;
+  }
+  for (const entry of inFlightHeavyJobs) {
+    try { entry.abortController?.abort(new Error('server_shutdown')); } catch {}
+  }
+  for (const job of activeAudioJobByArticle.values()) {
+    try { job.abortController?.abort(new Error('server_shutdown')); } catch {}
+  }
+  if (typeof server.closeIdleConnections === 'function') {
+    try { server.closeIdleConnections(); } catch {}
+  }
+  const closeServerPromise = new Promise(resolveClose => {
+    server.close(() => resolveClose());
   });
+  const activeJobPromises = [...inFlightHeavyJobs]
+    .map(e => e.promise)
+    .filter(Boolean);
+  await Promise.race([
+    Promise.allSettled([closeServerPromise, ...activeJobPromises]),
+    new Promise(r => setTimeout(r, 2500).unref()),
+  ]);
+  if (typeof server.closeAllConnections === 'function') {
+    try { server.closeAllConnections(); } catch {}
+  }
+  try {
+    stmtCache.clear();
+    db.exec('PRAGMA wal_checkpoint(TRUNCATE)');
+    db.close();
+  } catch {}
+  process.exit(0);
 }
-process.on('SIGINT', shutdown);
-process.on('SIGTERM', shutdown);
+process.on('SIGINT', () => { void shutdown(); });
+process.on('SIGTERM', () => { void shutdown(); });

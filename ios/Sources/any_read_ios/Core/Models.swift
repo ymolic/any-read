@@ -1041,6 +1041,44 @@ public struct LookupSelection: Equatable, Sendable {
         self.selectedEndTokenIndex = selectedEndTokenIndex
         self.matchedPhrase = matchedPhrase
         self.anchorRect = anchorRect
+        if activeScope == .phrase && self.selectedStartTokenIndex == self.selectedEndTokenIndex {
+            syncSingleTokenPhraseSpanIfPossible()
+        }
+    }
+
+    public var matchedPhraseTokenSpan: ClosedRange<Int>? {
+        guard let ph = matchedPhrase, !wordTokens.isEmpty else { return nil }
+        var firstHit: Int? = nil
+        var lastHit: Int? = nil
+        for (idx, tok) in wordTokens.enumerated() where NSIntersectionRange(tok.nsRange, ph.nsRange).length > 0 {
+            if firstHit == nil { firstHit = idx }
+            lastHit = idx
+        }
+        guard let lo = firstHit, let hi = lastHit, hi >= lo else { return nil }
+        return lo...hi
+    }
+
+    private mutating func syncSingleTokenPhraseSpanIfPossible() {
+        guard selectedStartTokenIndex == selectedEndTokenIndex, !wordTokens.isEmpty else { return }
+        if let span = matchedPhraseTokenSpan, span.upperBound > span.lowerBound {
+            selectedStartTokenIndex = span.lowerBound
+            selectedEndTokenIndex = span.upperBound
+        } else if selectedEndTokenIndex + 1 < wordTokens.count {
+            selectedEndTokenIndex += 1
+        } else if selectedStartTokenIndex > 0 {
+            selectedStartTokenIndex -= 1
+        }
+    }
+
+    public mutating func activateScope(_ nextScope: LookupScope) {
+        let scopeChanged = (activeScope != nextScope)
+        activeScope = nextScope
+        if nextScope == .phrase && selectedStartTokenIndex == selectedEndTokenIndex {
+            syncSingleTokenPhraseSpanIfPossible()
+        }
+        if scopeChanged {
+            anchorRect = .zero
+        }
     }
 
     public var selectedWordText: String {
@@ -1129,15 +1167,29 @@ public struct LookupSelection: Equatable, Sendable {
     }
 
     public mutating func expandLeft() {
+        if activeScope == .phrase,
+           selectedStartTokenIndex == selectedEndTokenIndex,
+           let span = matchedPhraseTokenSpan {
+            selectedStartTokenIndex = span.lowerBound
+            selectedEndTokenIndex = span.upperBound
+        }
         guard canExpandLeft else { return }
         selectedStartTokenIndex -= 1
         activeScope = .phrase
+        anchorRect = .zero
     }
 
     public mutating func expandRight() {
+        if activeScope == .phrase,
+           selectedStartTokenIndex == selectedEndTokenIndex,
+           let span = matchedPhraseTokenSpan {
+            selectedStartTokenIndex = span.lowerBound
+            selectedEndTokenIndex = span.upperBound
+        }
         guard canExpandRight else { return }
         selectedEndTokenIndex += 1
         activeScope = .phrase
+        anchorRect = .zero
     }
 
     public mutating func shrinkSelection() {
@@ -1152,11 +1204,13 @@ public struct LookupSelection: Equatable, Sendable {
         if selectedStartTokenIndex == selectedEndTokenIndex {
             activeScope = .word
         }
+        anchorRect = .zero
     }
 
     public mutating func resetToTappedWord() {
         selectedStartTokenIndex = originalTappedTokenIndex
         selectedEndTokenIndex = originalTappedTokenIndex
         activeScope = .word
+        anchorRect = .zero
     }
 }

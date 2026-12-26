@@ -128,6 +128,8 @@ public final class SpeechService: NSObject, ObservableObject, AVSpeechSynthesize
             if wasSameSingle {
                 isSpeaking = false
                 speakingText = ""
+                AudioTrackPlayer.shared.syncRemoteCommandCenterState()
+                resumeAudioTrackAfterSingleWordIfNeeded()
                 return
             }
         }
@@ -137,7 +139,7 @@ public final class SpeechService: NSObject, ObservableObject, AVSpeechSynthesize
         if AudioTrackPlayer.shared.isActive && AudioTrackPlayer.shared.isPlaying {
             AudioTrackPlayer.shared.pausePreservingPositionIfPlaying()
             shouldResumeAudioTrackAfterSingleWord = true
-        } else if !wasSameSingle {
+        } else if !AudioTrackPlayer.shared.isActive {
             shouldResumeAudioTrackAfterSingleWord = false
         }
 
@@ -146,6 +148,7 @@ public final class SpeechService: NSObject, ObservableObject, AVSpeechSynthesize
         let utterance = makeUtterance(text: clean, accent: accent, rate: currentRate)
         speakingText = clean
         isSpeaking = true
+        AudioTrackPlayer.shared.syncRemoteCommandCenterState()
         AppDiagnostics.logger.log(
             .debug,
             module: "speech",
@@ -276,10 +279,22 @@ public final class SpeechService: NSObject, ObservableObject, AVSpeechSynthesize
     }
 
     public func stop() {
-        stop(completedNaturally: false)
+        stop(completedNaturally: false, resumePausedAudioTrack: true)
     }
 
-    private func stop(completedNaturally: Bool) {
+    public func stop(resumePausedAudioTrack: Bool) {
+        stop(completedNaturally: false, resumePausedAudioTrack: resumePausedAudioTrack)
+    }
+
+    private func resumeAudioTrackAfterSingleWordIfNeeded() {
+        guard shouldResumeAudioTrackAfterSingleWord else { return }
+        shouldResumeAudioTrackAfterSingleWord = false
+        if AudioTrackPlayer.shared.isActive && !AudioTrackPlayer.shared.isPlaying {
+            AudioTrackPlayer.shared.togglePauseResume()
+        }
+    }
+
+    private func stop(completedNaturally: Bool, resumePausedAudioTrack: Bool = true) {
         let hadQueue = !queue.isEmpty && (isSpeaking || isPaused)
         let prevIndex = queueIndex
         let prevTotal = queueTotal
@@ -299,6 +314,13 @@ public final class SpeechService: NSObject, ObservableObject, AVSpeechSynthesize
         isPaused = false
         isLoopingSentence = false
         speakingText = ""
+
+        if resumePausedAudioTrack && !hadQueue {
+            resumeAudioTrackAfterSingleWordIfNeeded()
+        } else if !resumePausedAudioTrack {
+            shouldResumeAudioTrackAfterSingleWord = false
+        }
+        AudioTrackPlayer.shared.syncRemoteCommandCenterState()
 
         if completedNaturally && prevTotal > 0 {
             AppDiagnostics.logger.log(
@@ -338,6 +360,7 @@ public final class SpeechService: NSObject, ObservableObject, AVSpeechSynthesize
         speakingText = item.text
         isPaused = false
         isSpeaking = true
+        AudioTrackPlayer.shared.syncRemoteCommandCenterState()
 
         configureAudioSession(traceId: queueTraceId)
         let utterance = makeUtterance(text: item.text, accent: queueAccent, rate: currentRate)
@@ -412,12 +435,8 @@ public final class SpeechService: NSObject, ObservableObject, AVSpeechSynthesize
                 self.speakingText = ""
                 self.activeSentenceId = nil
                 self.activeParagraphIndex = nil
-                if self.shouldResumeAudioTrackAfterSingleWord {
-                    self.shouldResumeAudioTrackAfterSingleWord = false
-                    if AudioTrackPlayer.shared.isActive && !AudioTrackPlayer.shared.isPlaying {
-                        AudioTrackPlayer.shared.togglePauseResume()
-                    }
-                }
+                AudioTrackPlayer.shared.syncRemoteCommandCenterState()
+                self.resumeAudioTrackAfterSingleWordIfNeeded()
             }
         }
     }
@@ -431,6 +450,8 @@ public final class SpeechService: NSObject, ObservableObject, AVSpeechSynthesize
                 self.isSpeaking = false
                 self.isPaused = false
                 self.speakingText = ""
+                AudioTrackPlayer.shared.syncRemoteCommandCenterState()
+                self.resumeAudioTrackAfterSingleWordIfNeeded()
             }
         }
     }

@@ -74,17 +74,33 @@ public final class ReadLibraryStore: ObservableObject {
     }
     /// Cached O(1) active (unmastered) surface + inflected vocabulary forms for zero-hitch 120Hz TextKit highlighting.
     @Published public private(set) var activeVocabTerms: Set<String> = []
+    /// Monotonic token incremented on account sign-out and origin switches so UI sheets/readers can discard stale in-flight work.
+    @Published public private(set) var activeSessionResetToken: UInt64 = 0
+    /// O(1) normalizedTerm -> array index map for instant `matchingSavedVocab` / `isTermSaved` lookups.
+    private var vocabByNormalizedTerm: [String: Int] = [:]
     /// Cached O(1) surface/inflection -> normalizedTerm lookup map so tapping `resonated` links to saved `resonate`.
     private var normalizedVocabBySurfaceForm: [String: String] = [:]
     private var cachedInflectionFamilies: [String: Set<String>] = [:]
     private var lemmaExpansionGeneration: UInt64 = 0
     private var widgetSnapshotTask: Task<Void, Never>? = nil
+    private var memoryWarningObserver: NSObjectProtocol? = nil
     private var pendingArticleDeletes = ScopedPendingArticleDeletes()
     private var articleDeletesURL: URL { storeDir.appendingPathComponent("pending_article_deletes.json") }
     private var pendingVocabSync = ScopedPendingVocabSyncLedger()
 
+    private struct PendingProgressRecord: Equatable, Sendable {
+        var progress: Double
+        var lastParagraphIndex: Int
+        var isStarred: Bool?
+        var allowDecrease: Bool
+        var updatedAt: Int64
+    }
+    private var pendingProgressByOrigin: [String: [String: PendingProgressRecord]] = [:]
+
     public private(set) var sessionEpoch: UInt64 = 1
-    private var activeLoadedOrigin: String? = nil
+    public var currentSessionEpoch: UInt64 { sessionEpoch }
+    private var activeLoadedOriginKey: String = ServerOriginGuard.localUnboundBucketKey
+    public var activeOriginBucketKey: String { activeLoadedOriginKey }
     private var diskWriteSequence: UInt64 = 1
     private var isLoadingFromDisk: Bool = false
     private var isAdjustingPreferencesInternally: Bool = false
@@ -107,7 +123,7 @@ public final class ReadLibraryStore: ObservableObject {
     @Published public var lastSyncError: String? = nil
 
     private let storeDir: URL
-    private let diskQueue = DispatchQueue(label: "app.anyread.ios.disk-io", qos: .utility)
+    private let diskQueue = DispatchQueue(label: "app.anyread.ios.disk-io", qos: .userInitiated)
     private var articlesURL: URL { storeDir.appendingPathComponent("articles.json") }
     private var vocabURL: URL { storeDir.appendingPathComponent("vocab.json") }
     private var pendingVocabURL: URL { storeDir.appendingPathComponent("pending_vocab_sync.json") }
@@ -121,6 +137,14 @@ public final class ReadLibraryStore: ObservableObject {
     private var startupReadFailures: [[String: DiagnosticValue]] = []
     private var didEmitStartupLog: Bool = false
 
+    private static let checkInDateFormatter: DateFormatter = {
+        let fmt = DateFormatter()
+        fmt.calendar = Calendar(identifier: .gregorian)
+        fmt.locale = Locale(identifier: "en_US_POSIX")
+        fmt.dateFormat = "yyyy-MM-dd"
+        return fmt
+    }()
+
     private init() {
         let start = AppDiagnostics.nowMonotonic()
         let appSupport = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
@@ -128,6 +152,15 @@ public final class ReadLibraryStore: ObservableObject {
         self.storeDir = appSupport.appendingPathComponent("AnyReadStore", isDirectory: true)
         try? FileManager.default.createDirectory(at: storeDir, withIntermediateDirectories: true)
         loadFromDisk()
+        self.memoryWarningObserver = NotificationCenter.default.addObserver(
+            forName: UIApplication.didReceiveMemoryWarningNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                self?.cachedInflectionFamilies.removeAll(keepingCapacity: false)
+            }
+        }
         #if DEBUG
         if ProcessInfo.processInfo.environment["ANYREAD_DEBUG_QA_SEED"] == "1" {
             injectDebugQASeedData()
@@ -230,8 +263,23 @@ public final class ReadLibraryStore: ObservableObject {
         diskQueue.sync {}
     }
 
+    private var resolvedCacheOrigin: String? {
+        if let cur = currentServerOrigin { return cur }
+        return activeLoadedOriginKey == ServerOriginGuard.localUnboundBucketKey ? nil : activeLoadedOriginKey
+    }
+
+    private func matchesExpectedSessionContext(originKey: String?, sessionEpoch expectedEpoch: UInt64?) -> Bool {
+        if let expectedEpoch, self.sessionEpoch != expectedEpoch {
+            return false
+        }
+        if let originKey, self.activeLoadedOriginKey != OriginLibraryDiskStore.normalizeBucketOrigin(originKey) {
+            return false
+        }
+        return true
+    }
+
     private func persistActiveLibraryState(synchronously: Bool = false) {
-        let ownerKey = OriginLibraryDiskStore.normalizeBucketOrigin(activeLoadedOrigin ?? currentServerOrigin)
+        let ownerKey = OriginLibraryDiskStore.normalizeBucketOrigin(activeLoadedOriginKey)
         let articlesSnap = articles
         let vocabSnap = vocabItems
         let seq = allocateDiskWriteSequence()
@@ -274,14 +322,18 @@ public final class ReadLibraryStore: ObservableObject {
     }
 
     private func handleServerBaseURLChanged(from oldBase: String, to newBase: String) {
-        let oldCanonical = ServerOriginGuard.canonicalOrigin(for: oldBase)
+        let oldCanonical: String? = ServerOriginGuard.isTransportAllowed(for: oldBase)
+            ? ServerOriginGuard.canonicalOrigin(for: oldBase)
+            : nil
         let newCanonical = currentServerOrigin
-        guard oldCanonical != newCanonical else {
+        let nextBucketKey = OriginLibraryDiskStore.normalizeBucketOrigin(newCanonical)
+        guard oldCanonical != newCanonical || activeLoadedOriginKey != nextBucketKey else {
             savePreferences()
             return
         }
 
         sessionEpoch &+= 1
+        activeSessionResetToken &+= 1
         isSyncing = false
         syncStatusMessage = ""
         lastSyncError = nil
@@ -306,7 +358,7 @@ public final class ReadLibraryStore: ObservableObject {
         }
         isAdjustingPreferencesInternally = false
 
-        let prevOriginForSwitch = activeLoadedOrigin ?? oldCanonical ?? ServerOriginGuard.localUnboundBucketKey
+        let prevOriginForSwitch = activeLoadedOriginKey
         let currentArticlesSnap = articles
         let currentVocabSnap = vocabItems
         let pendingDel = pendingArticleDeletes.ids(for: newCanonical)
@@ -337,7 +389,7 @@ public final class ReadLibraryStore: ObservableObject {
             return res
         }
 
-        activeLoadedOrigin = (switched.ownerOriginKey == ServerOriginGuard.localUnboundBucketKey) ? nil : switched.ownerOriginKey
+        activeLoadedOriginKey = OriginLibraryDiskStore.normalizeBucketOrigin(switched.ownerOriginKey)
         articles = switched.articles
         vocabItems = switched.vocabItems
 
@@ -451,7 +503,7 @@ public final class ReadLibraryStore: ObservableObject {
             preferences.loggedInUsernamesByOrigin[targetOrigin] = session.user.username
             preferences.loggedInUsername = session.user.username
             isAdjustingPreferencesInternally = false
-            activeLoadedOrigin = targetOrigin
+            activeLoadedOriginKey = targetOrigin
             let unboundUpsertTerms = pendingVocabSync.bucket(for: ServerOriginGuard.localUnboundBucketKey).pendingUpsertTerms
             if pendingVocabSync.promoteLocalUnboundUpserts(to: targetOrigin) {
                 let dir = storeDir
@@ -522,10 +574,20 @@ public final class ReadLibraryStore: ObservableObject {
         let trace = AppDiagnostics.newTraceId()
         let start = AppDiagnostics.nowMonotonic()
         let captured = captureBoundSession()
+        let signedOutOrigin: String? = captured?.origin
+            ?? currentServerOrigin
+            ?? (activeLoadedOriginKey != ServerOriginGuard.localUnboundBucketKey ? activeLoadedOriginKey : nil)
         let epKind = AppDiagnostics.endpointKind(captured?.baseURL ?? preferences.serverBaseURL)
+
+        // Immediately stop active playback/speech and bump epoch + UI reset token before any network suspension
+        AudioTrackPlayer.shared.stop()
+        SpeechService.shared.stop(resumePausedAudioTrack: false)
         sessionEpoch &+= 1
+        activeSessionResetToken &+= 1
         let logoutEpoch = sessionEpoch
         isSyncing = false
+        lastSyncError = nil
+        syncStatusMessage = ""
         serverSpeechCapabilities = nil
 
         AppDiagnostics.logger.log(
@@ -535,12 +597,64 @@ public final class ReadLibraryStore: ObservableObject {
             traceId: trace,
             fields: ["has_session": .bool(captured != nil), "endpoint_kind": .string(epKind)]
         )
+
+        if let origin = signedOutOrigin {
+            KeychainStore.delete(account: ServerOriginGuard.keychainAccount(forOrigin: origin))
+            pendingVocabSync.byOrigin.removeValue(forKey: origin)
+            savePendingVocabSync()
+            pendingArticleDeletes.byOrigin.removeValue(forKey: origin)
+            savePendingArticleDeletes()
+            pendingProgressByOrigin.removeValue(forKey: origin)
+        }
+        KeychainStore.delete(account: ServerOriginGuard.legacyKeychainAccount)
+
+        isAdjustingPreferencesInternally = true
+        if let origin = signedOutOrigin {
+            preferences.loggedInUsernamesByOrigin.removeValue(forKey: origin)
+            if preferences.serverTokenOrigin == origin {
+                preferences.serverTokenOrigin = ""
+            }
+        }
+        preferences.loggedInUsername = ""
+        isAdjustingPreferencesInternally = false
+
+        // Purge signed-out origin's remote articles & vocabulary while strictly preserving user-created `local_*` articles
+        let preservedUserLocals = OriginLibraryDiskStore.extractUserLocalArticles(from: articles)
+        let postLogoutArticles = preservedUserLocals.isEmpty
+            ? Self.filteredStarterArticles(dismissedIds: preferences.dismissedStarterArticleIds)
+            : preservedUserLocals
+        articles = postLogoutArticles
+        vocabItems = []
+
+        let dir = storeDir
+        let activeOwnerSnap = activeLoadedOriginKey
+        let purgeSeq = allocateDiskWriteSequence()
+        savePreferences()
+        // Flush signed-out disk purge + preferences/pending ledgers synchronously BEFORE suspending on network logout
+        // so force-quitting during slow/offline logout can never resurrect signed-out remote data on next launch.
+        diskQueue.sync {
+            OriginLibraryDiskStore.purgeSignedOutOriginSynchronously(
+                storeDir: dir,
+                signedOutOriginKey: signedOutOrigin,
+                activeOwnerKey: activeOwnerSnap,
+                preservedArticles: postLogoutArticles,
+                sequence: purgeSeq
+            )
+        }
+
+        // Synchronously reset Widget snapshot to empty so Lock Screen / Home Screen never shows signed-out vocabulary
+        widgetSnapshotTask?.cancel()
+        widgetSnapshotTask = nil
+        let emptyWidgetSnap = WidgetSnapshotStore.buildSnapshot(vocabItems: [], streakDays: 0)
+        _ = WidgetSnapshotStore.writeSnapshot(emptyWidgetSnap, fallbackDirectory: storeDir)
+
+        AppDiagnostics.lifecycle.refreshIdentity()
+        objectWillChange.send()
+
         if let captured {
-            KeychainStore.delete(account: ServerOriginGuard.keychainAccount(forOrigin: captured.origin))
-            isAdjustingPreferencesInternally = true
-            preferences.loggedInUsernamesByOrigin.removeValue(forKey: captured.origin)
-            preferences.loggedInUsername = ""
-            isAdjustingPreferencesInternally = false
+            defer {
+                AnyReadAPIClient.shared.unbindToken(captured.token)
+            }
             do {
                 try await AnyReadAPIClient.shared.logout(baseURL: captured.baseURL, token: captured.token, traceId: trace)
             } catch {
@@ -552,18 +666,8 @@ public final class ReadLibraryStore: ObservableObject {
                     fields: AppDiagnostics.errorFields(error, extra: ["endpoint_kind": .string(epKind)])
                 )
             }
-            AnyReadAPIClient.shared.unbindToken(captured.token)
-        } else {
-            isAdjustingPreferencesInternally = true
-            preferences.loggedInUsername = ""
-            isAdjustingPreferencesInternally = false
         }
-        KeychainStore.delete(account: ServerOriginGuard.legacyKeychainAccount)
         guard self.sessionEpoch == logoutEpoch else { return }
-        AppDiagnostics.lifecycle.refreshIdentity()
-        savePreferences()
-        syncStatusMessage = ""
-        objectWillChange.send()
         AppDiagnostics.logger.log(
             .info,
             module: "auth",
@@ -595,25 +699,34 @@ public final class ReadLibraryStore: ObservableObject {
         matchingSavedVocab(for: term, lemmaHint: nil)
     }
 
+    private func vocabItem(forNormalizedTerm norm: String) -> VocabItem? {
+        if let idx = vocabByNormalizedTerm[norm],
+           idx >= 0, idx < vocabItems.count,
+           vocabItems[idx].normalizedTerm == norm {
+            return vocabItems[idx]
+        }
+        return vocabItems.first(where: { $0.normalizedTerm == norm })
+    }
+
     /// O(1) lemma-aware vocabulary lookup: matches exact normalized term, inflected surface form, or dictionary lemma hint.
     public func matchingSavedVocab(for rawTerm: String, lemmaHint: String? = nil) -> VocabItem? {
         let norm = Self.normalizeLookupTerm(rawTerm)
         guard !norm.isEmpty else { return nil }
-        if let exact = vocabItems.first(where: { $0.normalizedTerm == norm }) {
+        if let exact = vocabItem(forNormalizedTerm: norm) {
             return exact
         }
         if let mappedNorm = normalizedVocabBySurfaceForm[norm],
-           let hit = vocabItems.first(where: { $0.normalizedTerm == mappedNorm }) {
+           let hit = vocabItem(forNormalizedTerm: mappedNorm) {
             return hit
         }
         if let hint = lemmaHint {
             let normHint = Self.normalizeLookupTerm(hint)
             if !normHint.isEmpty {
-                if let exact = vocabItems.first(where: { $0.normalizedTerm == normHint }) {
+                if let exact = vocabItem(forNormalizedTerm: normHint) {
                     return exact
                 }
                 if let mappedNorm = normalizedVocabBySurfaceForm[normHint],
-                   let hit = vocabItems.first(where: { $0.normalizedTerm == mappedNorm }) {
+                   let hit = vocabItem(forNormalizedTerm: mappedNorm) {
                     return hit
                 }
             }
@@ -621,8 +734,16 @@ public final class ReadLibraryStore: ObservableObject {
         return nil
     }
 
+    private static let lookupTrimAllowedCharacters: CharacterSet = {
+        var allowed = CharacterSet.alphanumerics
+        allowed.formUnion(.nonBaseCharacters)
+        allowed.insert(charactersIn: "'-’ ")
+        return allowed
+    }()
+
     public static func normalizeLookupTerm(_ raw: String) -> String {
-        raw.trimmingCharacters(in: CharacterSet.alphanumerics.union(CharacterSet(charactersIn: "'-’ ")).inverted)
+        raw.precomposedStringWithCanonicalMapping
+            .trimmingCharacters(in: lookupTrimAllowedCharacters.inverted)
             .replacingOccurrences(of: "’", with: "'")
             .lowercased()
             .replacingOccurrences(of: "\\s+", with: " ", options: .regularExpression)
@@ -637,12 +758,8 @@ public final class ReadLibraryStore: ObservableObject {
     }
 
     private static func todayCalendarString() -> String {
-        let fmt = DateFormatter()
-        fmt.calendar = Calendar(identifier: .gregorian)
-        fmt.locale = Locale(identifier: "en_US_POSIX")
-        fmt.timeZone = TimeZone.current
-        fmt.dateFormat = "yyyy-MM-dd"
-        return fmt.string(from: Date())
+        checkInDateFormatter.timeZone = TimeZone.current
+        return checkInDateFormatter.string(from: Date())
     }
 
     private func recordTodayReviewCheckIn() {
@@ -657,13 +774,18 @@ public final class ReadLibraryStore: ObservableObject {
     }
 
     private func rebuildVocabLookupMapsImmediatelyAndScheduleExpansion() {
+        var indexByNorm: [String: Int] = [:]
+        indexByNorm.reserveCapacity(vocabItems.count)
         var activeSet: Set<String> = []
         var surfaceMap: [String: String] = [:]
         var missingTerms: [String] = []
 
-        for item in vocabItems {
+        for (idx, item) in vocabItems.enumerated() {
             let norm = item.normalizedTerm
             guard !norm.isEmpty else { continue }
+            if indexByNorm[norm] == nil {
+                indexByNorm[norm] = idx
+            }
             let forms: Set<String>
             if let cached = cachedInflectionFamilies[norm] {
                 forms = cached
@@ -682,6 +804,13 @@ public final class ReadLibraryStore: ObservableObject {
             }
         }
 
+        vocabByNormalizedTerm = indexByNorm
+        if vocabItems.isEmpty {
+            cachedInflectionFamilies.removeAll(keepingCapacity: false)
+        } else if cachedInflectionFamilies.count > indexByNorm.count {
+            cachedInflectionFamilies = cachedInflectionFamilies.filter { indexByNorm[$0.key] != nil }
+        }
+
         if activeVocabTerms != activeSet {
             activeVocabTerms = activeSet
         }
@@ -697,7 +826,7 @@ public final class ReadLibraryStore: ObservableObject {
             let expanded = LocalDictionaryEngine.shared.expandInflectionFamilies(for: uniqueMissing)
             await MainActor.run { [weak self] in
                 guard let self else { return }
-                for (k, v) in expanded {
+                for (k, v) in expanded where self.vocabByNormalizedTerm[k] != nil {
                     self.cachedInflectionFamilies[k] = v
                 }
                 guard self.lemmaExpansionGeneration == expectedGen else { return }
@@ -787,6 +916,7 @@ public final class ReadLibraryStore: ObservableObject {
         }
         let trace = traceId ?? AppDiagnostics.newTraceId()
         let start = AppDiagnostics.nowMonotonic()
+        let syncStartedAtMs = FSRSEngine.currentEpochMS()
         let epKind = AppDiagnostics.endpointKind(ctx.baseURL)
         let syncEpoch = ctx.epoch
 
@@ -817,6 +947,51 @@ public final class ReadLibraryStore: ObservableObject {
             for id in Array(pendingArticleDeletes.ids(for: ctx.origin)) {
                 guard isBoundSessionCurrent(ctx) else { return }
                 if await sendArticleDeletion(id, session: ctx, trace: trace) { confirmedDeletes.insert(id) }
+            }
+            guard isBoundSessionCurrent(ctx) else { return }
+
+            // Flush any pending unpushed reading progress / unread resets / star toggles before pulling summaries
+            if let pendingProgressMap = pendingProgressByOrigin[ctx.origin], !pendingProgressMap.isEmpty {
+                let activeDeletes = pendingArticleDeletes.ids(for: ctx.origin)
+                for (artId, rec) in pendingProgressMap where !activeDeletes.contains(artId) {
+                    guard isBoundSessionCurrent(ctx) else { return }
+                    do {
+                        let serverUpdatedAt = try await AnyReadAPIClient.shared.updateProgress(
+                            articleId: artId,
+                            progress: rec.progress,
+                            lastParagraphIndex: rec.lastParagraphIndex,
+                            isStarred: rec.isStarred,
+                            baseURL: ctx.baseURL,
+                            token: ctx.token,
+                            traceId: trace
+                        )
+                        guard isBoundSessionCurrent(ctx) else { return }
+                        if pendingProgressByOrigin[ctx.origin]?[artId]?.updatedAt == rec.updatedAt {
+                            pendingProgressByOrigin[ctx.origin]?.removeValue(forKey: artId)
+                        }
+                        if let serverUpdatedAt,
+                           let aIdx = articles.firstIndex(where: { $0.id == artId }),
+                           articles[aIdx].updatedAt <= max(rec.updatedAt, serverUpdatedAt) {
+                            articles[aIdx].updatedAt = max(articles[aIdx].updatedAt, serverUpdatedAt)
+                        }
+                    } catch {
+                        if case AnyReadAPIError.httpError(404, _) = error, isBoundSessionCurrent(ctx) {
+                            pendingProgressByOrigin[ctx.origin]?.removeValue(forKey: artId)
+                        }
+                    }
+                }
+            }
+
+            // Retry uploading any dirty locally produced unpushed audio (`audioRevision < 0`) + sentence timestamps!
+            let activeDeletesBeforeAudio = pendingArticleDeletes.ids(for: ctx.origin)
+            let dirtyAudioArticles = articles.filter {
+                !$0.id.hasPrefix("local_")
+                    && !activeDeletesBeforeAudio.contains($0.id)
+                    && ($0.audioRevision ?? 0) < 0
+            }
+            for dirtyArt in dirtyAudioArticles {
+                guard isBoundSessionCurrent(ctx) else { return }
+                await retryUploadDirtyLocalAudioIfPossible(article: dirtyArt, session: ctx, trace: trace)
             }
             guard isBoundSessionCurrent(ctx) else { return }
 
@@ -852,12 +1027,12 @@ public final class ReadLibraryStore: ObservableObject {
                 let pendingTerms = Array(refreshedBucket.pendingUpsertTerms)
                 for normTerm in pendingTerms {
                     guard isBoundSessionCurrent(ctx) else { return }
-                    guard let localItem = vocabItems.first(where: { $0.normalizedTerm == normTerm }) else {
+                    guard let localItem = vocabItem(forNormalizedTerm: normTerm) else {
                         pendingVocabSync.updateBucket(for: ctx.origin) { $0.pendingUpsertTerms.remove(normTerm) }
                         continue
                     }
                     let pushStamp = localItem.updatedAt
-                    if let synced = try? await AnyReadAPIClient.shared.upsertVocab(
+                    if let synced = try? await sendVocabPatchOrUpsert(
                         localItem,
                         baseURL: ctx.baseURL,
                         token: ctx.token,
@@ -891,20 +1066,52 @@ public final class ReadLibraryStore: ObservableObject {
             guard isBoundSessionCurrent(ctx) else { return }
 
             let activePendingDeletes = pendingArticleDeletes.ids(for: ctx.origin)
-            // Merge while preserving locally loaded paragraphs & annotations when updatedAt matches
+            let pendingProgressForOrigin = pendingProgressByOrigin[ctx.origin] ?? [:]
             let localById = Dictionary(uniqueKeysWithValues: articles.map { ($0.id, $0) })
             var merged: [ReadArticle] = []
             var preservedDetails = 0
             for var summary in remoteSummaries where !activePendingDeletes.contains(summary.id) {
                 if let local = localById[summary.id] {
-                    if local.readProgress > summary.readProgress {
+                    // Respect pending unpushed progress / unread resets & newer `updatedAt` without snapping reset `0.0` back to `1.0`
+                    if let pendingProg = pendingProgressForOrigin[summary.id] {
+                        summary.readProgress = pendingProg.progress
+                        summary.lastParagraphIndex = pendingProg.lastParagraphIndex
+                        if let st = pendingProg.isStarred { summary.isStarred = st }
+                        summary.updatedAt = max(summary.updatedAt, pendingProg.updatedAt)
+                    } else if local.updatedAt > summary.updatedAt {
+                        summary.readProgress = local.readProgress
+                        summary.lastParagraphIndex = local.lastParagraphIndex
+                        summary.isStarred = local.isStarred
+                        summary.updatedAt = local.updatedAt
+                    } else if local.updatedAt == summary.updatedAt && local.readProgress > summary.readProgress {
                         summary.readProgress = local.readProgress
                         summary.lastParagraphIndex = max(summary.lastParagraphIndex, local.lastParagraphIndex)
                     }
-                    if local.updatedAt >= summary.updatedAt, local.hasBodyLoaded {
-                        summary.paragraphs = local.paragraphs
-                        preservedDetails += 1
+
+                    // Preserve dirty unpushed local audio (`audioRevision < 0`) only while its cached audio file still exists on disk
+                    let hasDirtyLocalAudio = (local.audioRevision ?? 0) < 0 && (
+                        AudioDiskCache.shared.hasCachedAudio(articleId: local.audioCacheKey, origin: ctx.origin)
+                        || AudioDiskCache.shared.hasCachedAudio(articleId: local.audioCacheKey, origin: nil)
+                    )
+                    if hasDirtyLocalAudio {
+                        summary.audioRevision = local.audioRevision
+                        summary.audioUrl = local.audioUrl
+                        summary.audioSource = local.audioSource
+                        summary.durationSec = local.durationSec ?? summary.durationSec
+                        if local.hasBodyLoaded {
+                            summary.paragraphs = local.paragraphs
+                            preservedDetails += 1
+                        }
+                    } else if summary.paragraphs.isEmpty && local.hasBodyLoaded {
+                        // Preserve offline article bodies unless server text word/sentence counts actually changed
+                        let countsChanged = summary.wordCount > 0
+                            && (local.wordCount != summary.wordCount || local.sentenceCount != summary.sentenceCount)
+                        if !countsChanged {
+                            summary.paragraphs = local.paragraphs
+                            preservedDetails += 1
+                        }
                     }
+
                     if !local.annotations.isEmpty {
                         summary.annotations = Self.mergeAnnotationsPreservingLocal(
                             local: local.annotations,
@@ -938,9 +1145,10 @@ public final class ReadLibraryStore: ObservableObject {
                 localItems: vocabItems,
                 remoteItems: remoteVocab,
                 pendingUpserts: currentVocabBucket.pendingUpsertTerms,
-                pendingDeletes: currentVocabBucket.pendingDeleteIds
+                pendingDeletes: currentVocabBucket.pendingDeleteIds,
+                syncStartedAtMs: syncStartedAtMs
             )
-            activeLoadedOrigin = ctx.origin
+            activeLoadedOriginKey = ctx.origin
             persistActiveLibraryState()
             let remainingDeletes = pendingArticleDeletes.ids(for: ctx.origin)
             syncStatusMessage = remainingDeletes.isEmpty ? "已同步 \(remoteSummaries.count) 篇" : "有 \(remainingDeletes.count) 篇文章等待同步删除"
@@ -1023,10 +1231,43 @@ public final class ReadLibraryStore: ObservableObject {
             }
             let existingLocal = articles[currentIdx]
             var mergedFull = full
-            if existingLocal.readProgress > mergedFull.readProgress {
+            if let pendingProg = pendingProgressByOrigin[ctx.origin]?[articleId] {
+                mergedFull.readProgress = pendingProg.progress
+                mergedFull.lastParagraphIndex = pendingProg.lastParagraphIndex
+                if let st = pendingProg.isStarred { mergedFull.isStarred = st }
+                mergedFull.updatedAt = max(mergedFull.updatedAt, pendingProg.updatedAt)
+            } else if existingLocal.updatedAt > mergedFull.updatedAt {
+                mergedFull.readProgress = existingLocal.readProgress
+                mergedFull.lastParagraphIndex = existingLocal.lastParagraphIndex
+                mergedFull.isStarred = existingLocal.isStarred
+                mergedFull.updatedAt = existingLocal.updatedAt
+            } else if existingLocal.updatedAt == mergedFull.updatedAt && existingLocal.readProgress > mergedFull.readProgress {
                 mergedFull.readProgress = existingLocal.readProgress
                 mergedFull.lastParagraphIndex = max(mergedFull.lastParagraphIndex, existingLocal.lastParagraphIndex)
             }
+
+            // Preserve locally produced unpushed audio & sentence timestamps (`audioRevision < 0`) only while its cached file exists
+            let hasDirtyLocalAudioFile = (existingLocal.audioRevision ?? 0) < 0 && (
+                AudioDiskCache.shared.hasCachedAudio(articleId: existingLocal.audioCacheKey, origin: ctx.origin)
+                || AudioDiskCache.shared.hasCachedAudio(articleId: existingLocal.audioCacheKey, origin: nil)
+            )
+            if hasDirtyLocalAudioFile {
+                mergedFull.audioRevision = existingLocal.audioRevision
+                mergedFull.audioUrl = existingLocal.audioUrl
+                mergedFull.audioSource = existingLocal.audioSource
+                mergedFull.durationSec = existingLocal.durationSec ?? mergedFull.durationSec
+                if existingLocal.hasBodyLoaded {
+                    if existingLocal.wordCount == mergedFull.wordCount && existingLocal.sentenceCount == mergedFull.sentenceCount {
+                        mergedFull.paragraphs = existingLocal.paragraphs
+                    } else {
+                        mergedFull.paragraphs = Self.transplantSentenceTimestamps(
+                            from: existingLocal.paragraphs,
+                            onto: mergedFull.paragraphs
+                        )
+                    }
+                }
+            }
+
             if !existingLocal.annotations.isEmpty {
                 mergedFull.annotations = Self.mergeAnnotationsPreservingLocal(
                     local: existingLocal.annotations,
@@ -1237,13 +1478,14 @@ public final class ReadLibraryStore: ObservableObject {
         let trace = AppDiagnostics.newTraceId()
         let ref = AppDiagnostics.shortRef(id)
         let ctx = captureBoundSession()
-        let targetOrigin = ctx?.origin ?? currentServerOrigin ?? activeLoadedOrigin
+        let targetOrigin = ctx?.origin ?? resolvedCacheOrigin
         if AudioTrackPlayer.shared.isPlayingArticle(id) {
             AudioTrackPlayer.shared.stop()
         }
         if !id.hasPrefix("local_"), let targetOrigin, !targetOrigin.isEmpty {
             pendingArticleDeletes.insert(id, for: targetOrigin)
             savePendingArticleDeletes()
+            pendingProgressByOrigin[targetOrigin]?.removeValue(forKey: id)
         }
         AudioDiskCache.shared.removeArticleVersions(id, origin: targetOrigin)
         if id.hasPrefix("local_demo_"), preferences.dismissedStarterArticleIds.insert(id).inserted {
@@ -1293,7 +1535,9 @@ public final class ReadLibraryStore: ObservableObject {
         guard let idx = articles.firstIndex(where: { $0.id == articleId }) else { return }
         let trace = traceId ?? AppDiagnostics.newTraceId()
         let ref = AppDiagnostics.shortRef(articleId)
+        let nowMs = max(articles[idx].updatedAt + 1, Int64(Date().timeIntervalSince1970 * 1000))
         articles[idx].isStarred.toggle()
+        articles[idx].updatedAt = nowMs
         let starred = articles[idx].isStarred
         let prog = articles[idx].readProgress
         let lastP = articles[idx].lastParagraphIndex
@@ -1305,25 +1549,49 @@ public final class ReadLibraryStore: ObservableObject {
             traceId: trace,
             fields: ["article_ref": .string(ref), "starred": .bool(starred)]
         )
-        if !articleId.hasPrefix("local_"), let ctx = captureBoundSession() {
-            do {
-                try await AnyReadAPIClient.shared.updateProgress(
-                    articleId: articleId,
+        if !articleId.hasPrefix("local_") {
+            let originKey = currentServerOrigin ?? activeOriginBucketKey
+            if originKey != ServerOriginGuard.localUnboundBucketKey {
+                let prevAllowDecrease = pendingProgressByOrigin[originKey]?[articleId]?.allowDecrease ?? false
+                pendingProgressByOrigin[originKey, default: [:]][articleId] = PendingProgressRecord(
                     progress: prog,
                     lastParagraphIndex: lastP,
                     isStarred: starred,
-                    baseURL: ctx.baseURL,
-                    token: ctx.token,
-                    traceId: trace
+                    allowDecrease: prevAllowDecrease,
+                    updatedAt: nowMs
                 )
-            } catch {
-                AppDiagnostics.logger.log(
-                    .warning,
-                    module: "sync",
-                    event: "progress_push_failed",
-                    traceId: trace,
-                    fields: AppDiagnostics.errorFields(error, extra: ["article_ref": .string(ref)])
-                )
+            }
+            if let ctx = captureBoundSession() {
+                do {
+                    let serverUpdatedAt = try await AnyReadAPIClient.shared.updateProgress(
+                        articleId: articleId,
+                        progress: prog,
+                        lastParagraphIndex: lastP,
+                        isStarred: starred,
+                        baseURL: ctx.baseURL,
+                        token: ctx.token,
+                        traceId: trace
+                    )
+                    if isBoundSessionCurrent(ctx) {
+                        if pendingProgressByOrigin[ctx.origin]?[articleId]?.updatedAt == nowMs {
+                            pendingProgressByOrigin[ctx.origin]?.removeValue(forKey: articleId)
+                        }
+                        if let serverUpdatedAt,
+                           let liveIdx = articles.firstIndex(where: { $0.id == articleId }),
+                           articles[liveIdx].updatedAt <= max(nowMs, serverUpdatedAt) {
+                            articles[liveIdx].updatedAt = serverUpdatedAt
+                            saveArticlesToDisk()
+                        }
+                    }
+                } catch {
+                    AppDiagnostics.logger.log(
+                        .warning,
+                        module: "sync",
+                        event: "progress_push_failed",
+                        traceId: trace,
+                        fields: AppDiagnostics.errorFields(error, extra: ["article_ref": .string(ref)])
+                    )
+                }
             }
         }
     }
@@ -1354,37 +1622,75 @@ public final class ReadLibraryStore: ObservableObject {
             incoming: progress,
             allowDecrease: allowDecrease
         )
+        let clampedPara = max(0, lastParagraphIndex)
+        let nextLastPara = allowDecrease
+            ? clampedPara
+            : max(articles[idx].lastParagraphIndex, clampedPara)
+
+        if !allowDecrease
+            && abs(articles[idx].readProgress - nextProgress) < 0.0005
+            && articles[idx].lastParagraphIndex == nextLastPara {
+            return
+        }
+
+        let nowMs = max(articles[idx].updatedAt + 1, Int64(Date().timeIntervalSince1970 * 1000))
         articles[idx].readProgress = nextProgress
-        let nextLastPara = max(0, lastParagraphIndex)
         articles[idx].lastParagraphIndex = nextLastPara
+        articles[idx].updatedAt = nowMs
         saveArticlesToDisk()
-        if !articleId.hasPrefix("local_"), let ctx = captureBoundSession() {
-            let p = nextProgress
-            let lp = nextLastPara
-            let trace = traceId ?? AppDiagnostics.newTraceId()
-            let ref = AppDiagnostics.shortRef(articleId)
-            Task {
-                guard self.isBoundSessionCurrent(ctx) else { return }
-                do {
-                    try await AnyReadAPIClient.shared.updateProgress(
-                        articleId: articleId,
-                        progress: p,
-                        lastParagraphIndex: lp,
-                        baseURL: ctx.baseURL,
-                        token: ctx.token,
-                        traceId: trace
-                    )
-                } catch {
-                    AppDiagnostics.logger.log(
-                        .warning,
-                        module: "sync",
-                        event: "progress_push_failed",
-                        traceId: trace,
-                        fields: AppDiagnostics.errorFields(error, extra: [
-                            "article_ref": .string(ref),
-                            "progress_pct": .integer(Int64((p * 100).rounded())),
-                        ])
-                    )
+
+        if !articleId.hasPrefix("local_") {
+            let originKey = currentServerOrigin ?? activeOriginBucketKey
+            let prevStar = pendingProgressByOrigin[originKey]?[articleId]?.isStarred
+            if originKey != ServerOriginGuard.localUnboundBucketKey {
+                pendingProgressByOrigin[originKey, default: [:]][articleId] = PendingProgressRecord(
+                    progress: nextProgress,
+                    lastParagraphIndex: nextLastPara,
+                    isStarred: prevStar,
+                    allowDecrease: allowDecrease,
+                    updatedAt: nowMs
+                )
+            }
+            if let ctx = captureBoundSession() {
+                let p = nextProgress
+                let lp = nextLastPara
+                let starToPush = prevStar
+                let trace = traceId ?? AppDiagnostics.newTraceId()
+                let ref = AppDiagnostics.shortRef(articleId)
+                Task {
+                    guard self.isBoundSessionCurrent(ctx) else { return }
+                    do {
+                        let serverUpdatedAt = try await AnyReadAPIClient.shared.updateProgress(
+                            articleId: articleId,
+                            progress: p,
+                            lastParagraphIndex: lp,
+                            isStarred: starToPush,
+                            baseURL: ctx.baseURL,
+                            token: ctx.token,
+                            traceId: trace
+                        )
+                        guard self.isBoundSessionCurrent(ctx) else { return }
+                        if self.pendingProgressByOrigin[ctx.origin]?[articleId]?.updatedAt == nowMs {
+                            self.pendingProgressByOrigin[ctx.origin]?.removeValue(forKey: articleId)
+                        }
+                        if let serverUpdatedAt,
+                           let liveIdx = self.articles.firstIndex(where: { $0.id == articleId }),
+                           self.articles[liveIdx].updatedAt <= max(nowMs, serverUpdatedAt) {
+                            self.articles[liveIdx].updatedAt = serverUpdatedAt
+                            self.saveArticlesToDisk()
+                        }
+                    } catch {
+                        AppDiagnostics.logger.log(
+                            .warning,
+                            module: "sync",
+                            event: "progress_push_failed",
+                            traceId: trace,
+                            fields: AppDiagnostics.errorFields(error, extra: [
+                                "article_ref": .string(ref),
+                                "progress_pct": .integer(Int64((p * 100).rounded())),
+                            ])
+                        )
+                    }
                 }
             }
         }
@@ -1416,8 +1722,13 @@ public final class ReadLibraryStore: ObservableObject {
         engineId: String,
         sourceText: String,
         resultText: String,
-        traceId: String? = nil
+        traceId: String? = nil,
+        expectedOriginKey: String? = nil,
+        expectedSessionEpoch: UInt64? = nil
     ) {
+        guard matchesExpectedSessionContext(originKey: expectedOriginKey, sessionEpoch: expectedSessionEpoch) else {
+            return
+        }
         guard let idx = articles.firstIndex(where: { $0.id == articleId }) else { return }
         let trace = traceId ?? AppDiagnostics.newTraceId()
         let ref = AppDiagnostics.shortRef(articleId)
@@ -1479,10 +1790,16 @@ public final class ReadLibraryStore: ObservableObject {
         var winner = (localStamp >= remoteStamp) ? local : remote
         let other = (localStamp >= remoteStamp) ? remote : local
 
+        let isExplicitNewReset = (winner.fsrsState == .new && winner.reps == 0 && winner.lastReviewedAt == nil)
+            && winner.updatedAt > max(other.lastReviewedAt ?? 0, other.updatedAt)
+            && (winner.reviewCount > 0 || winner.id == other.id || winner.updatedAt > winner.createdAt)
+
         let localReview = local.lastReviewedAt ?? 0
         let remoteReview = remote.lastReviewedAt ?? 0
         let review: VocabItem
-        if localReview != remoteReview {
+        if isExplicitNewReset {
+            review = winner
+        } else if localReview != remoteReview {
             review = localReview > remoteReview ? local : remote
         } else if local.reps != remote.reps {
             review = local.reps > remote.reps ? local : remote
@@ -1490,11 +1807,28 @@ public final class ReadLibraryStore: ObservableObject {
             review = winner
         }
 
+        // Resolve aiNote strictly by `updatedAt` so intentional `""` clears on an existing item are preserved
+        let notePrimary = (local.updatedAt >= remote.updatedAt) ? local : remote
+        let noteSecondary = (local.updatedAt >= remote.updatedAt) ? remote : local
+        let isUneditedBrandNewDuplicate = notePrimary.aiNote.isEmpty
+            && !noteSecondary.aiNote.isEmpty
+            && notePrimary.createdAt == notePrimary.updatedAt
+            && notePrimary.id != noteSecondary.id
+            && notePrimary.reviewCount == 0
+        let resolvedNote: String
+        if local.updatedAt == remote.updatedAt {
+            resolvedNote = !winner.aiNote.isEmpty ? winner.aiNote : other.aiNote
+        } else if isUneditedBrandNewDuplicate {
+            resolvedNote = noteSecondary.aiNote
+        } else {
+            resolvedNote = notePrimary.aiNote
+        }
+
         // Always keep server's canonical UUID when remote exists, while uniting cross-article encounters & notes
         let mergedEncounters = VocabItem.deduplicateEncounters(remote.encounters + local.encounters)
         if winner.phonetic.isEmpty && !other.phonetic.isEmpty { winner.phonetic = other.phonetic }
         if winner.meaning.isEmpty && !other.meaning.isEmpty { winner.meaning = other.meaning }
-        if winner.aiNote.isEmpty && !other.aiNote.isEmpty { winner.aiNote = other.aiNote }
+        winner.aiNote = resolvedNote
         winner.encounters = mergedEncounters
         if winner.contextSentence.isEmpty, let first = mergedEncounters.first {
             winner.contextSentence = first.sentence
@@ -1535,7 +1869,8 @@ public final class ReadLibraryStore: ObservableObject {
         localItems: [VocabItem],
         remoteItems: [VocabItem],
         pendingUpserts: Set<String>,
-        pendingDeletes: Set<String>
+        pendingDeletes: Set<String>,
+        syncStartedAtMs: Int64 = Int64.max
     ) -> [VocabItem] {
         let localByNorm = Dictionary(localItems.map { ($0.normalizedTerm, $0) }, uniquingKeysWith: { a, _ in a })
         var merged: [VocabItem] = []
@@ -1551,20 +1886,31 @@ public final class ReadLibraryStore: ObservableObject {
             }
         }
         for local in localItems where !seenNorm.contains(local.normalizedTerm) {
-            if pendingUpserts.contains(local.normalizedTerm) && !pendingDeletes.contains(local.id) {
+            if !pendingDeletes.contains(local.id)
+                && (pendingUpserts.contains(local.normalizedTerm) || local.updatedAt >= syncStartedAtMs) {
                 merged.append(local)
             }
         }
         return merged.sorted { $0.updatedAt > $1.updatedAt }
     }
 
-    public func saveVocabItem(_ item: VocabItem, traceId: String? = nil) {
+    public func saveVocabItem(
+        _ item: VocabItem,
+        traceId: String? = nil,
+        expectedOriginKey: String? = nil,
+        expectedSessionEpoch: UInt64? = nil
+    ) {
+        guard matchesExpectedSessionContext(originKey: expectedOriginKey, sessionEpoch: expectedSessionEpoch) else {
+            return
+        }
         let trace = traceId ?? AppDiagnostics.newTraceId()
         let nowMs = FSRSEngine.currentEpochMS()
         let isUpdate: Bool
         let targetToPush: VocabItem
 
-        if let idx = vocabItems.firstIndex(where: { $0.normalizedTerm == item.normalizedTerm }) {
+        if let idx = vocabByNormalizedTerm[item.normalizedTerm],
+           idx >= 0, idx < vocabItems.count,
+           vocabItems[idx].normalizedTerm == item.normalizedTerm {
             isUpdate = true
             var updated = vocabItems[idx]
             if !item.phonetic.isEmpty { updated.phonetic = item.phonetic }
@@ -1576,7 +1922,22 @@ public final class ReadLibraryStore: ObservableObject {
             if updated.contextSentence.isEmpty && !item.contextSentence.isEmpty {
                 updated.contextSentence = item.contextSentence
             }
-            updated.updatedAt = nowMs
+            updated.updatedAt = max(updated.updatedAt + 1, nowMs)
+            vocabItems[idx] = updated
+            targetToPush = updated
+        } else if let idx = vocabItems.firstIndex(where: { $0.normalizedTerm == item.normalizedTerm }) {
+            isUpdate = true
+            var updated = vocabItems[idx]
+            if !item.phonetic.isEmpty { updated.phonetic = item.phonetic }
+            if !item.meaning.isEmpty { updated.meaning = item.meaning }
+            if !item.aiNote.isEmpty { updated.aiNote = item.aiNote }
+            for enc in item.encounters {
+                updated.addOrMergeEncounter(enc)
+            }
+            if updated.contextSentence.isEmpty && !item.contextSentence.isEmpty {
+                updated.contextSentence = item.contextSentence
+            }
+            updated.updatedAt = max(updated.updatedAt + 1, nowMs)
             vocabItems[idx] = updated
             targetToPush = updated
         } else {
@@ -1606,7 +1967,129 @@ public final class ReadLibraryStore: ObservableObject {
             ]
         )
 
-        pushVocabUpsertAsync(targetToPush, traceId: trace, actionLabel: "upsert")
+        if isUpdate {
+            pushVocabPatchOrUpsertAsync(targetToPush, traceId: trace, actionLabel: "upsert")
+        } else {
+            pushVocabUpsertAsync(targetToPush, traceId: trace, actionLabel: "upsert")
+        }
+    }
+
+    /// Updates or intentionally clears (`aiNote == ""`) the AI study note on an existing vocabulary item,
+    /// persisting offline sync state and pushing `PATCH /v1/vocab/:id` asynchronously.
+    public func updateVocabNote(id: String, aiNote: String) {
+        guard let idx = vocabItems.firstIndex(where: { $0.id == id }) else { return }
+        let trimmed = aiNote.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard vocabItems[idx].aiNote.trimmingCharacters(in: .whitespacesAndNewlines) != trimmed else { return }
+        let trace = AppDiagnostics.newTraceId()
+        let nowMs = max(vocabItems[idx].updatedAt + 1, FSRSEngine.currentEpochMS())
+        var updated = vocabItems[idx]
+        updated.aiNote = trimmed
+        updated.updatedAt = nowMs
+        vocabItems[idx] = updated
+
+        let bucketKey = activeSyncBucketKey
+        pendingVocabSync.updateBucket(for: bucketKey) { $0.pendingUpsertTerms.insert(updated.normalizedTerm) }
+        saveVocabToDisk()
+        savePendingVocabSync()
+
+        AppDiagnostics.logger.log(
+            .info,
+            module: "vocab",
+            event: "note_updated",
+            traceId: trace,
+            fields: [
+                "item_ref": .string(AppDiagnostics.shortRef(id)),
+                "note_chars": .integer(Int64(trimmed.count)),
+                "cleared": .bool(trimmed.isEmpty),
+            ]
+        )
+
+        pushVocabPatchOrUpsertAsync(updated, traceId: trace, actionLabel: "note_update")
+    }
+
+    /// Restores a vocabulary item (and optional `reviewCheckInDates`) to a pre-action snapshot (e.g. Review Undo),
+    /// persisting to disk, marking `pendingVocabSync`, pushing `PATCH /v1/vocab/:id` (fallback `POST /v1/vocab`),
+    /// and refreshing the Widget snapshot.
+    public func restoreVocabSnapshot(_ snapshot: VocabItem, previousCheckInDates: [String]? = nil) {
+        let trace = AppDiagnostics.newTraceId()
+        let nowMs = FSRSEngine.currentEpochMS()
+        var restored = snapshot
+        let existingIdx = vocabItems.firstIndex(where: { $0.id == snapshot.id })
+            ?? vocabItems.firstIndex(where: { $0.normalizedTerm == snapshot.normalizedTerm })
+
+        if let existingIdx {
+            let cur = vocabItems[existingIdx]
+            restored = VocabItem(
+                id: cur.id,
+                term: snapshot.term,
+                itemType: snapshot.itemType,
+                phonetic: snapshot.phonetic,
+                meaning: snapshot.meaning,
+                aiNote: snapshot.aiNote,
+                status: snapshot.status,
+                contextSentence: snapshot.contextSentence,
+                sourceArticleId: snapshot.sourceArticleId,
+                sourceTitle: snapshot.sourceTitle,
+                sourcePlatform: snapshot.sourcePlatform,
+                sourceAuthor: snapshot.sourceAuthor,
+                encounters: snapshot.encounters,
+                reviewCount: snapshot.reviewCount,
+                fsrsState: snapshot.fsrsState,
+                stability: snapshot.stability,
+                difficulty: snapshot.difficulty,
+                reps: snapshot.reps,
+                lapses: snapshot.lapses,
+                dueAt: snapshot.dueAt,
+                lastReviewedAt: snapshot.lastReviewedAt,
+                scheduledDays: snapshot.scheduledDays,
+                createdAt: snapshot.createdAt,
+                updatedAt: max(max(snapshot.updatedAt, cur.updatedAt) + 1, nowMs)
+            )
+            // VocabItem.init sets `lastReviewedAt` from migrated fallback if nil when `hasExplicitFSRS`; enforce exact snapshot fields
+            restored.fsrsState = snapshot.fsrsState
+            restored.status = snapshot.status
+            restored.stability = snapshot.stability
+            restored.difficulty = snapshot.difficulty
+            restored.reps = snapshot.reps
+            restored.lapses = snapshot.lapses
+            restored.dueAt = snapshot.dueAt
+            restored.lastReviewedAt = snapshot.lastReviewedAt
+            restored.scheduledDays = snapshot.scheduledDays
+            restored.reviewCount = snapshot.reviewCount
+            vocabItems[existingIdx] = restored
+        } else {
+            restored.updatedAt = max(snapshot.updatedAt + 1, nowMs)
+            vocabItems.insert(restored, at: 0)
+        }
+
+        if let previousCheckInDates {
+            preferences.reviewCheckInDates = previousCheckInDates
+            savePreferences()
+        }
+
+        let bucketKey = activeSyncBucketKey
+        pendingVocabSync.updateBucket(for: bucketKey) { bucket in
+            bucket.pendingDeleteIds.remove(restored.id)
+            bucket.pendingDeleteIds.remove(snapshot.id)
+            bucket.pendingUpsertTerms.insert(restored.normalizedTerm)
+        }
+        saveVocabToDisk()
+        savePendingVocabSync()
+        scheduleWidgetSnapshotWrite()
+
+        AppDiagnostics.logger.log(
+            .info,
+            module: "vocab",
+            event: "snapshot_restored",
+            traceId: trace,
+            fields: [
+                "item_ref": .string(AppDiagnostics.shortRef(restored.id)),
+                "fsrs_state": .string(restored.fsrsState.rawValue),
+                "reps": .integer(Int64(restored.reps)),
+            ]
+        )
+
+        pushVocabPatchOrUpsertAsync(restored, traceId: trace, actionLabel: "restore")
     }
 
     @discardableResult
@@ -1692,6 +2175,8 @@ public final class ReadLibraryStore: ObservableObject {
             updated.stability = 0
             updated.difficulty = 0
             updated.reps = 0
+            updated.lapses = 0
+            updated.lastReviewedAt = nil
             updated.scheduledDays = 0
             updated.dueAt = nowMs
         case .learning:
@@ -1701,7 +2186,7 @@ public final class ReadLibraryStore: ObservableObject {
             updated.reps = max(1, updated.reps)
             updated.scheduledDays = 1.0
             updated.lastReviewedAt = nowMs
-            updated.dueAt = nowMs + 86_400_000
+            updated.dueAt = FSRSEngine.alignedStudyDayDueAt(days: 1, from: nowMs)
         case .mastered:
             updated.fsrsState = .review
             updated.stability = max(30.0, updated.stability)
@@ -1709,7 +2194,7 @@ public final class ReadLibraryStore: ObservableObject {
             updated.reps = max(3, updated.reps)
             updated.scheduledDays = max(30.0, updated.scheduledDays)
             updated.lastReviewedAt = nowMs
-            updated.dueAt = nowMs + Int64(updated.scheduledDays * 86_400_000.0)
+            updated.dueAt = FSRSEngine.alignedStudyDayDueAt(days: max(30, Int(updated.scheduledDays.rounded())), from: nowMs)
         }
 
         vocabItems[idx] = updated
@@ -1818,19 +2303,41 @@ public final class ReadLibraryStore: ObservableObject {
         }
     }
 
+    private func sendVocabPatchOrUpsert(
+        _ snapshot: VocabItem,
+        baseURL: String,
+        token: String,
+        traceId: String
+    ) async throws -> VocabItem {
+        do {
+            return try await AnyReadAPIClient.shared.updateVocabReviewAndState(
+                snapshot,
+                baseURL: baseURL,
+                token: token,
+                traceId: traceId
+            )
+        } catch AnyReadAPIError.httpError(404, _) {
+            return try await AnyReadAPIClient.shared.upsertVocab(
+                snapshot,
+                baseURL: baseURL,
+                token: token,
+                traceId: traceId
+            )
+        }
+    }
+
     private func pushVocabPatchOrUpsertAsync(_ snapshot: VocabItem, traceId: String, actionLabel: String) {
         guard let ctx = captureBoundSession() else { return }
         let pushStamp = snapshot.updatedAt
         Task {
             guard self.isBoundSessionCurrent(ctx) else { return }
             do {
-                let synced: VocabItem
-                do {
-                    synced = try await AnyReadAPIClient.shared.updateVocabReviewAndState(snapshot, baseURL: ctx.baseURL, token: ctx.token, traceId: traceId)
-                } catch AnyReadAPIError.httpError(404, _) {
-                    guard self.isBoundSessionCurrent(ctx) else { return }
-                    synced = try await AnyReadAPIClient.shared.upsertVocab(snapshot, baseURL: ctx.baseURL, token: ctx.token, traceId: traceId)
-                }
+                let synced = try await self.sendVocabPatchOrUpsert(
+                    snapshot,
+                    baseURL: ctx.baseURL,
+                    token: ctx.token,
+                    traceId: traceId
+                )
                 guard self.isBoundSessionCurrent(ctx) else { return }
                 if let idx = self.vocabItems.firstIndex(where: { $0.normalizedTerm == synced.normalizedTerm }) {
                     if self.vocabItems[idx].updatedAt <= pushStamp {
@@ -1953,14 +2460,168 @@ public final class ReadLibraryStore: ObservableObject {
 
     // MARK: - Article Audio Track & Forced-Alignment Persistence + Cloud Sync
 
+    private static func extractAlignedTimestamps(from paragraphs: [ArticleParagraph]) -> [AlignedSentenceTimestamp] {
+        var out: [AlignedSentenceTimestamp] = []
+        for (pPos, para) in paragraphs.enumerated() {
+            let pIdx = para.index >= 0 ? para.index : pPos
+            for sent in para.sentences {
+                if let s = sent.startMs, let e = sent.endMs, e > s, s >= 0 {
+                    out.append(AlignedSentenceTimestamp(
+                        sentenceId: sent.id,
+                        paragraphIndex: pIdx,
+                        sentenceIndex: sent.index,
+                        startMs: s,
+                        endMs: e
+                    ))
+                }
+            }
+        }
+        return out
+    }
+
+    private static func transplantSentenceTimestamps(
+        from sourceParagraphs: [ArticleParagraph],
+        onto targetParagraphs: [ArticleParagraph]
+    ) -> [ArticleParagraph] {
+        var timingBySentenceId: [String: (startMs: Int, endMs: Int)] = [:]
+        for p in sourceParagraphs {
+            for s in p.sentences {
+                if let st = s.startMs, let en = s.endMs, en > st, st >= 0 {
+                    timingBySentenceId[s.id] = (st, en)
+                }
+            }
+        }
+        guard !timingBySentenceId.isEmpty else { return targetParagraphs }
+        return targetParagraphs.map { p in
+            ArticleParagraph(
+                id: p.id,
+                index: p.index,
+                zh: p.zh,
+                sentences: p.sentences.map { s in
+                    if let hit = timingBySentenceId[s.id] {
+                        return ArticleSentence(
+                            id: s.id,
+                            index: s.index,
+                            text: s.text,
+                            zh: s.zh,
+                            startMs: hit.startMs,
+                            endMs: hit.endMs,
+                            phrases: s.phrases
+                        )
+                    }
+                    return s
+                }
+            )
+        }
+    }
+
+    private func retryUploadDirtyLocalAudioIfPossible(
+        article: ReadArticle,
+        session ctx: BoundServerSession,
+        trace: String
+    ) async {
+        guard (article.audioRevision ?? 0) < 0 else { return }
+        let dirtyCacheKey = article.audioCacheKey
+        guard let cachedURL = AudioDiskCache.shared.cachedFileURL(for: dirtyCacheKey, origin: ctx.origin, touchAccessDate: true)
+            ?? AudioDiskCache.shared.cachedFileURL(for: dirtyCacheKey, origin: nil, touchAccessDate: true) else {
+            return
+        }
+        let ext = cachedURL.pathExtension.lowercased()
+        let preferredExt = (ext == "mp3") ? "mp3" : "m4a"
+        let mimeType = (preferredExt == "mp3") ? "audio/mpeg" : "audio/mp4"
+        let resolvedSource = article.resolvedAudioSource
+        let uploadSource: ArticleAudioSource = (resolvedSource == .deepgramTTS) ? .deepgramTTS : .original
+        let timestamps = Self.extractAlignedTimestamps(from: article.paragraphs)
+        let protected = AudioTrackPlayer.shared.activeCacheKey.map { Set([$0]) } ?? []
+
+        do {
+            let summaryAfterAudio = try await AnyReadAPIClient.shared.uploadArticleAudio(
+                articleId: article.id,
+                fileURL: cachedURL,
+                mimeType: mimeType,
+                audioSource: uploadSource,
+                durationSec: article.durationSec,
+                baseURL: ctx.baseURL,
+                token: ctx.token,
+                traceId: trace
+            )
+            let synced: ReadArticle
+            if !timestamps.isEmpty || article.durationSec != nil {
+                var detail = try await AnyReadAPIClient.shared.patchArticleTimestamps(
+                    articleId: article.id,
+                    timestamps: timestamps,
+                    durationSec: article.durationSec,
+                    baseURL: ctx.baseURL,
+                    token: ctx.token,
+                    traceId: trace
+                )
+                if detail.audioUrl.isEmpty { detail.audioUrl = summaryAfterAudio.audioUrl }
+                if detail.audioSource.isEmpty { detail.audioSource = summaryAfterAudio.audioSource }
+                if detail.audioRevision == nil { detail.audioRevision = summaryAfterAudio.audioRevision }
+                synced = detail
+            } else {
+                synced = summaryAfterAudio
+            }
+
+            guard isBoundSessionCurrent(ctx),
+                  let liveIdx = articles.firstIndex(where: { $0.id == article.id }),
+                  articles[liveIdx].audioRevision == article.audioRevision else {
+                return
+            }
+
+            _ = try? AudioDiskCache.shared.storeLocalAudioFile(
+                from: cachedURL,
+                articleId: synced.audioCacheKey,
+                origin: ctx.origin,
+                preferredExt: preferredExt,
+                protectedArticleIds: protected,
+                traceId: trace
+            )
+            let dirtyScoped = AudioDiskCache.scopedCacheKey(for: dirtyCacheKey, origin: ctx.origin)
+            let syncedScoped = AudioDiskCache.scopedCacheKey(for: synced.audioCacheKey, origin: ctx.origin)
+            if dirtyScoped != syncedScoped && AudioTrackPlayer.shared.activeCacheKey != dirtyScoped {
+                AudioDiskCache.shared.removeCachedAudio(articleId: dirtyCacheKey, origin: ctx.origin)
+            }
+
+            var updatedLive = synced
+            if !updatedLive.hasBodyLoaded && articles[liveIdx].hasBodyLoaded {
+                updatedLive.paragraphs = articles[liveIdx].paragraphs
+            }
+            if !articles[liveIdx].annotations.isEmpty {
+                updatedLive.annotations = Self.mergeAnnotationsPreservingLocal(
+                    local: articles[liveIdx].annotations,
+                    remote: updatedLive.annotations
+                )
+            }
+            articles[liveIdx] = updatedLive
+            persistActiveLibraryState()
+        } catch {
+            AppDiagnostics.logger.log(
+                .warning,
+                module: "sync",
+                event: "audio_push_failed",
+                traceId: trace,
+                fields: AppDiagnostics.errorFields(error, extra: [
+                    "article_ref": .string(AppDiagnostics.shortRef(article.id)),
+                    "audio_source": .string(AppDiagnostics.safeLabel(uploadSource.rawValue)),
+                ])
+            )
+        }
+    }
+
     public func applyProducedAudioTrack(
         articleId: String,
         localAudioFileURL: URL,
         preferredExt: String = "m4a",
         audioSource: ArticleAudioSource,
         alignment: TranscriptAlignmentResult,
-        traceId: String? = nil
+        traceId: String? = nil,
+        expectedOriginKey: String? = nil,
+        expectedSessionEpoch: UInt64? = nil
     ) async throws -> ReadArticle {
+        guard matchesExpectedSessionContext(originKey: expectedOriginKey, sessionEpoch: expectedSessionEpoch) else {
+            throw AnyReadAPIError.originMismatch
+        }
         let trace = traceId ?? AppDiagnostics.newTraceId()
         guard let idx = articles.firstIndex(where: { $0.id == articleId }) else {
             throw AnyReadAPIError.httpError(404, "文章不存在")
@@ -1968,7 +2629,7 @@ public final class ReadLibraryStore: ObservableObject {
         let nowMs = Int64(Date().timeIntervalSince1970 * 1000)
         var produced = articles[idx]
         produced.audioRevision = -nowMs
-        let cacheOrigin = currentServerOrigin ?? activeLoadedOrigin
+        let cacheOrigin = resolvedCacheOrigin
         let protected = AudioTrackPlayer.shared.activeCacheKey.map { Set([$0]) } ?? []
         let cachedURL = try AudioDiskCache.shared.storeLocalAudioFile(
             from: localAudioFileURL, articleId: produced.audioCacheKey, origin: cacheOrigin, preferredExt: preferredExt,
@@ -2006,10 +2667,13 @@ public final class ReadLibraryStore: ObservableObject {
                     token: ctx.token,
                     traceId: trace
                 )
-                if isBoundSessionCurrent(ctx), let liveIdx = articles.firstIndex(where: { $0.id == articleId }) {
+                if isBoundSessionCurrent(ctx),
+                   matchesExpectedSessionContext(originKey: expectedOriginKey, sessionEpoch: expectedSessionEpoch),
+                   let liveIdx = articles.firstIndex(where: { $0.id == articleId }) {
                     var synced = detailAfterTimestamps
                     if synced.audioUrl.isEmpty { synced.audioUrl = summaryAfterAudio.audioUrl }
                     if synced.audioSource.isEmpty { synced.audioSource = summaryAfterAudio.audioSource }
+                    if synced.audioRevision == nil { synced.audioRevision = summaryAfterAudio.audioRevision }
                     if synced.audioRevision == summaryAfterAudio.audioRevision {
                         _ = try AudioDiskCache.shared.storeLocalAudioFile(
                             from: cachedURL,
@@ -2017,6 +2681,17 @@ public final class ReadLibraryStore: ObservableObject {
                             origin: ctx.origin,
                             preferredExt: preferredExt,
                             protectedArticleIds: protected
+                        )
+                        let dirtyScoped = AudioDiskCache.scopedCacheKey(for: produced.audioCacheKey, origin: ctx.origin)
+                        let syncedScoped = AudioDiskCache.scopedCacheKey(for: synced.audioCacheKey, origin: ctx.origin)
+                        if dirtyScoped != syncedScoped && AudioTrackPlayer.shared.activeCacheKey != dirtyScoped {
+                            AudioDiskCache.shared.removeCachedAudio(articleId: produced.audioCacheKey, origin: ctx.origin)
+                        }
+                    }
+                    if !articles[liveIdx].annotations.isEmpty {
+                        synced.annotations = Self.mergeAnnotationsPreservingLocal(
+                            local: articles[liveIdx].annotations,
+                            remote: synced.annotations
                         )
                     }
                     articles[liveIdx] = synced
@@ -2042,8 +2717,13 @@ public final class ReadLibraryStore: ObservableObject {
     public func updateAlignedTimestampsOnly(
         articleId: String,
         alignment: TranscriptAlignmentResult,
-        traceId: String? = nil
+        traceId: String? = nil,
+        expectedOriginKey: String? = nil,
+        expectedSessionEpoch: UInt64? = nil
     ) async -> ReadArticle? {
+        guard matchesExpectedSessionContext(originKey: expectedOriginKey, sessionEpoch: expectedSessionEpoch) else {
+            return nil
+        }
         guard let idx = articles.firstIndex(where: { $0.id == articleId }) else { return nil }
         let trace = traceId ?? AppDiagnostics.newTraceId()
         articles[idx].paragraphs = alignment.paragraphs
@@ -2052,7 +2732,9 @@ public final class ReadLibraryStore: ObservableObject {
         var current = articles[idx]
         saveArticlesToDisk()
 
-        if !articleId.hasPrefix("local_"), let ctx = captureBoundSession() {
+        if !articleId.hasPrefix("local_"),
+           (current.audioRevision ?? 0) >= 0,
+           let ctx = captureBoundSession() {
             do {
                 let synced = try await AnyReadAPIClient.shared.patchArticleTimestamps(
                     articleId: articleId,
@@ -2062,9 +2744,18 @@ public final class ReadLibraryStore: ObservableObject {
                     token: ctx.token,
                     traceId: trace
                 )
-                if isBoundSessionCurrent(ctx), let liveIdx = articles.firstIndex(where: { $0.id == articleId }) {
-                    articles[liveIdx] = synced
-                    current = synced
+                if isBoundSessionCurrent(ctx),
+                   matchesExpectedSessionContext(originKey: expectedOriginKey, sessionEpoch: expectedSessionEpoch),
+                   let liveIdx = articles.firstIndex(where: { $0.id == articleId }) {
+                    var mergedSynced = synced
+                    if !articles[liveIdx].annotations.isEmpty {
+                        mergedSynced.annotations = Self.mergeAnnotationsPreservingLocal(
+                            local: articles[liveIdx].annotations,
+                            remote: mergedSynced.annotations
+                        )
+                    }
+                    articles[liveIdx] = mergedSynced
+                    current = mergedSynced
                     saveArticlesToDisk()
                 }
             } catch {
@@ -2087,7 +2778,7 @@ public final class ReadLibraryStore: ObservableObject {
         if AudioTrackPlayer.shared.isPlayingArticle(articleId) {
             AudioTrackPlayer.shared.stop()
         }
-        AudioDiskCache.shared.removeArticleVersions(articleId, origin: currentServerOrigin ?? activeLoadedOrigin)
+        AudioDiskCache.shared.removeArticleVersions(articleId, origin: resolvedCacheOrigin)
 
         guard let idx = articles.firstIndex(where: { $0.id == articleId }) else { return nil }
         let clearedParagraphs: [ArticleParagraph] = articles[idx].paragraphs.map { para in
@@ -2243,7 +2934,7 @@ public final class ReadLibraryStore: ObservableObject {
             prefsDirty = true
         }
         if prefsDirty {
-            writeJSON(preferences, to: prefsURL, target: "preferences")
+            writeJSON(preferences, to: prefsURL, target: "preferences", synchronously: true)
         }
 
         if let t: [TranslationProviderConfig] = readJSON(translatorsURL, target: "translators"), !t.isEmpty {
@@ -2301,7 +2992,7 @@ public final class ReadLibraryStore: ObservableObject {
         }
 
         self.diskWriteSequence = boot.nextWriteSequence
-        self.activeLoadedOrigin = (boot.ownerOriginKey == ServerOriginGuard.localUnboundBucketKey) ? nil : boot.ownerOriginKey
+        self.activeLoadedOriginKey = OriginLibraryDiskStore.normalizeBucketOrigin(boot.ownerOriginKey)
         self.articles = boot.articles
         self.vocabItems = boot.vocabItems
     }
@@ -2311,7 +3002,16 @@ public final class ReadLibraryStore: ObservableObject {
     private func savePendingVocabSync() { writeJSONAsync(pendingVocabSync, to: pendingVocabURL, target: "pending_vocab") }
 
     private func writeJSONAsync<T: Encodable & Sendable>(_ value: T, to url: URL, target: String) {
-        diskQueue.async {
+        writeJSON(value, to: url, target: target, synchronously: false)
+    }
+
+    private func writeJSON<T: Encodable & Sendable>(
+        _ value: T,
+        to url: URL,
+        target: String,
+        synchronously: Bool = false
+    ) {
+        let block: @Sendable () -> Void = {
             do {
                 let data = try JSONEncoder().encode(value)
                 try data.write(to: url, options: .atomic)
@@ -2320,25 +3020,14 @@ public final class ReadLibraryStore: ObservableObject {
                     .error,
                     module: "store",
                     event: "disk_write_failed",
-                    fields: AppDiagnostics.errorFields(error, extra: ["target": .string(target), "async_io": .bool(true)])
+                    fields: AppDiagnostics.errorFields(error, extra: ["target": .string(target), "async_io": .bool(!synchronously)])
                 )
             }
         }
-    }
-
-    private func writeJSON<T: Encodable>(_ value: T, to url: URL, target: String) {
-        do {
-            let data = try JSONEncoder().encode(value)
-            try diskQueue.sync {
-                try data.write(to: url, options: .atomic)
-            }
-        } catch {
-            AppDiagnostics.logger.log(
-                .error,
-                module: "store",
-                event: "disk_write_failed",
-                fields: AppDiagnostics.errorFields(error, extra: ["target": .string(target), "async_io": .bool(false)])
-            )
+        if synchronously {
+            diskQueue.sync(execute: block)
+        } else {
+            diskQueue.async(execute: block)
         }
     }
 
@@ -2855,4 +3544,11 @@ public final class ReadLibraryStore: ObservableObject {
         }
     }
     #endif
+}
+
+extension ReadArticle {
+    /// True for locally created, imported, or starter articles (`local_*`) not owned by a remote server account.
+    public var isLocalOnly: Bool {
+        id.hasPrefix("local_")
+    }
 }

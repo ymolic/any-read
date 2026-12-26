@@ -23,6 +23,7 @@ private struct ReaderJumpDestination: Identifiable {
     let id = UUID()
     let article: ReadArticle
     let paragraphIndex: Int?
+    let sentenceText: String?
 }
 
 public struct VocabView: View {
@@ -115,7 +116,8 @@ public struct VocabView: View {
     }
 
     public var body: some View {
-        CompatibleNavigationContainer {
+        let currentFilteredItems = filteredItems
+        return CompatibleNavigationContainer {
             ZStack(alignment: .bottom) {
                 AppTheme.canvasBackground(theme: store.preferences.colorTheme, scheme: colorScheme)
                     .ignoresSafeArea()
@@ -157,12 +159,12 @@ public struct VocabView: View {
                             } label: {
                                 Image(systemName: "square.and.arrow.up")
                                     .font(.system(size: 15.5, weight: .medium))
-                                    .foregroundStyle(filteredItems.isEmpty ? .tertiary : .primary)
+                                    .foregroundStyle(currentFilteredItems.isEmpty ? .tertiary : .primary)
                                     .frame(width: 40, height: 38)
                                     .contentShape(Rectangle())
                             }
                             .buttonStyle(.plain)
-                            .disabled(filteredItems.isEmpty)
+                            .disabled(currentFilteredItems.isEmpty)
                             .accessibilityLabel("导出")
                             .accessibilityIdentifier("vocab.exportButton")
                         }
@@ -180,11 +182,11 @@ public struct VocabView: View {
 
                             filterPills
 
-                            if filteredItems.isEmpty {
+                            if currentFilteredItems.isEmpty {
                                 emptyStateView
                             } else {
                                 LazyVStack(spacing: 12) {
-                                    ForEach(filteredItems) { item in
+                                    ForEach(currentFilteredItems) { item in
                                         vocabCard(item)
                                     }
                                 }
@@ -226,14 +228,18 @@ public struct VocabView: View {
                 }
             }) {
                 if let itemId = selectedDetailItemId {
-                    VocabDetailSheet(itemId: itemId) { article, paraIdx in
-                        queuedJumpDestination = ReaderJumpDestination(article: article, paragraphIndex: paraIdx)
+                    VocabDetailSheet(itemId: itemId) { article, paraIdx, sentenceText in
+                        queuedJumpDestination = ReaderJumpDestination(article: article, paragraphIndex: paraIdx, sentenceText: sentenceText)
                     }
                 }
             }
             .fullScreenCover(item: $jumpDestination) { dest in
                 CompatibleNavigationContainer {
-                    ReaderView(article: dest.article, initialJumpParagraphIndex: dest.paragraphIndex)
+                    ReaderView(
+                        article: dest.article,
+                        initialJumpParagraphIndex: dest.paragraphIndex,
+                        initialJumpSentenceText: dest.sentenceText
+                    )
                 }
             }
             .onChange(of: dismissModalsToken) { _ in
@@ -540,30 +546,14 @@ public struct VocabView: View {
                         .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
+                .accessibilityLabel("朗读 \(item.term)")
 
                 Menu {
-                    ForEach(VocabStatus.allCases) { st in
-                        Button {
-                            store.updateVocabStatus(id: item.id, status: st)
-                        } label: {
-                            Label(st.displayName, systemImage: item.status == st ? "checkmark" : "circle")
-                        }
-                    }
-                    Divider()
-                    Button {
-                        UIPasteboard.general.string = item.toKnowledgeBaseMarkdown()
-                        showToast("已复制 Markdown")
-                    } label: {
-                        Label("复制笔记", systemImage: "doc.on.doc")
-                    }
-                    Button(role: .destructive) {
-                        store.deleteVocab(id: item.id)
-                    } label: {
-                        Label("删除", systemImage: "trash")
-                    }
+                    vocabActionMenuItems(for: item)
                 } label: {
                     statusBadgeView(item)
                 }
+                .accessibilityLabel("词条状态与操作")
             }
 
             if !item.meaning.isEmpty {
@@ -620,7 +610,44 @@ public struct VocabView: View {
         .onTapGesture {
             selectedDetailItemId = item.id
         }
+        .contextMenu {
+            Button {
+                selectedDetailItemId = item.id
+            } label: {
+                Label("查看详情与语境", systemImage: "text.book.closed")
+            }
+            Button {
+                speech.speak(item.term, accent: store.preferences.speechAccent, rate: store.preferences.speechRate)
+            } label: {
+                Label("朗读发音", systemImage: "speaker.wave.2")
+            }
+            Divider()
+            vocabActionMenuItems(for: item)
+        }
         .accessibilityIdentifier("vocab.card.\(item.normalizedTerm)")
+    }
+
+    @ViewBuilder
+    private func vocabActionMenuItems(for item: VocabItem) -> some View {
+        ForEach(VocabStatus.allCases) { st in
+            Button {
+                store.updateVocabStatus(id: item.id, status: st)
+            } label: {
+                Label(st.displayName, systemImage: item.status == st ? "checkmark" : "circle")
+            }
+        }
+        Divider()
+        Button {
+            UIPasteboard.general.string = item.toKnowledgeBaseMarkdown()
+            showToast("已复制 Markdown")
+        } label: {
+            Label("复制笔记", systemImage: "doc.on.doc")
+        }
+        Button(role: .destructive) {
+            store.deleteVocab(id: item.id)
+        } label: {
+            Label("删除", systemImage: "trash")
+        }
     }
 
     private func statusBadgeView(_ item: VocabItem) -> some View {

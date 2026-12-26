@@ -104,7 +104,8 @@ public actor TranslationService {
             case .niutrans:
                 result = try await translateNiuTrans(text: trimmed, config: config)
             case .llm:
-                guard let llm = activeLLM, llm.hasAPIKey else {
+                guard let llm = activeLLM,
+                      (llm.hasAPIKey || (llm.protocolKind == .openAICompatible && LLMExplainService.allowsKeylessLocalEndpoint(llm.baseURL))) else {
                     throw TranslationError.llmNotConfigured
                 }
                 let output = try await LLMExplainService.shared.fastTranslate(text: trimmed, context: context, provider: llm, traceId: trace)
@@ -211,14 +212,23 @@ public actor TranslationService {
         }
     }
 
+    private nonisolated static func isOfficialDeepLBaseURL(_ rawBase: String) -> Bool {
+        let trimmed = rawBase.trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmed.isEmpty { return true }
+        guard let host = URL(string: trimmed)?.host?.lowercased() else { return false }
+        return host == "api-free.deepl.com" || host == "api.deepl.com"
+    }
+
     public func fetchDeepLUsage(config: TranslationProviderConfig, traceId: String? = nil) async throws -> (used: Int, limit: Int) {
         let trace = traceId ?? AppDiagnostics.newTraceId()
         let start = AppDiagnostics.nowMonotonic()
-        guard let apiKey = KeychainStore.load(account: config.kind.keychainAccount), !apiKey.isEmpty else {
+        let apiKey = (KeychainStore.load(account: config.kind.keychainAccount) ?? "")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !apiKey.isEmpty else {
             throw TranslationError.missingAPIKey(config.kind.displayName)
         }
         var base = config.baseURL.trimmingCharacters(in: .whitespacesAndNewlines)
-        if base.isEmpty || base.contains("api-free.deepl.com") || base.contains("api.deepl.com") {
+        if Self.isOfficialDeepLBaseURL(base) {
             base = apiKey.hasSuffix(":fx") ? "https://api-free.deepl.com" : "https://api.deepl.com"
         }
         let cleanBase = base
@@ -272,8 +282,9 @@ public actor TranslationService {
             return activeLLM.map { AppDiagnostics.endpointKind($0.baseURL) } ?? "none"
         case .deepl:
             let base = config.baseURL.trimmingCharacters(in: .whitespacesAndNewlines)
-            if base.isEmpty || base.contains("api-free.deepl.com") || base.contains("api.deepl.com") {
-                let key = KeychainStore.load(account: config.kind.keychainAccount) ?? ""
+            if Self.isOfficialDeepLBaseURL(base) {
+                let key = (KeychainStore.load(account: config.kind.keychainAccount) ?? "")
+                    .trimmingCharacters(in: .whitespacesAndNewlines)
                 return key.hasSuffix(":fx") ? "deepl_free" : "deepl_pro"
             }
             return AppDiagnostics.endpointKind(base)
@@ -285,13 +296,15 @@ public actor TranslationService {
     // MARK: - DeepL Official API (auto Free vs Pro endpoint + free `context` parameter!)
 
     private func translateDeepL(text: String, context: String?, config: TranslationProviderConfig) async throws -> TranslationResult {
-        guard let apiKey = KeychainStore.load(account: config.kind.keychainAccount), !apiKey.isEmpty else {
+        let apiKey = (KeychainStore.load(account: config.kind.keychainAccount) ?? "")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !apiKey.isEmpty else {
             throw TranslationError.missingAPIKey(config.kind.displayName)
         }
 
         // Auto-resolve official Free vs Pro endpoint unless user specified a custom proxy host
         var base = config.baseURL.trimmingCharacters(in: .whitespacesAndNewlines)
-        if base.isEmpty || base.contains("api-free.deepl.com") || base.contains("api.deepl.com") {
+        if Self.isOfficialDeepLBaseURL(base) {
             base = apiKey.hasSuffix(":fx") ? "https://api-free.deepl.com" : "https://api.deepl.com"
         }
         let endpointStr = base.hasSuffix("/v2/translate")
@@ -414,18 +427,31 @@ public actor TranslationService {
     // MARK: - Google Cloud Translation v2
 
     private func translateGoogle(text: String, config: TranslationProviderConfig) async throws -> TranslationResult {
-        guard let apiKey = KeychainStore.load(account: config.kind.keychainAccount), !apiKey.isEmpty else {
+        let apiKey = (KeychainStore.load(account: config.kind.keychainAccount) ?? "")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !apiKey.isEmpty else {
             throw TranslationError.missingAPIKey(config.kind.displayName)
         }
         let base = config.baseURL.trimmingCharacters(in: .whitespacesAndNewlines)
-        let sep = base.contains("?") ? "&" : "?"
-        let endpointStr = "\(base)\(sep)key=\(apiKey.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) ?? apiKey)"
-        guard let url = URL(string: endpointStr) else {
+        guard !base.isEmpty,
+              var comps = URLComponents(string: base),
+              let scheme = comps.scheme?.lowercased(),
+              (scheme == "https" || scheme == "http"),
+              let host = comps.host,
+              !host.isEmpty else {
+            throw TranslationError.invalidEndpoint(base)
+        }
+        if let items = comps.queryItems {
+            let filtered = items.filter { $0.name.lowercased() != "key" }
+            comps.queryItems = filtered.isEmpty ? nil : filtered
+        }
+        guard let url = comps.url else {
             throw TranslationError.invalidEndpoint(base)
         }
         var req = URLRequest(url: url)
         req.httpMethod = "POST"
         req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        req.setValue(apiKey, forHTTPHeaderField: "x-goog-api-key")
         req.httpBody = try JSONSerialization.data(withJSONObject: [
             "q": text,
             "target": "zh-CN",

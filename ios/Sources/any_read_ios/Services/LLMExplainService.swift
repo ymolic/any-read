@@ -285,6 +285,16 @@ public actor LLMExplainService {
         )
     }
 
+    public nonisolated static func allowsKeylessLocalEndpoint(_ rawBaseURL: String) -> Bool {
+        let trimmed = rawBaseURL.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard let comps = URLComponents(string: trimmed),
+              let host = comps.host,
+              !host.isEmpty else {
+            return false
+        }
+        return ServerOriginGuard.isAllowedPlaintextHTTPHost(host)
+    }
+
     public func fetchModels(provider: LLMProviderConfig, traceId: String? = nil) async throws -> [String] {
         let trace = traceId ?? AppDiagnostics.newTraceId()
         let start = AppDiagnostics.nowMonotonic()
@@ -306,7 +316,9 @@ public actor LLMExplainService {
             )
             return fallback
         }
-        guard let apiKey = KeychainStore.load(account: provider.keychainAccount), !apiKey.isEmpty else {
+        let apiKey = (KeychainStore.load(account: provider.keychainAccount) ?? "")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !apiKey.isEmpty || Self.allowsKeylessLocalEndpoint(provider.baseURL) else {
             AppDiagnostics.logger.log(
                 .warning,
                 module: "llm",
@@ -339,7 +351,9 @@ public actor LLMExplainService {
             throw LLMExplainError.invalidEndpoint(urlStr)
         }
         var req = URLRequest(url: url)
-        req.setValue("Bearer \(apiKey)", forHTTPHeaderField: "Authorization")
+        if !apiKey.isEmpty {
+            req.setValue("Bearer \(apiKey)", forHTTPHeaderField: "Authorization")
+        }
         do {
             let (data, response) = try await session.data(for: req)
             try validateHTTP(response, data: data)
@@ -593,8 +607,9 @@ public actor LLMExplainService {
         temperature: Double,
         onDelta: @escaping @Sendable (String) -> Void
     ) async throws -> (String, LLMStreamStats) {
-        let apiKey = KeychainStore.load(account: provider.keychainAccount) ?? ""
-        if apiKey.isEmpty && !provider.baseURL.contains("127.0.0.1") && !provider.baseURL.contains("localhost") {
+        let apiKey = (KeychainStore.load(account: provider.keychainAccount) ?? "")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        if apiKey.isEmpty && !Self.allowsKeylessLocalEndpoint(provider.baseURL) {
             throw LLMExplainError.missingAPIKey(provider.name)
         }
 
@@ -603,6 +618,7 @@ public actor LLMExplainService {
         guard let url = URL(string: endpointStr) else {
             throw LLMExplainError.invalidEndpoint(endpointStr)
         }
+        let cleanModel = provider.model.trimmingCharacters(in: .whitespacesAndNewlines)
 
         var req = URLRequest(url: url)
         req.httpMethod = "POST"
@@ -616,7 +632,7 @@ public actor LLMExplainService {
         }
 
         let body: [String: Any] = [
-            "model": provider.model,
+            "model": cleanModel,
             "stream": true,
             "temperature": temperature,
             "messages": [
@@ -631,55 +647,44 @@ public actor LLMExplainService {
             throw LLMExplainError.httpFailure(0, "非 HTTP 响应")
         }
         if !(200...299).contains(http.statusCode) {
-            var errText = ""
-            for try await line in bytes.lines {
-                errText += line
-                if errText.count > 300 { break }
-            }
+            let errText = try await readNon2xxErrorBody(from: bytes)
             throw LLMExplainError.httpFailure(http.statusCode, errText)
         }
 
-        var full = ""
-        var stats = LLMStreamStats()
-        for try await rawLine in bytes.lines {
-            let line = rawLine.trimmingCharacters(in: .whitespacesAndNewlines)
-            if line.isEmpty || line.hasPrefix(":") { continue }
-            guard line.hasPrefix("data:") else {
-                // Fallback if a gateway returned non-streaming JSON despite stream=true
-                if line.hasPrefix("{"), let data = line.data(using: .utf8),
-                   let text = extractOpenAIChunk(data), !text.isEmpty {
-                    if stats.firstChunkMS < 0 { stats.firstChunkMS = AppDiagnostics.elapsedMS(since: start) }
-                    stats.chunkCount += 1
-                    stats.nonStreamFallback = true
-                    full += text
-                    onDelta(text)
-                }
-                continue
-            }
-            let payloadStr = line.dropFirst(5).trimmingCharacters(in: .whitespaces)
-            if payloadStr == "[DONE]" { break }
-            if let data = payloadStr.data(using: .utf8), let delta = extractOpenAIChunk(data), !delta.isEmpty {
-                if stats.firstChunkMS < 0 { stats.firstChunkMS = AppDiagnostics.elapsedMS(since: start) }
-                stats.chunkCount += 1
-                full += delta
-                onDelta(delta)
-            }
-        }
-        let cleaned = full.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !cleaned.isEmpty else { throw LLMExplainError.emptyResponse }
-        return (cleaned, stats)
+        return try await consumeSSEOrFallbackJSONStream(
+            bytes: bytes,
+            httpStatus: http.statusCode,
+            start: start,
+            extractPayload: { data, eventType in
+                try Self.extractOpenAIChunkOrThrow(data, eventType: eventType, httpStatus: http.statusCode)
+            },
+            onDelta: onDelta
+        )
     }
 
-    private func extractOpenAIChunk(_ data: Data) -> String? {
-        guard let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-              let choices = obj["choices"] as? [[String: Any]],
-              let first = choices.first
-        else { return nil }
-        if let delta = first["delta"] as? [String: Any], let content = delta["content"] as? String {
-            return content
+    private nonisolated static func extractOpenAIChunkOrThrow(
+        _ data: Data,
+        eventType: String,
+        httpStatus: Int
+    ) throws -> String? {
+        guard let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+            return nil
         }
-        if let message = first["message"] as? [String: Any], let content = message["content"] as? String {
-            return content
+        if let errInfo = extractStreamError(from: obj, eventType: eventType, defaultStatus: httpStatus) {
+            throw LLMExplainError.httpFailure(errInfo.status, errInfo.message)
+        }
+        guard let choices = obj["choices"] as? [[String: Any]],
+              let first = choices.first else {
+            return nil
+        }
+        if let finishReason = first["finish_reason"] as? String, finishReason.lowercased() == "error" {
+            throw LLMExplainError.httpFailure(httpStatus, "模型流式输出异常中断")
+        }
+        if let delta = first["delta"] as? [String: Any], let text = delta["content"] as? String {
+            return text
+        }
+        if let message = first["message"] as? [String: Any], let text = message["content"] as? String {
+            return text
         }
         return nil
     }
@@ -692,7 +697,9 @@ public actor LLMExplainService {
         temperature: Double,
         onDelta: @escaping @Sendable (String) -> Void
     ) async throws -> (String, LLMStreamStats) {
-        guard let apiKey = KeychainStore.load(account: provider.keychainAccount), !apiKey.isEmpty else {
+        let apiKey = (KeychainStore.load(account: provider.keychainAccount) ?? "")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !apiKey.isEmpty else {
             throw LLMExplainError.missingAPIKey(provider.name)
         }
         let base = provider.baseURL.trimmingCharacters(in: CharacterSet(charactersIn: "/ "))
@@ -700,6 +707,7 @@ public actor LLMExplainService {
         guard let url = URL(string: endpointStr) else {
             throw LLMExplainError.invalidEndpoint(endpointStr)
         }
+        let cleanModel = provider.model.trimmingCharacters(in: .whitespacesAndNewlines)
 
         var req = URLRequest(url: url)
         req.httpMethod = "POST"
@@ -707,7 +715,7 @@ public actor LLMExplainService {
         req.setValue(apiKey, forHTTPHeaderField: "x-api-key")
         req.setValue("2023-06-01", forHTTPHeaderField: "anthropic-version")
         let body: [String: Any] = [
-            "model": provider.model,
+            "model": cleanModel,
             "max_tokens": userPrompt.count > 1200 ? 4096 : 1024,
             "temperature": temperature,
             "stream": true,
@@ -723,35 +731,44 @@ public actor LLMExplainService {
             throw LLMExplainError.httpFailure(0, "非 HTTP 响应")
         }
         if !(200...299).contains(http.statusCode) {
-            var errText = ""
-            for try await line in bytes.lines {
-                errText += line
-                if errText.count > 300 { break }
-            }
+            let errText = try await readNon2xxErrorBody(from: bytes)
             throw LLMExplainError.httpFailure(http.statusCode, errText)
         }
 
-        var full = ""
-        var stats = LLMStreamStats()
-        for try await rawLine in bytes.lines {
-            let line = rawLine.trimmingCharacters(in: .whitespacesAndNewlines)
-            guard line.hasPrefix("data:") else { continue }
-            let payloadStr = line.dropFirst(5).trimmingCharacters(in: .whitespaces)
-            guard let data = payloadStr.data(using: .utf8),
-                  let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any]
-            else { continue }
-            if let type = obj["type"] as? String, type == "content_block_delta",
-               let delta = obj["delta"] as? [String: Any],
-               let text = delta["text"] as? String, !text.isEmpty {
-                if stats.firstChunkMS < 0 { stats.firstChunkMS = AppDiagnostics.elapsedMS(since: start) }
-                stats.chunkCount += 1
-                full += text
-                onDelta(text)
-            }
+        return try await consumeSSEOrFallbackJSONStream(
+            bytes: bytes,
+            httpStatus: http.statusCode,
+            start: start,
+            extractPayload: { data, eventType in
+                try Self.extractAnthropicChunkOrThrow(data, eventType: eventType, httpStatus: http.statusCode)
+            },
+            onDelta: onDelta
+        )
+    }
+
+    private nonisolated static func extractAnthropicChunkOrThrow(
+        _ data: Data,
+        eventType: String,
+        httpStatus: Int
+    ) throws -> String? {
+        guard let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+            return nil
         }
-        let cleaned = full.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !cleaned.isEmpty else { throw LLMExplainError.emptyResponse }
-        return (cleaned, stats)
+        if let errInfo = extractStreamError(from: obj, eventType: eventType, defaultStatus: httpStatus) {
+            throw LLMExplainError.httpFailure(errInfo.status, errInfo.message)
+        }
+        let type = (obj["type"] as? String) ?? ""
+        if type == "content_block_delta",
+           let delta = obj["delta"] as? [String: Any],
+           let text = delta["text"] as? String {
+            return text
+        }
+        // Non-streaming Anthropic Messages response fallback
+        if let blocks = obj["content"] as? [[String: Any]] {
+            let combined = blocks.compactMap { $0["text"] as? String }.joined()
+            if !combined.isEmpty { return combined }
+        }
+        return nil
     }
 
     private func streamGemini(
@@ -762,12 +779,21 @@ public actor LLMExplainService {
         temperature: Double,
         onDelta: @escaping @Sendable (String) -> Void
     ) async throws -> (String, LLMStreamStats) {
-        guard let apiKey = KeychainStore.load(account: provider.keychainAccount), !apiKey.isEmpty else {
+        let apiKey = (KeychainStore.load(account: provider.keychainAccount) ?? "")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !apiKey.isEmpty else {
             throw LLMExplainError.missingAPIKey(provider.name)
         }
         let base = provider.baseURL.trimmingCharacters(in: CharacterSet(charactersIn: "/ "))
-        let encodedKey = apiKey.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) ?? apiKey
-        let endpointStr = "\(base)/v1beta/models/\(provider.model):streamGenerateContent?alt=sse&key=\(encodedKey)"
+        let rawModel = provider.model.trimmingCharacters(in: .whitespacesAndNewlines)
+        let strippedModel = rawModel.hasPrefix("models/") ? String(rawModel.dropFirst("models/".count)) : rawModel
+        let safeModelChars = CharacterSet(charactersIn: "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-._")
+        guard !strippedModel.isEmpty,
+              let encodedModel = strippedModel.addingPercentEncoding(withAllowedCharacters: safeModelChars),
+              encodedModel == strippedModel else {
+            throw LLMExplainError.invalidEndpoint("\(base)/v1beta/models/\(strippedModel)")
+        }
+        let endpointStr = "\(base)/v1beta/models/\(encodedModel):streamGenerateContent?alt=sse"
         guard let url = URL(string: endpointStr) else {
             throw LLMExplainError.invalidEndpoint(endpointStr)
         }
@@ -775,6 +801,7 @@ public actor LLMExplainService {
         var req = URLRequest(url: url)
         req.httpMethod = "POST"
         req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        req.setValue(apiKey, forHTTPHeaderField: "x-goog-api-key")
         let body: [String: Any] = [
             "system_instruction": ["parts": [["text": systemPrompt]]],
             "contents": [
@@ -791,35 +818,242 @@ public actor LLMExplainService {
             throw LLMExplainError.httpFailure(0, "非 HTTP 响应")
         }
         if !(200...299).contains(http.statusCode) {
-            var errText = ""
-            for try await line in bytes.lines {
-                errText += line
-                if errText.count > 300 { break }
-            }
+            let errText = try await readNon2xxErrorBody(from: bytes)
             throw LLMExplainError.httpFailure(http.statusCode, errText)
         }
 
-        var full = ""
-        var stats = LLMStreamStats()
-        for try await rawLine in bytes.lines {
-            let line = rawLine.trimmingCharacters(in: .whitespacesAndNewlines)
-            guard line.hasPrefix("data:") else { continue }
-            let payloadStr = line.dropFirst(5).trimmingCharacters(in: .whitespaces)
-            guard let data = payloadStr.data(using: .utf8),
-                  let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-                  let candidates = obj["candidates"] as? [[String: Any]],
-                  let content = candidates.first?["content"] as? [String: Any],
-                  let parts = content["parts"] as? [[String: Any]]
-            else { continue }
-            for part in parts {
-                if let text = part["text"] as? String, !text.isEmpty {
-                    if stats.firstChunkMS < 0 { stats.firstChunkMS = AppDiagnostics.elapsedMS(since: start) }
-                    stats.chunkCount += 1
-                    full += text
-                    onDelta(text)
+        return try await consumeSSEOrFallbackJSONStream(
+            bytes: bytes,
+            httpStatus: http.statusCode,
+            start: start,
+            extractPayload: { data, eventType in
+                try Self.extractGeminiChunkOrThrow(data, eventType: eventType, httpStatus: http.statusCode)
+            },
+            onDelta: onDelta
+        )
+    }
+
+    private nonisolated static func extractGeminiChunkOrThrow(
+        _ data: Data,
+        eventType: String,
+        httpStatus: Int
+    ) throws -> String? {
+        guard let parsed = try? JSONSerialization.jsonObject(with: data) else {
+            return nil
+        }
+        let objects: [[String: Any]]
+        if let single = parsed as? [String: Any] {
+            objects = [single]
+        } else if let list = parsed as? [[String: Any]] {
+            objects = list
+        } else {
+            return nil
+        }
+        var collected = ""
+        for obj in objects {
+            if let errInfo = extractStreamError(from: obj, eventType: eventType, defaultStatus: httpStatus) {
+                throw LLMExplainError.httpFailure(errInfo.status, errInfo.message)
+            }
+            if let candidates = obj["candidates"] as? [[String: Any]],
+               let contentObj = candidates.first?["content"] as? [String: Any],
+               let parts = contentObj["parts"] as? [[String: Any]] {
+                for part in parts {
+                    if let text = part["text"] as? String, !text.isEmpty {
+                        collected += text
+                    }
                 }
             }
         }
+        return collected.isEmpty ? nil : collected
+    }
+
+    // MARK: - Strict `\n` (0x0A) UTF-8 SSE Framer & Multi-Line Non-SSE JSON Fallback
+
+    private nonisolated static func extractStreamError(
+        from obj: [String: Any],
+        eventType: String,
+        defaultStatus: Int
+    ) -> (status: Int, message: String)? {
+        let typeStr = (obj["type"] as? String)?.lowercased() ?? ""
+        let isErrorEvent = (typeStr == "error" || eventType.lowercased() == "error")
+        let rawError = obj["error"]
+        let hasErrorField = (rawError != nil && !(rawError is NSNull))
+
+        guard isErrorEvent || hasErrorField else { return nil }
+
+        var resolvedStatus = defaultStatus > 0 ? defaultStatus : 500
+        if let errDict = rawError as? [String: Any] {
+            if let codeInt = errDict["code"] as? Int, (400...599).contains(codeInt) {
+                resolvedStatus = codeInt
+            }
+            if let msg = errDict["message"] as? String, !msg.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                return (resolvedStatus, String(msg.prefix(240)))
+            }
+            if let errType = errDict["type"] as? String, !errType.isEmpty {
+                return (resolvedStatus, String(errType.prefix(160)))
+            }
+        }
+        if let errStr = rawError as? String, !errStr.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            return (resolvedStatus, String(errStr.prefix(240)))
+        }
+        if let topMsg = obj["message"] as? String, !topMsg.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            return (resolvedStatus, String(topMsg.prefix(240)))
+        }
+        return (resolvedStatus, "AI 流式响应中断")
+    }
+
+    private func readNon2xxErrorBody(from bytes: URLSession.AsyncBytes, maxBytes: Int = 4096) async throws -> String {
+        var raw = Data()
+        raw.reserveCapacity(min(maxBytes, 512))
+        for try await byte in bytes {
+            raw.append(byte)
+            if raw.count >= maxBytes { break }
+        }
+        if let obj = try? JSONSerialization.jsonObject(with: raw) as? [String: Any],
+           let errInfo = Self.extractStreamError(from: obj, eventType: "error", defaultStatus: 0) {
+            return errInfo.message
+        }
+        let text = String(decoding: raw, as: UTF8.self)
+            .replacingOccurrences(of: "\r\n", with: " ")
+            .replacingOccurrences(of: "\n", with: " ")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        return String(text.prefix(300))
+    }
+
+    private func consumeSSEOrFallbackJSONStream(
+        bytes: URLSession.AsyncBytes,
+        httpStatus: Int,
+        start: Double,
+        extractPayload: (Data, String) throws -> String?,
+        onDelta: @escaping @Sendable (String) -> Void
+    ) async throws -> (String, LLMStreamStats) {
+        let maxFallbackBytes = 512 * 1024
+        var lineBuffer = Data()
+        lineBuffer.reserveCapacity(1024)
+        var nonSSERawBody = Data()
+        var sawSSEFrame = false
+        var hitDoneSentinel = false
+        var currentEventType = ""
+        var pendingDataLines: [String] = []
+        var full = ""
+        var stats = LLMStreamStats()
+
+        func emitExtracted(_ payloadData: Data, eventType: String, isFallback: Bool) throws {
+            if let piece = try extractPayload(payloadData, eventType), !piece.isEmpty {
+                if stats.firstChunkMS < 0 {
+                    stats.firstChunkMS = AppDiagnostics.elapsedMS(since: start)
+                }
+                stats.chunkCount += 1
+                if isFallback {
+                    stats.nonStreamFallback = true
+                }
+                full += piece
+                onDelta(piece)
+            }
+        }
+
+        func flushPendingEvent() throws {
+            guard !pendingDataLines.isEmpty else {
+                currentEventType = ""
+                return
+            }
+            let joined = pendingDataLines.joined(separator: "\n")
+            pendingDataLines.removeAll(keepingCapacity: true)
+            let evType = currentEventType
+            currentEventType = ""
+            if joined == "[DONE]" {
+                hitDoneSentinel = true
+                return
+            }
+            let data = Data(joined.utf8)
+            try emitExtracted(data, eventType: evType, isFallback: false)
+        }
+
+        func processFramedLine(_ rawLine: String) throws {
+            if rawLine.isEmpty {
+                try flushPendingEvent()
+                return
+            }
+            if rawLine.hasPrefix(":") {
+                sawSSEFrame = true
+                return
+            }
+            guard let colonIdx = rawLine.firstIndex(of: ":") else {
+                return
+            }
+            let fieldName = String(rawLine[..<colonIdx])
+            let afterColon = rawLine.index(after: colonIdx)
+            var fieldValue = String(rawLine[afterColon...])
+            if fieldValue.first == " " {
+                fieldValue.removeFirst()
+            }
+
+            switch fieldName {
+            case "event":
+                sawSSEFrame = true
+                currentEventType = fieldValue.trimmingCharacters(in: CharacterSet(charactersIn: " \t"))
+            case "id", "retry":
+                sawSSEFrame = true
+            case "data":
+                sawSSEFrame = true
+                let trimmedControl = fieldValue.trimmingCharacters(in: CharacterSet(charactersIn: " \t"))
+                if trimmedControl == "[DONE]" {
+                    try flushPendingEvent()
+                    hitDoneSentinel = true
+                    return
+                }
+                if pendingDataLines.isEmpty {
+                    let singleData = Data(fieldValue.utf8)
+                    if (try? JSONSerialization.jsonObject(with: singleData)) != nil {
+                        try emitExtracted(singleData, eventType: currentEventType, isFallback: false)
+                        return
+                    }
+                }
+                pendingDataLines.append(fieldValue)
+                let combinedData = Data(pendingDataLines.joined(separator: "\n").utf8)
+                if (try? JSONSerialization.jsonObject(with: combinedData)) != nil {
+                    pendingDataLines.removeAll(keepingCapacity: true)
+                    try emitExtracted(combinedData, eventType: currentEventType, isFallback: false)
+                }
+            default:
+                break
+            }
+        }
+
+        for try await byte in bytes {
+            if !sawSSEFrame && nonSSERawBody.count < maxFallbackBytes {
+                nonSSERawBody.append(byte)
+            }
+            if byte == 0x0A {
+                if lineBuffer.last == 0x0D {
+                    lineBuffer.removeLast()
+                }
+                let line = String(decoding: lineBuffer, as: UTF8.self)
+                lineBuffer.removeAll(keepingCapacity: true)
+                try processFramedLine(line)
+                if hitDoneSentinel { break }
+            } else {
+                lineBuffer.append(byte)
+            }
+        }
+
+        if !hitDoneSentinel && !lineBuffer.isEmpty {
+            if lineBuffer.last == 0x0D {
+                lineBuffer.removeLast()
+            }
+            let trailingLine = String(decoding: lineBuffer, as: UTF8.self)
+            lineBuffer.removeAll(keepingCapacity: true)
+            try processFramedLine(trailingLine)
+        }
+        if !hitDoneSentinel {
+            try flushPendingEvent()
+        }
+
+        // Multi-line or single-line non-SSE JSON fallback (when gateway ignores `stream: true`)
+        if !sawSSEFrame && full.isEmpty && !nonSSERawBody.isEmpty {
+            try emitExtracted(nonSSERawBody, eventType: "", isFallback: true)
+        }
+
         let cleaned = full.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !cleaned.isEmpty else { throw LLMExplainError.emptyResponse }
         return (cleaned, stats)

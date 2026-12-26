@@ -1,17 +1,23 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import http from 'node:http';
+import net from 'node:net';
 import { createHash, randomBytes, randomUUID } from 'node:crypto';
 import { DatabaseSync } from 'node:sqlite';
 import { spawn, spawnSync } from 'node:child_process';
-import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { parseOptionalFiniteNumber } from './ingest-schema.mjs';
 import {
   alignTranscript,
+  buildSilenceWavBuffer,
   detectMediaBinaries,
+  downloadMediaSafely,
   isPublicRoutableIp,
+  parseDeepgramListenJSON,
+  parseGroqVerboseJSON,
   planTTSChunks,
   SpeechSecretVault,
 } from './speech-pipeline.mjs';
@@ -410,7 +416,7 @@ test('online SQLite schema & data migration from pre-v0.4.0 vocab table preserve
   try {
     const health = await req(baseUrl, '/health', { token: readerToken });
     assert.equal(health.status, 200);
-    assert.equal(health.data.version, '0.5.4');
+    assert.equal(health.data.version, '0.5.5');
     assert.equal(health.data.vocab, 2);
 
     const list = await req(baseUrl, '/vocab', { token: readerToken });
@@ -605,7 +611,15 @@ test('article audio hosting (PUT/GET/HEAD Range 206/416/401/413/415/DELETE), saf
     });
     assert.equal(badSource.status, 400);
 
-    // 4. Reject > 25 MiB upload with 413 Payload Too Large and leave zero temp files behind
+    // 4. Reject > 25 MiB upload with 413 Payload Too Large (Connection: close) and leave zero temp files behind
+    const listHostedAudioEntries = () => readdirSync(audioDirPath).filter(n => n !== '.staged' && n !== '.work');
+    assert.equal(existsSync(join(audioDirPath, '.staged')), true);
+    assert.equal(existsSync(join(audioDirPath, '.work')), true);
+    if (process.platform !== 'win32') {
+      assert.equal(statSync(join(audioDirPath, '.staged')).mode & 0o777, 0o700);
+      assert.equal(statSync(join(audioDirPath, '.work')).mode & 0o777, 0o700);
+    }
+
     const oversized = makeFakeM4A(25 * 1024 * 1024 + 1024);
     const tooLargeRes = await fetch(`${apiBase}/articles/${legacyArtId}/audio`, {
       method: 'PUT',
@@ -617,7 +631,8 @@ test('article audio hosting (PUT/GET/HEAD Range 206/416/401/413/415/DELETE), saf
       body: oversized,
     });
     assert.equal(tooLargeRes.status, 413);
-    assert.deepEqual(readdirSync(audioDirPath), [], 'Oversized upload must clean up temporary files');
+    assert.equal(tooLargeRes.headers.get('connection'), 'close');
+    assert.deepEqual(listHostedAudioEntries(), [], 'Oversized upload must clean up temporary files');
 
     // 5. Valid PUT /v1/articles/:id/audio (M4A original)
     const putM4A = await fetch(`${apiBase}/articles/${legacyArtId}/audio`, {
@@ -698,7 +713,7 @@ test('article audio hosting (PUT/GET/HEAD Range 206/416/401/413/415/DELETE), saf
     const putMP3Data = await putMP3.json();
     assert.equal(putMP3Data.article.audio_source, 'deepgram_tts');
     assert.equal(putMP3Data.article.duration_sec, 12);
-    assert.deepEqual(readdirSync(audioDirPath), [`${legacyArtId}.mp3`]);
+    assert.deepEqual(listHostedAudioEntries(), [`${legacyArtId}.mp3`]);
 
     // 8. PATCH /v1/articles/:id/timestamps updates ONLY start_ms/end_ms while preserving text, zh, phrases, annotations & progress!
     const tsPatch = await req(apiBase, `/articles/${legacyArtId}/timestamps`, {
@@ -826,7 +841,7 @@ test('article audio hosting (PUT/GET/HEAD Range 206/416/401/413/415/DELETE), saf
     assert.equal(delAudio.data.article.audio_url, '');
     assert.equal(delAudio.data.article.audio_source, '');
     assert.equal(delAudio.data.article.duration_sec, null);
-    assert.deepEqual(readdirSync(audioDirPath), []);
+    assert.deepEqual(listHostedAudioEntries(), []);
 
     // 11. Re-upload audio and verify DELETE /v1/articles/:id cascade-deletes disk audio file
     const rePut = await fetch(`${apiBase}/articles/${legacyArtId}/audio`, {
@@ -839,14 +854,14 @@ test('article audio hosting (PUT/GET/HEAD Range 206/416/401/413/415/DELETE), saf
       body: m4aPayload,
     });
     assert.equal(rePut.status, 200);
-    assert.deepEqual(readdirSync(audioDirPath), [`${legacyArtId}.m4a`]);
+    assert.deepEqual(listHostedAudioEntries(), [`${legacyArtId}.m4a`]);
 
     const delArticle = await req(apiBase, `/articles/${legacyArtId}`, {
       method: 'DELETE',
       token: claudeToken,
     });
     assert.equal(delArticle.status, 200);
-    assert.deepEqual(readdirSync(audioDirPath), [], 'Deleting article must cascade-delete hosted audio file');
+    assert.deepEqual(listHostedAudioEntries(), [], 'Deleting article must cascade-delete hosted audio file');
   } finally {
     child.kill('SIGTERM');
     await new Promise(r => setTimeout(r, 200));
@@ -3029,6 +3044,1522 @@ test('pre-open-source security regressions: compressed IPv6 /64 rate-limit bucke
   } finally {
     srv.kill('SIGTERM');
     await new Promise(r => setTimeout(r, 150));
+    rmSync(workDir, { recursive: true, force: true });
+  }
+});
+
+test('round-1 audit regressions: NAT64 64:ff9b:1::/48 SSRF block, pure-JS 350ms WAV silence, slow-drip tarpit hard deadline & O(N+M) long-sequence alignment speed', async () => {
+  // 1. Strict NAT64 SSRF validation: ONLY 64:ff9b::/96 with public IPv4 is allowed; 64:ff9b:1::/48 MUST be rejected
+  assert.equal(isPublicRoutableIp('64:ff9b::0808:0808'), true, 'Well-known NAT64 /96 with 8.8.8.8 should be allowed');
+  assert.equal(isPublicRoutableIp('64:ff9b::7f00:0001'), false, 'Well-known NAT64 /96 with 127.0.0.1 must be blocked');
+  assert.equal(isPublicRoutableIp('64:ff9b:1::0808:0808'), false, 'RFC 8215 local-use 64:ff9b:1::/48 MUST be blocked');
+  assert.equal(isPublicRoutableIp('64:ff9b:1:7f00:0001::0808:0808'), false, 'NAT64 /48 embedding loopback in g[3..4] MUST be blocked');
+  assert.equal(isPublicRoutableIp('64:ff9b:0:1::0808:0808'), false, 'Non-/96 64:ff9b variant MUST be blocked');
+
+  // 2. Pure-JS 350ms WAV silence generator (zero lavfi / libmp3lame dependency)
+  const wav = buildSilenceWavBuffer(350, 24000);
+  const expectedSamples = Math.round(0.35 * 24000);
+  assert.equal(wav.length, 44 + expectedSamples * 2);
+  assert.equal(wav.subarray(0, 4).toString('ascii'), 'RIFF');
+  assert.equal(wav.subarray(8, 12).toString('ascii'), 'WAVE');
+  assert.equal(wav.subarray(12, 16).toString('ascii'), 'fmt ');
+  assert.equal(wav.readUInt16LE(20), 1, 'PCM format');
+  assert.equal(wav.readUInt16LE(22), 1, 'Mono');
+  assert.equal(wav.readUInt32LE(24), 24000, '24kHz sample rate');
+  assert.equal(wav.readUInt16LE(34), 16, '16-bit signed PCM');
+  assert.equal(wav.subarray(36, 40).toString('ascii'), 'data');
+  assert.equal(wav.readUInt32LE(40), expectedSamples * 2);
+  assert.equal(wav.subarray(44).every(b => b === 0), true, 'All PCM samples must be digital zero');
+
+  // 3. parseOptionalFiniteNumber strict coercion resistance
+  assert.equal(parseOptionalFiniteNumber(undefined), undefined);
+  assert.equal(parseOptionalFiniteNumber(null), undefined);
+  assert.equal(parseOptionalFiniteNumber(''), undefined);
+  assert.equal(Number.isNaN(parseOptionalFiniteNumber(true)), true);
+  assert.equal(Number.isNaN(parseOptionalFiniteNumber(false)), true);
+  assert.equal(Number.isNaN(parseOptionalFiniteNumber([])), true);
+  assert.equal(Number.isNaN(parseOptionalFiniteNumber({})), true);
+  assert.equal(Number.isNaN(parseOptionalFiniteNumber('   ')), true);
+  assert.equal(Number.isNaN(parseOptionalFiniteNumber('not-a-num')), true);
+  assert.equal(parseOptionalFiniteNumber(0), 0);
+  assert.equal(parseOptionalFiniteNumber('42.5'), 42.5);
+
+  // 4. Hard wall-clock deadline against slow-drip tarpit HTTP server + Windows-safe ws close cleanup
+  const tarpitDir = mkdtempSync(join(tmpdir(), 'anyread-tarpit-'));
+  const tarpitServer = http.createServer((_req, res) => {
+    res.writeHead(200, { 'content-type': 'audio/mp4' });
+    const iv = setInterval(() => {
+      if (res.destroyed) {
+        clearInterval(iv);
+        return;
+      }
+      res.write(Buffer.alloc(16, 0x41));
+    }, 35);
+    res.on('close', () => clearInterval(iv));
+  });
+  await new Promise(r => tarpitServer.listen(0, '127.0.0.1', r));
+  const tarpitPort = tarpitServer.address().port;
+  const tarpitDest = join(tarpitDir, 'partial_tarpit.bin');
+  try {
+    const tStart = performance.now();
+    await assert.rejects(
+      downloadMediaSafely({
+        mediaUrl: `http://127.0.0.1:${tarpitPort}/slow.m4a`,
+        destPath: tarpitDest,
+        timeoutMs: 220,
+        allowLoopback: true,
+      }),
+      err => err?.status === 504 && err?.code === 'media_timeout',
+    );
+    const elapsed = performance.now() - tStart;
+    assert.ok(elapsed < 1500, `Hard download deadline must terminate slow-drip tarpit promptly, took ${elapsed.toFixed(1)}ms`);
+    assert.equal(existsSync(tarpitDest), false, 'Partial tarpit file must be unlinked after stream close');
+  } finally {
+    tarpitServer.close();
+    rmSync(tarpitDir, { recursive: true, force: true });
+  }
+
+  // 5. Linear O(N + M) long-sequence alignment + secondary single-word anchors + extreme (n, m) ratio connectivity
+  // Build a 5,000-word article where bigrams NEVER repeat uniquely (common filler neighbors around unique 7+ char anchors)
+  // followed by a 1,200-word unanchored noisy span, ensuring both secondary single-word LIS and bounded bandedFuzzyDP run in linear time!
+  const sentences = [];
+  const asrWords = [];
+  let cursorSec = 0.2;
+  for (let s = 0; s < 250; s++) {
+    const uniqueMilestone = s < 180 ? `milestone${String(s + 1000)}` : 'commonword';
+    const sentWords = [
+      'now', 'we', 'see', uniqueMilestone, 'in', 'the', 'daily', 'system',
+      'and', 'we', 'keep', 'the', 'flow', 'calm', 'for', 'every', 'reader', 'today', 'here', 'again',
+    ];
+    sentences.push({ id: `p0_s${s}`, index: s, text: sentWords.join(' ') + '.' });
+    for (let wIdx = 0; wIdx < sentWords.length; wIdx++) {
+      // Perturb neighbors around uniqueMilestone in ASR so bigrams NEVER match around it, forcing secondary single-word anchor refinement!
+      let spoken = sentWords[wIdx];
+      if (wIdx === 2) spoken = 'witness';
+      if (wIdx === 4) spoken = 'inside';
+      asrWords.push({ word: spoken, startSec: cursorSec, endSec: cursorSec + 0.14 });
+      cursorSec += 0.16;
+    }
+  }
+
+  const alignStart = performance.now();
+  const alignedLong = alignTranscript({
+    paragraphs: [{ id: 'p0', index: 0, sentences }],
+    asrWords,
+    audioDurationSec: cursorSec + 1,
+  });
+  const alignElapsedMs = performance.now() - alignStart;
+  assert.ok(alignElapsedMs < 500, `Expected linear O(N+M) 5,000-word alignment < 500ms, took ${alignElapsedMs.toFixed(1)}ms`);
+  assert.ok(alignedLong.matchedRatio > 0.78, `Expected high matchedRatio > 0.78, got ${alignedLong.matchedRatio}`);
+  for (let i = 1; i < alignedLong.timestamps.length; i++) {
+    assert.ok(alignedLong.timestamps[i].start_ms >= alignedLong.timestamps[i - 1].end_ms, 'Timestamps must stay strictly monotonic');
+  }
+
+  // Extreme aspect ratio (1:700 ratio — 5 article tokens across 3,500 ASR tokens where step > 384)
+  // verifies minStepBand + prevRange clamping preserves row-to-row diagonal connectivity without negInf disconnection
+  const targetWords = ['deliberate', 'practice', 'compounds', 'remarkably', 'fast'];
+  const extremeAsr = [];
+  let tCursor = 0.1;
+  for (const w of targetWords) {
+    for (let k = 0; k < 699; k++) {
+      extremeAsr.push({ word: 'filler', startSec: tCursor, endSec: tCursor + 0.02 });
+      tCursor += 0.025;
+    }
+    extremeAsr.push({ word: w, startSec: tCursor, endSec: tCursor + 0.2 });
+    tCursor += 0.25;
+  }
+  const extremeAligned = alignTranscript({
+    paragraphs: [{
+      id: 'p0',
+      index: 0,
+      sentences: [{ id: 'p0_s0', index: 0, text: 'Deliberate practice compounds remarkably fast.' }],
+    }],
+    asrWords: extremeAsr,
+    audioDurationSec: tCursor + 1,
+  });
+  assert.equal(extremeAligned.matchedWords, 5, 'Extreme aspect ratio (5 vs 3,500 tokens) must preserve row-to-row diagonal connectivity');
+});
+
+test('round-1 audit regressions: OAuth 30d expired access + 180d active refresh console/CLI visibility & bidirectional revocation, /read/mcp RFC 9728 parity, 303 PRG key flash & token-cli --key=value', async () => {
+  const workDir = mkdtempSync(join(tmpdir(), 'anyread-r1-oauth-'));
+  const dbPath = join(workDir, 'r1_oauth.sqlite');
+  const audioDirPath = join(workDir, 'audio');
+  // Seed a stale crash directory inside audio/.work BEFORE boot to verify startup sweep
+  mkdirSync(join(audioDirPath, '.work', 'stale-crash-leftover'), { recursive: true, mode: 0o700 });
+  writeFileSync(join(audioDirPath, '.work', 'stale-crash-leftover', 'orphan.bin'), 'stale');
+
+  const port = 21900 + Math.floor(Math.random() * 250);
+  const origin = `http://127.0.0.1:${port}`;
+
+  const srv = await startServer({
+    READ_HOST: '127.0.0.1',
+    READ_PORT: String(port),
+    READ_DB: dbPath,
+    READ_AUDIO_DIR: audioDirPath,
+    READ_SEED_DEMO: '0',
+    READ_GROQ_API_KEY: 'env_injected_groq_dummy_val',
+  });
+
+  try {
+    // 0. Verify startup swept join(audioDir, '.work')
+    assert.deepEqual(readdirSync(join(audioDirPath, '.work')), [], 'Startup must sweep stale workdirs under audio/.work');
+
+    // 1. /read/mcp RFC 9728 discovery parity & Host-header poisoning defense when !trusted and READ_PUBLIC_ORIGIN unset
+    const poisonedStatus = await fetch(`${origin}/read/v1/auth/status`, {
+      headers: { host: 'evil.attacker.example' },
+    });
+    assert.equal(poisonedStatus.status, 200);
+    const poisonedStatusData = await poisonedStatus.json();
+    assert.equal(poisonedStatusData.remote_mcp_url, `${origin}/read/mcp`, 'Untrusted Host header must not poison /read/v1/auth/status');
+    assert.equal(poisonedStatusData.console_url, `${origin}/read/console`);
+
+    const readMcp401 = await fetch(`${origin}/read/mcp`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'ping' }),
+    });
+    assert.equal(readMcp401.status, 401);
+    const readWwwAuth = readMcp401.headers.get('www-authenticate') || '';
+    assert.match(readWwwAuth, /\/\.well-known\/oauth-protected-resource\/read\/mcp"/);
+
+    const readPrm = await (await fetch(`${origin}/.well-known/oauth-protected-resource/read/mcp`)).json();
+    assert.equal(readPrm.resource, `${origin}/read/mcp`, 'RFC 9728 resource at /read/mcp must match /read/mcp exactly');
+
+    // Malformed percent-encoding in Cookie header must NOT trigger 500 URIError
+    const malformedCookieRes = await fetch(`${origin}/read/console`, {
+      headers: { cookie: 'anyread_web_session=%E0%A4%A; malformed=%ZZ' },
+    });
+    assert.equal(malformedCookieRes.status, 200);
+
+    // GET /read redirects to /read/console
+    const readRootRedir = await fetch(`${origin}/read`, { redirect: 'manual' });
+    assert.equal(readRootRedir.status, 302);
+    assert.equal(readRootRedir.headers.get('location'), '/read/console');
+
+    // 2. Setup owner via /read/console/auth and verify sub-path form actions, 303 PRG key flash, & env vs db speech key clear
+    const setupHtml = await malformedCookieRes.text();
+    assert.match(setupHtml, /action="\/read\/console\/auth"/);
+    const setupCsrf = /name="csrf_token"\s+value="([^"]+)"/.exec(setupHtml)?.[1];
+    const setupPost = await fetch(`${origin}/read/console/auth`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/x-www-form-urlencoded' },
+      body: new URLSearchParams({
+        csrf_token: setupCsrf,
+        auth_action: 'setup',
+        username: 'subowner',
+        password: 'SubPathStrongPassword!1',
+        password_confirm: 'SubPathStrongPassword!1',
+      }).toString(),
+      redirect: 'manual',
+    });
+    assert.equal(setupPost.status, 302);
+    assert.equal(setupPost.headers.get('location'), '/read/console');
+    const webCookie = (setupPost.headers.get('set-cookie') || '').split(';')[0];
+
+    const consoleHtml1 = await (await fetch(`${origin}/read/console`, { headers: { cookie: webCookie } })).text();
+    assert.match(consoleHtml1, new RegExp(`${origin}/read/mcp`));
+    assert.match(consoleHtml1, /function fallbackCopy\(/, 'Console must include LAN HTTP clipboard fallback');
+    assert.match(consoleHtml1, /Groq 对齐：已配置（环境变量）/);
+    assert.match(consoleHtml1, /action="\/read\/console\/create-key"/);
+    const sessionCsrf = /name="csrf_token"\s+value="([^"]+)"/.exec(consoleHtml1)?.[1];
+
+    // Save DB keys for Groq & Deepgram, verify "数据库 · 覆盖环境变量" & per-provider clear_deepgram
+    const saveSpeech = await fetch(`${origin}/read/console/speech-config`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/x-www-form-urlencoded', cookie: webCookie },
+      body: new URLSearchParams({
+        csrf_token: sessionCsrf,
+        speech_action: 'save',
+        groq_api_key: 'db_override_groq_val',
+        deepgram_api_key: 'db_only_dg_val',
+        default_voice_id: 'aura-2-thalia-en',
+        alignment_priority: 'groq_first',
+      }).toString(),
+      redirect: 'manual',
+    });
+    assert.equal(saveSpeech.status, 302);
+    assert.match(saveSpeech.headers.get('location') || '', /^\/read\/console\?msg=/);
+
+    const afterSaveHtml = await (await fetch(`${origin}/read/console`, { headers: { cookie: webCookie } })).text();
+    assert.match(afterSaveHtml, /Groq 对齐：已配置（数据库 · 覆盖环境变量）/);
+    assert.match(afterSaveHtml, /Deepgram TTS\/ASR：已配置（数据库加密）/);
+    assert.match(afterSaveHtml, /value="clear_groq"/);
+    assert.match(afterSaveHtml, /value="clear_deepgram"/);
+
+    const clearDgOnly = await fetch(`${origin}/read/console/speech-config`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/x-www-form-urlencoded', cookie: webCookie },
+      body: new URLSearchParams({
+        csrf_token: sessionCsrf,
+        speech_action: 'clear_deepgram',
+      }).toString(),
+      redirect: 'manual',
+    });
+    assert.equal(clearDgOnly.status, 302);
+    const afterClearDgHtml = await (await fetch(`${origin}/read/console`, { headers: { cookie: webCookie } })).text();
+    assert.match(afterClearDgHtml, /Groq 对齐：已配置（数据库 · 覆盖环境变量）/);
+    assert.match(afterClearDgHtml, /Deepgram TTS\/ASR：未配置/);
+
+    // 3. POST /read/console/create-key MUST return 303 See Other PRG without leaking secret in URL, displaying once on GET
+    const createKeyPost = await fetch(`${origin}/read/console/create-key`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/x-www-form-urlencoded', cookie: webCookie },
+      body: new URLSearchParams({
+        csrf_token: sessionCsrf,
+        label: 'PRG Test Key',
+        submitted_by: 'prg-bot',
+      }).toString(),
+      redirect: 'manual',
+    });
+    assert.equal(createKeyPost.status, 303, 'create-key must use 303 See Other Post/Redirect/Get');
+    assert.equal(createKeyPost.headers.get('location'), '/read/console');
+
+    const flashGet1 = await (await fetch(`${origin}/read/console`, { headers: { cookie: webCookie } })).text();
+    const mintedKey = /<code id="new-key">(ark_[A-Za-z0-9_-]+)<\/code>/.exec(flashGet1)?.[1];
+    assert.ok(mintedKey, 'First GET after 303 PRG must render newly created static key');
+    const flashGet2 = await (await fetch(`${origin}/read/console`, { headers: { cookie: webCookie } })).text();
+    assert.equal(flashGet2.includes(mintedKey), false, 'Reloading /read/console must not re-display one-time static key');
+
+    // 4. Issue TWO OAuth 2.1 grants via /read/oauth/*, expire their 30-day access_tokens while keeping 180-day refresh_tokens active!
+    const issueOAuthGrant = async clientName => {
+      const dcr = await (await fetch(`${origin}/read/oauth/register`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({
+          client_name: clientName,
+          redirect_uris: ['http://127.0.0.1:52100/cb'],
+          token_endpoint_auth_method: 'none',
+        }),
+      })).json();
+      const verifier = randomBytes(32).toString('base64url');
+      const challenge = createHash('sha256').update(verifier).digest('base64url');
+      const consentGet = await fetch(`${origin}/read/oauth/authorize?` + new URLSearchParams({
+        response_type: 'code',
+        client_id: dcr.client_id,
+        redirect_uri: 'http://127.0.0.1:52100/cb',
+        code_challenge: challenge,
+        code_challenge_method: 'S256',
+        scope: 'read ingest',
+        resource: `${origin}/read/mcp`,
+        state: 'st_sub',
+      }).toString(), { headers: { cookie: webCookie } });
+      const cHtml = await consentGet.text();
+      assert.match(cHtml, /action="\/read\/oauth\/authorize"/);
+      const cCsrf = /name="csrf_token"\s+value="([^"]+)"/.exec(cHtml)?.[1];
+      const cSig = /name="auth_req_sig"\s+value="([^"]+)"/.exec(cHtml)?.[1];
+      const appForm = new URLSearchParams({
+        csrf_token: cCsrf,
+        decision: 'approve',
+        client_id: dcr.client_id,
+        redirect_uri: 'http://127.0.0.1:52100/cb',
+        response_type: 'code',
+        state: 'st_sub',
+        code_challenge: challenge,
+        code_challenge_method: 'S256',
+        requested_scope: 'read ingest',
+        resource: `${origin}/read/mcp`,
+        auth_req_sig: cSig,
+      });
+      appForm.append('approved_scope', 'read');
+      appForm.append('approved_scope', 'ingest');
+      const appRes = await fetch(`${origin}/read/oauth/authorize`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/x-www-form-urlencoded', cookie: webCookie },
+        body: appForm.toString(),
+        redirect: 'manual',
+      });
+      const code = new URL(appRes.headers.get('location') || '').searchParams.get('code');
+      const tok = await (await fetch(`${origin}/read/oauth/token`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/x-www-form-urlencoded' },
+        body: new URLSearchParams({
+          grant_type: 'authorization_code',
+          client_id: dcr.client_id,
+          redirect_uri: 'http://127.0.0.1:52100/cb',
+          code,
+          code_verifier: verifier,
+          resource: `${origin}/read/mcp`,
+        }).toString(),
+      })).json();
+      return { clientId: dcr.client_id, ...tok };
+    };
+
+    const grantA = await issueOAuthGrant('GhostGuard Agent A');
+    const grantB = await issueOAuthGrant('GhostGuard Agent B');
+
+    // Backdate BOTH grants' access_tokens.expires_at by 45 days (expired >30d ago!), while refresh_tokens remain active (+135d)
+    const past45d = Date.now() - 45 * 86_400_000;
+    let grantAAccessId;
+    let grantBRefreshId;
+    {
+      const directDb = new DatabaseSync(dbPath);
+      directDb.prepare("UPDATE access_tokens SET expires_at = ? WHERE kind = 'oauth_agent'").run(past45d);
+      const rowsAt = directDb.prepare("SELECT id, label FROM access_tokens WHERE kind = 'oauth_agent'").all();
+      grantAAccessId = rowsAt.find(r => r.label === 'GhostGuard Agent A')?.id;
+      const rowRtB = directDb.prepare("SELECT id FROM oauth_refresh_tokens WHERE label = 'GhostGuard Agent B'").get();
+      grantBRefreshId = rowRtB?.id;
+      directDb.close();
+    }
+    assert.ok(grantAAccessId && grantBRefreshId);
+
+    // Expired access_token is rejected on /read/mcp (401), YET both grants MUST remain visible in /read/console & token-cli list!
+    const expiredMcpAttempt = await fetch(`${origin}/read/mcp`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', authorization: `Bearer ${grantA.access_token}` },
+      body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'ping' }),
+    });
+    assert.equal(expiredMcpAttempt.status, 401);
+
+    const ghostConsoleHtml = await (await fetch(`${origin}/read/console`, { headers: { cookie: webCookie } })).text();
+    assert.match(ghostConsoleHtml, /GhostGuard Agent A/, 'OAuth agent with expired access + active refresh must remain visible in /console');
+    assert.match(ghostConsoleHtml, /GhostGuard Agent B/);
+    assert.match(ghostConsoleHtml, /待刷新/);
+
+    // Verify token-cli.mjs --key=value parseArgs + list --active-only
+    const cliCreateEq = spawnSync(process.execPath, [
+      join(__dirname, 'token-cli.mjs'),
+      'create',
+      '--label=eq-syntax-agent',
+      '--scopes=read,ingest',
+      '--submitted-by=codex',
+      '--json=1',
+      `--db=${dbPath}`,
+    ], { encoding: 'utf8' });
+    assert.equal(cliCreateEq.status, 0, cliCreateEq.stderr);
+    const createdEqObj = JSON.parse(cliCreateEq.stdout.trim());
+    assert.equal(createdEqObj.label, 'eq-syntax-agent');
+    assert.equal(createdEqObj.default_submitted_by, 'codex');
+
+    const cliListActive = JSON.parse(spawnSync(process.execPath, [
+      join(__dirname, 'token-cli.mjs'),
+      'list',
+      '--active-only',
+      `--db=${dbPath}`,
+    ], { encoding: 'utf8' }).stdout.trim());
+    const listedA = cliListActive.find(r => r.label === 'GhostGuard Agent A');
+    const listedB = cliListActive.find(r => r.label === 'GhostGuard Agent B');
+    assert.ok(listedA && listedA.active === true && listedA.status === 'active_refresh_only');
+    assert.ok(listedB && listedB.active === true && listedB.refresh_token_id === grantBRefreshId);
+
+    // Revoke Grant A from /read/console/revoke (by access_tokens.id) -> cascades to refresh_token!
+    const consoleRevA = await fetch(`${origin}/read/console/revoke`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/x-www-form-urlencoded', cookie: webCookie },
+      body: new URLSearchParams({
+        csrf_token: sessionCsrf,
+        token_id: grantAAccessId,
+      }).toString(),
+      redirect: 'manual',
+    });
+    assert.equal(consoleRevA.status, 302);
+
+    const refreshAAfterRevoke = await fetch(`${origin}/read/oauth/token`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/x-www-form-urlencoded' },
+      body: new URLSearchParams({
+        grant_type: 'refresh_token',
+        client_id: grantA.clientId,
+        refresh_token: grantA.refresh_token,
+      }).toString(),
+    });
+    assert.equal(refreshAAfterRevoke.status, 400, 'Console revoke on expired access_token must revoke paired 180d refresh_token');
+
+    // Revoke Grant B via token-cli.mjs revoke --id=<oauth_refresh_tokens.id> -> cascades to paired access_token!
+    const cliRevB = JSON.parse(spawnSync(process.execPath, [
+      join(__dirname, 'token-cli.mjs'),
+      'revoke',
+      `--id=${grantBRefreshId}`,
+      `--db=${dbPath}`,
+    ], { encoding: 'utf8' }).stdout.trim());
+    assert.equal(cliRevB.ok, true);
+    assert.equal(cliRevB.refresh_tokens_revoked, 1);
+    assert.equal(cliRevB.access_tokens_revoked, 1, 'Revoking by refresh_token.id must cascade to paired access_token');
+
+    const afterBothRevokedHtml = await (await fetch(`${origin}/read/console`, { headers: { cookie: webCookie } })).text();
+    assert.equal(afterBothRevokedHtml.includes('GhostGuard Agent A'), false);
+    assert.equal(afterBothRevokedHtml.includes('GhostGuard Agent B'), false);
+  } finally {
+    srv.kill('SIGTERM');
+    await new Promise(r => setTimeout(r, 150));
+    rmSync(workDir, { recursive: true, force: true });
+  }
+});
+
+test('round-1 audit regressions: null/empty FSRS & timestamp safety, vocab reset & empty ai_note, foreign audio_url rejection, If-None-Match/If-Range/multi-range, >4MiB POST /mcp & job abort on DELETE', async () => {
+  const workDir = mkdtempSync(join(tmpdir(), 'anyread-r1-data-audio-'));
+  const dbPath = join(workDir, 'r1_data.sqlite');
+  const audioDirPath = join(workDir, 'audio');
+  const bins = detectMediaBinaries();
+
+  // Build > 4.2 MiB valid audio payload so base64 JSON exceeds 4 MiB MAX_BODY_BYTES (~5.7 MiB JSON)
+  const largeAudioBuf = makeFakeMP3(4_400_000);
+  if (bins.ffmpeg) {
+    const sampleMp3 = join(workDir, 'valid_head.mp3');
+    const gen = spawnSync('ffmpeg', [
+      '-hide_banner', '-loglevel', 'error', '-y',
+      '-f', 'lavfi', '-i', 'sine=frequency=440:duration=0.5',
+      '-c:a', 'libmp3lame', '-b:a', '64k',
+      sampleMp3,
+    ]);
+    if (gen.status === 0) {
+      const realMp3 = readFileSync(sampleMp3);
+      // Tile valid MP3 frames to > 4.3 MiB so ffmpeg demuxes cleanly
+      let offset = 0;
+      while (offset < largeAudioBuf.length) {
+        const chunk = realMp3.subarray(0, Math.min(realMp3.length, largeAudioBuf.length - offset));
+        chunk.copy(largeAudioBuf, offset);
+        offset += chunk.length;
+      }
+    }
+  }
+
+  let delayGroqMs = 0;
+  const mockGroq = http.createServer((reqIn, resOut) => {
+    reqIn.resume();
+    reqIn.on('end', () => {
+      setTimeout(() => {
+        if (resOut.destroyed) return;
+        resOut.writeHead(200, { 'content-type': 'application/json' });
+        resOut.end(JSON.stringify({
+          text: 'Steady reading builds deep intuition.',
+          duration: 2.0,
+          words: [
+            { word: 'Steady', start: 0.1, end: 0.4 },
+            { word: 'reading', start: 0.42, end: 0.8 },
+            { word: 'builds', start: 0.82, end: 1.1 },
+            { word: 'deep', start: 1.12, end: 1.4 },
+            { word: 'intuition.', start: 1.42, end: 1.9 },
+          ],
+        }));
+      }, delayGroqMs);
+    });
+  });
+  await new Promise(r => mockGroq.listen(0, '127.0.0.1', r));
+  const groqUrl = `http://127.0.0.1:${mockGroq.address().port}/transcriptions`;
+
+  const port = 22200 + Math.floor(Math.random() * 250);
+  const origin = `http://127.0.0.1:${port}`;
+  const v1 = `${origin}/v1`;
+  const ingestToken = 'ar_r1_ingest_token_1234567890abcdef';
+  const readOnlyToken = 'ar_r1_readonly_token_1234567890abcd';
+
+  const srv = await startServer({
+    READ_HOST: '127.0.0.1',
+    READ_PORT: String(port),
+    READ_DB: dbPath,
+    READ_AUDIO_DIR: audioDirPath,
+    READ_SEED_DEMO: '0',
+    READ_MAX_AUDIO_JOBS: '1',
+    READ_TRUST_PROXY: '1',
+    READ_TRUSTED_PROXIES: '127.0.0.0/8,10.0.0.0/8,172.16.0.0/12',
+    READ_GLOBAL_AUTH_FAIL_LIMIT: '18',
+    READ_BOOTSTRAP_TOKENS: [
+      `ingest-agent|read,ingest|claude|${ingestToken}`,
+      `ro-agent|read|viewer|${readOnlyToken}`,
+    ].join(';'),
+    READ_GROQ_API_KEY: 'dummy_groq_for_r1_audio_tests',
+    READ_GROQ_ENDPOINT: groqUrl,
+  });
+
+  try {
+    // 1. Article ingest timestamp null/""/boolean/inverted safety & foreign relative audio_url rejection
+    const nullTsArt = await req(v1, '/articles', {
+      method: 'POST',
+      token: ingestToken,
+      body: {
+        external_id: 'web:r1-ts-null',
+        title: 'Null Timestamps Stay Undefined',
+        source_platform: 'web',
+        source_author: 'Tester',
+        published_at: '2026-12-01',
+        duration_sec: '',
+        paragraphs: [{
+          sentences: [{ text: 'Steady reading builds deep intuition.', start_ms: null, end_ms: '' }],
+        }],
+      },
+    });
+    assert.equal(nullTsArt.status, 201);
+    const art1Id = nullTsArt.data.article.id;
+    const art1Detail = await req(v1, `/articles/${art1Id}`, { token: ingestToken });
+    assert.equal(art1Detail.data.article.paragraphs[0].sentences[0].start_ms, undefined, 'null start_ms must not coerce to 0');
+    assert.equal(art1Detail.data.article.paragraphs[0].sentences[0].end_ms, undefined, 'empty end_ms must not coerce to 0');
+
+    const invertedArt = await req(v1, '/articles', {
+      method: 'POST',
+      token: ingestToken,
+      body: {
+        title: 'Inverted Timestamps',
+        source_platform: 'web',
+        source_author: 'Tester',
+        published_at: '2026-12-01',
+        paragraphs: [{ sentences: [{ text: 'Bad bounds.', start_ms: 4000, end_ms: 1500 }] }],
+      },
+    });
+    assert.equal(invertedArt.status, 400, 'end_ms < start_ms on ingest must return 400');
+
+    const boolTsArt = await req(v1, '/articles', {
+      method: 'POST',
+      token: ingestToken,
+      body: {
+        title: 'Boolean Timestamp',
+        source_platform: 'web',
+        source_author: 'Tester',
+        published_at: '2026-12-01',
+        paragraphs: [{ sentences: [{ text: 'Bool start.', start_ms: false }] }],
+      },
+    });
+    assert.equal(boolTsArt.status, 400, 'boolean start_ms must return 400');
+
+    // Foreign relative /v1/articles/<other_id>/audio rejected on create AND on update!
+    const foreignCreate = await req(v1, '/articles', {
+      method: 'POST',
+      token: ingestToken,
+      body: {
+        title: 'Steal Audio On Create',
+        source_platform: 'web',
+        source_author: 'Tester',
+        published_at: '2026-12-01',
+        audio_url: `/v1/articles/${art1Id}/audio`,
+        raw_text: 'Attempting to reference another article audio track.',
+      },
+    });
+    assert.equal(foreignCreate.status, 400);
+
+    const art2Res = await req(v1, '/articles', {
+      method: 'POST',
+      token: ingestToken,
+      body: {
+        external_id: 'web:r1-art-2',
+        title: 'Second Article',
+        source_platform: 'web',
+        source_author: 'Tester',
+        published_at: '2026-12-01',
+        raw_text: 'Second distinct article.',
+      },
+    });
+    assert.equal(art2Res.status, 201);
+    const foreignUpsert = await req(v1, '/articles', {
+      method: 'POST',
+      token: ingestToken,
+      body: {
+        external_id: 'web:r1-art-2',
+        title: 'Second Article Hijack Audio',
+        source_platform: 'web',
+        source_author: 'Tester',
+        published_at: '2026-12-01',
+        audio_url: `/v1/articles/${art1Id}/audio`,
+        raw_text: 'Second distinct article.',
+      },
+    });
+    assert.equal(foreignUpsert.status, 400, 'Foreign relative audio_url must be rejected on upsert');
+
+    // 2. Vocab FSRS null/""/boolean safety, stale last_reviewed_at=null guard, empty ai_note clearing & intentional reset to 'new'
+    const tBase = Date.now();
+    const vocCreated = await req(v1, '/vocab', {
+      method: 'POST',
+      token: ingestToken,
+      body: {
+        term: 'serendipity',
+        meaning: '意外发现珍宝的运气',
+        ai_note: 'Initial AI explanation',
+        fsrs_state: 'review',
+        stability: 32.5,
+        difficulty: 4.1,
+        reps: 6,
+        lapses: 0,
+        scheduled_days: 32,
+        due_at: tBase + 32 * 86_400_000,
+        last_reviewed_at: tBase,
+        updated_at: tBase,
+      },
+    });
+    assert.equal(vocCreated.status, 201);
+    const vocId = vocCreated.data.item.id;
+    assert.equal(vocCreated.data.item.status, 'mastered');
+
+    // Reject boolean numeric field
+    const vocBoolErr = await req(v1, `/vocab/${vocId}`, {
+      method: 'PATCH',
+      token: ingestToken,
+      body: { stability: true },
+    });
+    assert.equal(vocBoolErr.status, 400);
+
+    // Passing null / "" FSRS fields or stale last_reviewed_at: null MUST NOT clobber mastered FSRS state or status!
+    const vocNullPatch = await req(v1, `/vocab/${vocId}`, {
+      method: 'PATCH',
+      token: ingestToken,
+      body: {
+        status: 'learning',
+        fsrs_state: 'learning',
+        stability: null,
+        reps: '',
+        due_at: null,
+        last_reviewed_at: null,
+      },
+    });
+    assert.equal(vocNullPatch.status, 200);
+    assert.equal(vocNullPatch.data.item.status, 'mastered', 'Stale FSRS patch with null last_reviewed_at must not downgrade status');
+    assert.equal(vocNullPatch.data.item.fsrs_state, 'review');
+    assert.equal(vocNullPatch.data.item.stability, 32.5);
+    assert.equal(vocNullPatch.data.item.reps, 6);
+
+    // Stale ai_note: "" (updated_at < existing.updated_at) MUST NOT clear ai_note, while fresh updated_at clears ai_note to ""!
+    const curUpdated = vocNullPatch.data.item.updated_at;
+    const staleClearNote = await req(v1, `/vocab/${vocId}`, {
+      method: 'PATCH',
+      token: ingestToken,
+      body: { ai_note: '', updated_at: curUpdated - 5000 },
+    });
+    assert.equal(staleClearNote.data.item.ai_note, 'Initial AI explanation');
+
+    const freshClearNote = await req(v1, `/vocab/${vocId}`, {
+      method: 'PATCH',
+      token: ingestToken,
+      body: { ai_note: '', updated_at: curUpdated + 1000 },
+    });
+    assert.equal(freshClearNote.data.item.ai_note, '', 'Explicit ai_note="" with fresh updated_at must clear ai_note');
+
+    // Intentional reset to status === 'new' (fsrs_state: 'new', reps: 0) blocked when stale, allowed when updated_at >= existing.updated_at!
+    const staleReset = await req(v1, `/vocab/${vocId}`, {
+      method: 'PATCH',
+      token: ingestToken,
+      body: { status: 'new', fsrs_state: 'new', reps: 0, updated_at: curUpdated - 1000 },
+    });
+    assert.equal(staleReset.data.item.status, 'mastered');
+    assert.equal(staleReset.data.item.reps, 6);
+
+    const freshReset = await req(v1, `/vocab/${vocId}`, {
+      method: 'PATCH',
+      token: ingestToken,
+      body: {
+        status: 'new',
+        fsrs_state: 'new',
+        reps: 0,
+        updated_at: freshClearNote.data.item.updated_at + 2000,
+      },
+    });
+    assert.equal(freshReset.status, 200);
+    assert.equal(freshReset.data.item.status, 'new');
+    assert.equal(freshReset.data.item.fsrs_state, 'new');
+    assert.equal(freshReset.data.item.reps, 0);
+    assert.equal(freshReset.data.item.stability, 0);
+    assert.equal(freshReset.data.item.last_reviewed_at, null);
+
+    // 3. Audio ETag audio_revision, If-None-Match before Range, strict strong If-Range, multi-range & unsupported range units
+    const m4aBuf1 = makeFakeM4A(1024);
+    const putAud1 = await fetch(`${v1}/articles/${art1Id}/audio`, {
+      method: 'PUT',
+      headers: { authorization: `Bearer ${ingestToken}`, 'content-type': 'audio/mp4', 'x-audio-source': 'original' },
+      body: m4aBuf1,
+    });
+    assert.equal(putAud1.status, 200);
+    const etag1 = (await fetch(`${v1}/articles/${art1Id}/audio`, {
+      method: 'HEAD',
+      headers: { authorization: `Bearer ${ingestToken}` },
+    })).headers.get('etag');
+    assert.match(etag1 || '', /^"r[0-9a-f]+-/, 'Audio ETag must embed audio_revision');
+
+    // If-None-Match checked BEFORE Range -> 304 Not Modified
+    const inmWithRange = await fetch(`${v1}/articles/${art1Id}/audio`, {
+      headers: {
+        authorization: `Bearer ${ingestToken}`,
+        'if-none-match': etag1,
+        range: 'bytes=0-63',
+      },
+    });
+    assert.equal(inmWithRange.status, 304, 'If-None-Match match must return 304 even when Range header is present');
+
+    // Exact strong If-Range -> 206 Partial Content
+    const strongIfRange = await fetch(`${v1}/articles/${art1Id}/audio`, {
+      headers: {
+        authorization: `Bearer ${ingestToken}`,
+        'if-range': etag1,
+        range: 'bytes=0-63',
+      },
+    });
+    assert.equal(strongIfRange.status, 206);
+    assert.equal((await strongIfRange.arrayBuffer()).byteLength, 64);
+
+    // Weak If-Range (W/...) or stale ETag or HTTP-date -> 200 OK full representation
+    for (const nonMatchingIfRange of [`W/${etag1}`, '"r999-deadbeef"', 'Wed, 21 Oct 2026 07:28:00 GMT']) {
+      const fallback200 = await fetch(`${v1}/articles/${art1Id}/audio`, {
+        headers: {
+          authorization: `Bearer ${ingestToken}`,
+          'if-range': nonMatchingIfRange,
+          range: 'bytes=0-63',
+        },
+      });
+      assert.equal(fallback200.status, 200, `If-Range ${nonMatchingIfRange} must fall back to 200 full body`);
+      assert.equal((await fallback200.arrayBuffer()).byteLength, 1024);
+    }
+
+    // Multi-range and unsupported range units fall back to 200 OK
+    for (const fallbackRange of ['bytes=0-15, 32-47', 'items=0-5']) {
+      const r200 = await fetch(`${v1}/articles/${art1Id}/audio`, {
+        headers: { authorization: `Bearer ${ingestToken}`, range: fallbackRange },
+      });
+      assert.equal(r200.status, 200, `Range "${fallbackRange}" must fall back to 200 OK`);
+      assert.equal((await r200.arrayBuffer()).byteLength, 1024);
+    }
+
+    // 4. POST /mcp > 4 MiB media_base64 (up to 36 MiB for ingest media tools; blocked for read-only & non-media tools)
+    const largeB64 = largeAudioBuf.toString('base64');
+    assert.ok(largeB64.length > 5_500_000, 'Base64 payload must exceed 4 MiB MAX_BODY_BYTES');
+
+    const roOversizedMcp = await fetch(`${origin}/mcp`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', authorization: `Bearer ${readOnlyToken}` },
+      body: JSON.stringify({
+        jsonrpc: '2.0',
+        id: 1,
+        method: 'tools/call',
+        params: { name: 'anyread_transcribe_media', arguments: { media_base64: largeB64 } },
+      }),
+    });
+    assert.equal(roOversizedMcp.status, 413, 'Read-only token must not bypass 4 MiB limit on POST /mcp');
+
+    const nonMediaOversizedMcp = await fetch(`${origin}/mcp`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', authorization: `Bearer ${ingestToken}` },
+      body: JSON.stringify({
+        jsonrpc: '2.0',
+        id: 2,
+        method: 'tools/call',
+        params: { name: 'anyread_list_articles', arguments: { q: largeB64 } },
+      }),
+    });
+    assert.equal(nonMediaOversizedMcp.status, 413, 'Non-media MCP calls must not exceed 4 MiB');
+
+    const okLargeMcp = await fetch(`${origin}/mcp`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', authorization: `Bearer ${ingestToken}` },
+      body: JSON.stringify({
+        jsonrpc: '2.0',
+        id: 3,
+        method: 'tools/call',
+        params: { name: 'anyread_transcribe_media', arguments: { media_base64: largeB64 } },
+      }),
+    });
+    assert.equal(okLargeMcp.status, 200);
+    const okLargeMcpJson = await okLargeMcp.json();
+    assert.ok(!okLargeMcpJson.result.isError, okLargeMcpJson.result?.content?.[0]?.text);
+    const stagedId = JSON.parse(okLargeMcpJson.result.content[0].text).staged_audio_id;
+    assert.match(stagedId, /^stg_[a-f0-9]{24}$/);
+    assert.equal(existsSync(join(audioDirPath, '.staged', `${stagedId}.json`)), true, 'Staged audio must reside in join(audioDir, ".staged")');
+
+    // Attach staged_audio_id and verify consistent already_exists summary + audio_bytes
+    const attachStagedRes = await req(v1, `/articles/${art1Id}/audio/extract`, {
+      method: 'POST',
+      token: ingestToken,
+      body: { staged_audio_id: stagedId, force: true },
+    });
+    assert.equal(attachStagedRes.status, 200);
+    assert.equal(existsSync(join(audioDirPath, '.staged', `${stagedId}.json`)), false, 'Staged audio cleaned up after DB commit');
+
+    const alreadyExistsRes = await req(v1, `/articles/${art1Id}/audio/extract`, {
+      method: 'POST',
+      token: ingestToken,
+      body: { media_url: 'https://cdn.example.com/unused.mp3', force: false },
+    });
+    assert.equal(alreadyExistsRes.status, 200);
+    assert.equal(alreadyExistsRes.data.action, 'already_exists');
+    assert.equal(typeof alreadyExistsRes.data.audio_bytes, 'number');
+    assert.ok(alreadyExistsRes.data.audio_bytes > 0);
+    assert.equal(alreadyExistsRes.data.article.paragraphs, undefined, 'already_exists summary must omit full paragraphs blob');
+
+    // 5. Heavy audio capacity pre-gate (429), PUT /audio 409 conflict during active job, & AbortController on DELETE /articles/:id
+    delayGroqMs = 900;
+    const tinyAudioB64 = (bins.ffmpeg ? largeAudioBuf.subarray(0, 16384) : makeFakeMP3(2048)).toString('base64');
+    const bgExtract = await req(v1, `/articles/${art2Res.data.article.id}/audio/extract`, {
+      method: 'POST',
+      token: ingestToken,
+      body: { media_base64: tinyAudioB64, force: true, wait_sec: 0.05 },
+    });
+    assert.equal(bgExtract.status, 202);
+
+    // READ_MAX_AUDIO_JOBS=1 -> concurrent /media/transcribe pre-gate immediately rejects with 429 BEFORE reading large body!
+    const preGated429 = await fetch(`${v1}/media/transcribe`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', authorization: `Bearer ${ingestToken}` },
+      body: JSON.stringify({ media_base64: largeB64 }),
+    });
+    assert.equal(preGated429.status, 429, 'Capacity pre-gate must reject concurrent heavy job with 429');
+
+    // Concurrent PUT /articles/:id/audio on same article while job is active -> 409 Conflict
+    const conflictPut = await fetch(`${v1}/articles/${art2Res.data.article.id}/audio`, {
+      method: 'PUT',
+      headers: { authorization: `Bearer ${ingestToken}`, 'content-type': 'audio/mp4', 'x-audio-source': 'original' },
+      body: m4aBuf1,
+    });
+    assert.equal(conflictPut.status, 409, 'PUT /audio during active audio job must return 409');
+
+    // DELETE /articles/:id aborts active job immediately and leaves zero orphan audio file after job settles
+    const delDuringJob = await req(v1, `/articles/${art2Res.data.article.id}`, {
+      method: 'DELETE',
+      token: ingestToken,
+    });
+    assert.equal(delDuringJob.status, 200);
+    delayGroqMs = 0;
+    await new Promise(r => setTimeout(r, 250));
+    assert.equal(existsSync(join(audioDirPath, `${art2Res.data.article.id}.m4a`)), false);
+    assert.equal(existsSync(join(audioDirPath, `${art2Res.data.article.id}.mp3`)), false);
+
+    // 6. All-trusted X-Forwarded-For fallback uses hops[0] (originating LAN client) + global failed-auth circuit breaker
+    // Send 18 failed auths distributed across 18 distinct IPs -> trips READ_GLOBAL_AUTH_FAIL_LIMIT=18 circuit breaker!
+    for (let i = 1; i <= 18; i++) {
+      const r = await req(v1, '/articles', {
+        token: `ar_invalid_token_probe_000000000${i}`,
+        headers: { 'x-forwarded-for': `10.20.30.${i}, 172.18.0.2` },
+      });
+      assert.ok(r.status === 401 || r.status === 429);
+    }
+    // Brand-new IP attempting password login while global circuit breaker is open gets 429,
+    // while legitimate owner's valid Bearer token STILL works!
+    const globalTrippedLogin = await req(v1, '/auth/login', {
+      method: 'POST',
+      headers: { 'x-forwarded-for': '198.51.100.222, 172.18.0.2' },
+      body: { username: 'nobody', password: 'SomePassword!123' },
+    });
+    assert.equal(globalTrippedLogin.status, 429, 'Global failed-auth circuit breaker must throttle distributed login flood');
+
+    const validBearerDuringFlood = await req(v1, '/whoami', {
+      token: ingestToken,
+      headers: { 'x-forwarded-for': '10.99.0.5, 172.18.0.2' },
+    });
+    assert.equal(validBearerDuringFlood.status, 200, 'Legitimate valid Bearer token must keep working during login flood');
+  } finally {
+    srv.kill('SIGTERM');
+    mockGroq.close();
+    await new Promise(r => setTimeout(r, 150));
+    rmSync(workDir, { recursive: true, force: true });
+  }
+});
+
+test('round-2 audit regressions: float/string SQLite limit, PATCH /timestamps null indices, /read/mcp RFC 8414 discovery, JSON-RPC id:null & >32 batch, Remote MCP file_path error, refresh downscoping & /auth/logout cascade, arm-setup/reset guards, atomic audio tx & keep-alive socket drain/close', async () => {
+  // 0. Unit check: parseGroqVerboseJSON & parseDeepgramListenJSON must skip null/undefined/""/boolean word start/end (never coerce to 0)
+  const groqParsed = parseGroqVerboseJSON({
+    text: 'Zero start works while null is skipped.',
+    duration: 2.5,
+    words: [
+      { word: 'Zero', start: 0, end: 0.35 },
+      { word: 'unalignedNull', start: null, end: null },
+      { word: 'unalignedEmpty', start: '', end: 1.0 },
+      { word: 'unalignedBool', start: false, end: true },
+      { word: 'works', start: 0.4, end: 0.85 },
+    ],
+  });
+  assert.deepEqual(
+    groqParsed.words.map(w => w.word),
+    ['Zero', 'works'],
+    'Groq parser must skip null/empty/boolean word timings while keeping real 0s start',
+  );
+
+  const dgParsed = parseDeepgramListenJSON({
+    metadata: { duration: 2.5 },
+    results: {
+      channels: [{
+        alternatives: [{
+          transcript: 'Zero works',
+          words: [
+            { word: 'zero', punctuated_word: 'Zero', start: 0, end: 0.3 },
+            { word: 'ghost', punctuated_word: 'ghost', start: null, end: undefined },
+            { word: 'works', punctuated_word: 'works', start: 0.35, end: 0.9 },
+          ],
+        }],
+      }],
+    },
+  });
+  assert.deepEqual(dgParsed.words.map(w => w.word), ['Zero', 'works']);
+
+  const workDir = mkdtempSync(join(tmpdir(), 'anyread-r2-audit-'));
+  const dbPath = join(workDir, 'r2.sqlite');
+  const audioDirPath = join(workDir, 'audio');
+  const port = 22850 + Math.floor(Math.random() * 250);
+  const origin = `http://127.0.0.1:${port}`;
+  const v1 = `${origin}/v1`;
+  const readV1 = `${origin}/read/v1`;
+  const staticToken = 'ar_r2_static_ingest_token_1234567890abcdef';
+
+  // 1. CLI state guards BEFORE first-boot owner initialization: arm-reset MUST fail, arm-setup MUST succeed
+  const prematureReset = spawnSync(process.execPath, [
+    join(__dirname, 'token-cli.mjs'),
+    'arm-reset',
+    `--db=${dbPath}`,
+  ], { encoding: 'utf8' });
+  assert.notEqual(prematureReset.status, 0, 'arm-reset must refuse when owner account is not initialized');
+
+  const validArmSetup = spawnSync(process.execPath, [
+    join(__dirname, 'token-cli.mjs'),
+    'arm-setup',
+    `--db=${dbPath}`,
+  ], { encoding: 'utf8' });
+  assert.equal(validArmSetup.status, 0, validArmSetup.stderr);
+  const cliSetupToken = JSON.parse(validArmSetup.stdout.trim()).setup_token;
+  assert.match(cliSetupToken, /^arsetup_/);
+
+  let delayGroqMs = 0;
+  const mockGroq = http.createServer((reqIn, resOut) => {
+    reqIn.resume();
+    reqIn.on('end', () => {
+      setTimeout(() => {
+        if (resOut.destroyed) return;
+        resOut.writeHead(200, { 'content-type': 'application/json' });
+        resOut.end(JSON.stringify({
+          text: 'First paragraph lead sentence. First paragraph second sentence. Second paragraph target sentence.',
+          duration: 3.2,
+          words: [
+            { word: 'First', start: 0.1, end: 0.4 },
+            { word: 'Second', start: 1.6, end: 2.0 },
+            { word: 'sentence.', start: 2.7, end: 3.1 },
+          ],
+        }));
+      }, delayGroqMs);
+    });
+  });
+  await new Promise(r => mockGroq.listen(0, '127.0.0.1', r));
+  const groqUrl = `http://127.0.0.1:${mockGroq.address().port}/transcriptions`;
+
+  // Pass invalid READ_GLOBAL_AUTH_FAIL_LIMIT string to verify fallback without NaN breakage, and READ_MAX_AUDIO_JOBS=1 for slot tests
+  const srv = await startServer({
+    READ_HOST: '127.0.0.1',
+    READ_PORT: String(port),
+    READ_DB: dbPath,
+    READ_AUDIO_DIR: audioDirPath,
+    READ_SEED_DEMO: '1',
+    READ_MAX_AUDIO_JOBS: '1',
+    READ_GLOBAL_AUTH_FAIL_LIMIT: 'not_a_number',
+    READ_BOOTSTRAP_TOKENS: `r2-agent|read,ingest|claude|${staticToken}`,
+    READ_GROQ_API_KEY: 'dummy_r2_groq_key',
+    READ_GROQ_ENDPOINT: groqUrl,
+  });
+
+  try {
+    // Re-arm setup after server boot (since non-loopback/loopback boot rotates runtime setup token if unset) and register owner with it
+    const armedSetup2 = JSON.parse(spawnSync(process.execPath, [
+      join(__dirname, 'token-cli.mjs'),
+      'arm-setup',
+      `--db=${dbPath}`,
+    ], { encoding: 'utf8' }).stdout.trim()).setup_token;
+
+    const ownerReg = await req(v1, '/auth/register', {
+      method: 'POST',
+      body: {
+        username: 'r2owner',
+        password: 'Round2StrongPassword!1',
+        setup_token: armedSetup2,
+        device_name: 'iPad Mini',
+      },
+    });
+    assert.equal(ownerReg.status, 201);
+
+    // Once owner IS initialized, arm-setup MUST be rejected by token-cli!
+    const lateSetup = spawnSync(process.execPath, [
+      join(__dirname, 'token-cli.mjs'),
+      'arm-setup',
+      `--db=${dbPath}`,
+    ], { encoding: 'utf8' });
+    assert.notEqual(lateSetup.status, 0, 'arm-setup must fail after owner account is already initialized');
+
+    // 2. Float / string / empty / negative limit & offset + whitespace q must NEVER trigger ERR_SQLITE_ERROR datatype mismatch (500)
+    for (const qs of [
+      '?limit=abc&offset=xyz',
+      '?limit=1.9&offset=0.7&q=%20%20%20',
+      '?limit=&offset=-5',
+      '?limit=NaN&offset=Infinity',
+    ]) {
+      const listRes = await req(v1, `/articles${qs}`, { token: staticToken });
+      assert.equal(listRes.status, 200, `GET /articles${qs} must return 200, got ${listRes.status}`);
+      assert.ok(Array.isArray(listRes.data.articles));
+    }
+    const floatLimitRes = await req(v1, '/articles?limit=1.9', { token: staticToken });
+    assert.equal(floatLimitRes.data.articles.length, 1, 'limit=1.9 must truncate cleanly to integer 1');
+
+    const mcpFloatLimit = await fetch(`${origin}/mcp`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', authorization: `Bearer ${staticToken}` },
+      body: JSON.stringify({
+        jsonrpc: '2.0',
+        id: 'lim-1',
+        method: 'tools/call',
+        params: { name: 'anyread_list_articles', arguments: { limit: 1.8, q: '   ' } },
+      }),
+    });
+    assert.equal(mcpFloatLimit.status, 200);
+    const mcpFloatObj = JSON.parse((await mcpFloatLimit.json()).result.content[0].text);
+    assert.equal(mcpFloatObj.articles.length, 1);
+
+    // 3. PATCH /v1/articles/:id/timestamps null / "" / false index safety + 404 safety on deleted/missing articles
+    const multiParaArt = await req(v1, '/articles', {
+      method: 'POST',
+      token: staticToken,
+      body: {
+        external_id: 'web:r2-null-idx',
+        title: 'Timestamp Null Index Guard',
+        source_platform: 'web',
+        source_author: 'Reviewer',
+        published_at: '2026-12-26',
+        paragraphs: [
+          {
+            sentences: [
+              { text: 'First paragraph lead sentence.', start_ms: 120, end_ms: 950 },
+              { text: 'First paragraph second sentence.' },
+            ],
+          },
+          {
+            sentences: [
+              { text: 'Second paragraph target sentence.' },
+            ],
+          },
+        ],
+      },
+    });
+    assert.equal(multiParaArt.status, 201);
+    const tsArtId = multiParaArt.data.article.id;
+
+    // Patching p1_s0 by id with paragraph_index: null, sentence_index: null MUST NOT coerce to 0_0 and overwrite p0_s0!
+    const nullIdxPatch = await req(v1, `/articles/${tsArtId}/timestamps`, {
+      method: 'PATCH',
+      token: staticToken,
+      body: {
+        sentences: [
+          { id: 'p1_s0', paragraph_index: null, sentence_index: null, start_ms: 2500, end_ms: 4100 },
+          { id: 'p0_s1', paragraph_index: '', sentence_index: false, start_ms: 1050, end_ms: 2300 },
+        ],
+      },
+    });
+    assert.equal(nullIdxPatch.status, 200);
+    assert.equal(nullIdxPatch.data.updated_sentences, 2);
+    assert.equal(nullIdxPatch.data.article.paragraphs[0].sentences[0].start_ms, 120, 'p0_s0 start_ms must NOT be overwritten by null indices');
+    assert.equal(nullIdxPatch.data.article.paragraphs[0].sentences[0].end_ms, 950, 'p0_s0 end_ms must NOT be overwritten by null indices');
+    assert.equal(nullIdxPatch.data.article.paragraphs[0].sentences[1].start_ms, 1050);
+    assert.equal(nullIdxPatch.data.article.paragraphs[1].sentences[0].start_ms, 2500);
+
+    // Paragraphs format with p.index: null and s.index: null falls back to pPos/sPos instead of coercing to 0
+    const nullParaIdxPatch = await req(v1, `/articles/${tsArtId}/timestamps`, {
+      method: 'PATCH',
+      token: staticToken,
+      body: {
+        paragraphs: [
+          { index: null, sentences: [{ index: null }] },
+          { index: null, sentences: [{ index: null, start_ms: 2600, end_ms: 4200 }] },
+        ],
+      },
+    });
+    assert.equal(nullParaIdxPatch.status, 200);
+    assert.equal(nullParaIdxPatch.data.article.paragraphs[0].sentences[0].start_ms, 120, 'p.index:null at pPos=1 must not clobber pPos=0');
+    assert.equal(nullParaIdxPatch.data.article.paragraphs[1].sentences[0].start_ms, 2600);
+
+    // Missing/deleted article on PATCH /timestamps, PUT /progress, and PUT /annotations returns clean 404 (no TypeError / FK 500)
+    const missingId = 'missing_article_r2_0001';
+    assert.equal((await req(v1, `/articles/${missingId}/timestamps`, {
+      method: 'PATCH',
+      token: staticToken,
+      body: { duration_sec: 30 },
+    })).status, 404);
+    assert.equal((await req(v1, `/articles/${missingId}/progress`, {
+      method: 'PUT',
+      token: staticToken,
+      body: { read_progress: 0.5, is_starred: true },
+    })).status, 404);
+    assert.equal((await req(v1, `/articles/${missingId}/annotations`, {
+      method: 'PUT',
+      token: staticToken,
+      body: {
+        scope_type: 'sentence',
+        range_key: 'p0_s0',
+        kind: 'translation',
+        engine_id: 'deepl',
+        source_text: 'Hello',
+        result_text: '你好',
+      },
+    })).status, 404);
+
+    // 4. Sub-path /read/mcp OAuth Protected Resource -> /read/oauth RFC 8414 & OIDC discovery parity
+    const subPrm = await (await fetch(`${origin}/.well-known/oauth-protected-resource/read/mcp`)).json();
+    assert.equal(subPrm.resource, `${origin}/read/mcp`);
+    assert.deepEqual(subPrm.authorization_servers, [`${origin}/read/oauth`]);
+
+    for (const subAsPath of [
+      '/.well-known/oauth-authorization-server/read/oauth',
+      '/read/oauth/.well-known/oauth-authorization-server',
+      '/read/oauth/.well-known/openid-configuration',
+      '/read/.well-known/oauth-authorization-server',
+    ]) {
+      const subAsRes = await fetch(`${origin}${subAsPath}`);
+      assert.equal(subAsRes.status, 200, `Expected 200 on ${subAsPath}`);
+      const subAsMeta = await subAsRes.json();
+      assert.equal(subAsMeta.issuer, `${origin}/read/oauth`, `${subAsPath} issuer must match authorization_servers[0]`);
+      assert.equal(subAsMeta.authorization_endpoint, `${origin}/read/oauth/authorize`);
+      assert.equal(subAsMeta.token_endpoint, `${origin}/read/oauth/token`);
+    }
+
+    // 5. Remote HTTP MCP JSON-RPC id:null / id:{} / id:true -> -32600, >32 batch rejection, and file_path helpful error
+    for (const badId of [null, {}, true]) {
+      const badIdRes = await fetch(`${origin}/mcp`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json', authorization: `Bearer ${staticToken}` },
+        body: JSON.stringify({ jsonrpc: '2.0', id: badId, method: 'ping' }),
+      });
+      assert.equal(badIdRes.status, 200, `JSON-RPC with invalid id=${JSON.stringify(badId)} must not be treated as 202 notification`);
+      const badIdJson = await badIdRes.json();
+      assert.equal(badIdJson.id, null);
+      assert.equal(badIdJson.error?.code, -32600);
+    }
+
+    const oversizedBatch = Array.from({ length: 33 }, (_, i) => ({ jsonrpc: '2.0', id: i + 1, method: 'ping' }));
+    const batch33Res = await fetch(`${origin}/mcp`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', authorization: `Bearer ${staticToken}` },
+      body: JSON.stringify(oversizedBatch),
+    });
+    assert.equal(batch33Res.status, 200);
+    assert.equal((await batch33Res.json()).error?.code, -32600);
+
+    const maxBatch32 = oversizedBatch.slice(0, 32);
+    const batch32Res = await fetch(`${origin}/mcp`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', authorization: `Bearer ${staticToken}` },
+      body: JSON.stringify(maxBatch32),
+    });
+    assert.equal(batch32Res.status, 200);
+    assert.equal((await batch32Res.json()).length, 32);
+
+    for (const [toolName, extraArgs] of [
+      ['anyread_transcribe_media', {}],
+      ['anyread_attach_article_audio', { article_id: tsArtId }],
+    ]) {
+      const fpRes = await fetch(`${origin}/mcp`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json', authorization: `Bearer ${staticToken}` },
+        body: JSON.stringify({
+          jsonrpc: '2.0',
+          id: `fp-${toolName}`,
+          method: 'tools/call',
+          params: { name: toolName, arguments: { ...extraArgs, file_path: '/tmp/client_local.mp4' } },
+        }),
+      });
+      assert.equal(fpRes.status, 200);
+      const fpJson = await fpRes.json();
+      assert.equal(fpJson.result?.isError, true, `Remote MCP ${toolName} must flag file_path as isError`);
+      assert.match(fpJson.result?.content?.[0]?.text || '', /stdio/);
+      assert.match(fpJson.result?.content?.[0]?.text || '', /media_base64/);
+    }
+
+    // 6. OAuth Refresh Downscoping Preservation, Console Scope Union, & POST /v1/auth/logout Refresh Cascade
+    const loginHtml = await (await fetch(`${origin}/console`)).text();
+    const loginCsrf = /name="csrf_token"\s+value="([^"]+)"/.exec(loginHtml)?.[1];
+    const loginPost = await fetch(`${origin}/console/auth`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/x-www-form-urlencoded' },
+      body: new URLSearchParams({
+        csrf_token: loginCsrf,
+        auth_action: 'login',
+        username: 'r2owner',
+        password: 'Round2StrongPassword!1',
+      }).toString(),
+      redirect: 'manual',
+    });
+    assert.equal(loginPost.status, 302);
+    const webCookie = (loginPost.headers.get('set-cookie') || '').split(';')[0];
+
+    const dcr = await (await fetch(`${origin}/oauth/register`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({
+        client_name: 'Downscope Preservation Agent',
+        redirect_uris: ['http://127.0.0.1:53123/cb'],
+        token_endpoint_auth_method: 'none',
+      }),
+    })).json();
+    const verifier = randomBytes(32).toString('base64url');
+    const challenge = createHash('sha256').update(verifier).digest('base64url');
+    const consentPage = await (await fetch(`${origin}/oauth/authorize?` + new URLSearchParams({
+      response_type: 'code',
+      client_id: dcr.client_id,
+      redirect_uri: 'http://127.0.0.1:53123/cb',
+      code_challenge: challenge,
+      code_challenge_method: 'S256',
+      scope: 'read ingest',
+      state: 'st_ds',
+    }).toString(), { headers: { cookie: webCookie } })).text();
+    const cCsrf = /name="csrf_token"\s+value="([^"]+)"/.exec(consentPage)?.[1];
+    const cSig = /name="auth_req_sig"\s+value="([^"]+)"/.exec(consentPage)?.[1];
+    const appForm = new URLSearchParams({
+      csrf_token: cCsrf,
+      decision: 'approve',
+      client_id: dcr.client_id,
+      redirect_uri: 'http://127.0.0.1:53123/cb',
+      response_type: 'code',
+      state: 'st_ds',
+      code_challenge: challenge,
+      code_challenge_method: 'S256',
+      requested_scope: 'read ingest',
+      auth_req_sig: cSig,
+    });
+    appForm.append('approved_scope', 'read');
+    appForm.append('approved_scope', 'ingest');
+    const appRedir = await fetch(`${origin}/oauth/authorize`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/x-www-form-urlencoded', cookie: webCookie },
+      body: appForm.toString(),
+      redirect: 'manual',
+    });
+    const code = new URL(appRedir.headers.get('location') || '').searchParams.get('code');
+    const initialGrant = await (await fetch(`${origin}/oauth/token`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/x-www-form-urlencoded' },
+      body: new URLSearchParams({
+        grant_type: 'authorization_code',
+        client_id: dcr.client_id,
+        redirect_uri: 'http://127.0.0.1:53123/cb',
+        code,
+        code_verifier: verifier,
+      }).toString(),
+    })).json();
+    assert.equal(initialGrant.scope, 'read ingest');
+
+    // Downscope refresh: request ONLY `scope=read`
+    const downscopedRes = await fetch(`${origin}/oauth/token`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/x-www-form-urlencoded' },
+      body: new URLSearchParams({
+        grant_type: 'refresh_token',
+        client_id: dcr.client_id,
+        refresh_token: initialGrant.refresh_token,
+        scope: 'read',
+      }).toString(),
+    });
+    assert.equal(downscopedRes.status, 200);
+    const downscoped = await downscopedRes.json();
+    assert.equal(downscoped.scope, 'read');
+    assert.deepEqual((await req(v1, '/whoami', { token: downscoped.access_token })).data.scopes, ['read']);
+
+    // Console & CLI list must still show unioned ['read', 'ingest'] because rotated refresh_token holds full grant
+    const dsConsoleHtml = await (await fetch(`${origin}/console`, { headers: { cookie: webCookie } })).text();
+    assert.match(dsConsoleHtml, /Downscope Preservation Agent/);
+    assert.match(dsConsoleHtml, /ingest/, 'Console must display unioned ingest scope while refresh_token holds full grant');
+
+    const cliListed = JSON.parse(spawnSync(process.execPath, [
+      join(__dirname, 'token-cli.mjs'),
+      'list',
+      '--active-only',
+      `--db=${dbPath}`,
+    ], { encoding: 'utf8' }).stdout.trim());
+    const dsEntry = cliListed.find(e => e.label === 'Downscope Preservation Agent');
+    assert.ok(dsEntry);
+    assert.equal(dsEntry.scopes.includes('read') && dsEntry.scopes.includes('ingest'), true);
+
+    // Subsequent refresh WITHOUT `scope` restores full `read ingest` access_token!
+    const restoredRes = await fetch(`${origin}/oauth/token`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/x-www-form-urlencoded' },
+      body: new URLSearchParams({
+        grant_type: 'refresh_token',
+        client_id: dcr.client_id,
+        refresh_token: downscoped.refresh_token,
+      }).toString(),
+    });
+    assert.equal(restoredRes.status, 200);
+    const restored = await restoredRes.json();
+    assert.equal(restored.scope, 'read ingest');
+    assert.deepEqual((await req(v1, '/whoami', { token: restored.access_token })).data.scopes, ['read', 'ingest']);
+
+    // POST /v1/auth/logout with restored.access_token MUST cascade-revoke paired refresh_token!
+    const logoutRes = await req(v1, '/auth/logout', { method: 'POST', token: restored.access_token });
+    assert.equal(logoutRes.status, 200);
+    const refreshAfterLogout = await fetch(`${origin}/oauth/token`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/x-www-form-urlencoded' },
+      body: new URLSearchParams({
+        grant_type: 'refresh_token',
+        client_id: dcr.client_id,
+        refresh_token: restored.refresh_token,
+      }).toString(),
+    });
+    assert.equal(refreshAfterLogout.status, 400, 'POST /v1/auth/logout must cascade-revoke paired OAuth refresh_token');
+
+    // 7. Soft-limit POST /v1/articles/:id/audio/extract: small staged_audio_id succeeds even while READ_MAX_AUDIO_JOBS=1 slot is busy!
+    const bins = detectMediaBinaries();
+    let sampleClipBuf = makeFakeMP3(2048);
+    if (bins.ffmpeg) {
+      const sampleMp3 = join(workDir, 'r2_clip.mp3');
+      const gen = spawnSync('ffmpeg', [
+        '-hide_banner', '-loglevel', 'error', '-y',
+        '-f', 'lavfi', '-i', 'sine=frequency=440:duration=0.4',
+        '-c:a', 'libmp3lame', '-b:a', '64k',
+        sampleMp3,
+      ]);
+      if (gen.status === 0) sampleClipBuf = readFileSync(sampleMp3);
+    }
+    const clipB64 = sampleClipBuf.toString('base64');
+
+    const stagedTrans = await req(v1, '/media/transcribe', {
+      method: 'POST',
+      token: staticToken,
+      body: { media_base64: clipB64 },
+    });
+    assert.equal(stagedTrans.status, 200);
+    const stagedId = stagedTrans.data.staged_audio_id;
+
+    const bgTargetArt = await req(v1, '/articles', {
+      method: 'POST',
+      token: staticToken,
+      body: {
+        external_id: 'web:r2-busy-slot',
+        title: 'Busy Slot Article',
+        source_platform: 'web',
+        source_author: 'Tester',
+        published_at: '2026-12-26',
+        raw_text: 'First paragraph lead sentence.',
+      },
+    });
+    const busyArtId = bgTargetArt.data.article.id;
+
+    // Seed existing .mp3 on busyArtId so we verify Fix 9 preserves existing audio on 409 conflict!
+    const seedMp3 = makeFakeMP3(1536);
+    const putSeedMp3 = await fetch(`${v1}/articles/${busyArtId}/audio`, {
+      method: 'PUT',
+      headers: { authorization: `Bearer ${staticToken}`, 'content-type': 'audio/mpeg', 'x-audio-source': 'deepgram_tts' },
+      body: seedMp3,
+    });
+    assert.equal(putSeedMp3.status, 200);
+
+    delayGroqMs = 600;
+    const busyJobStart = await req(v1, `/articles/${busyArtId}/audio/extract`, {
+      method: 'POST',
+      token: staticToken,
+      body: { media_base64: clipB64, force: true, wait_sec: 0.05 },
+    });
+    assert.equal(busyJobStart.status, 202);
+
+    // While busyJobStart holds the ONLY heavy audio slot (READ_MAX_AUDIO_JOBS=1), attaching staged_audio_id to tsArtId MUST succeed (200)!
+    const fastStagedAttach = await req(v1, `/articles/${tsArtId}/audio/extract`, {
+      method: 'POST',
+      token: staticToken,
+      body: { staged_audio_id: stagedId },
+    });
+    assert.equal(fastStagedAttach.status, 200, 'Small staged_audio_id extract must not falsely 429 when heavy slot is full');
+    assert.equal(fastStagedAttach.data.action, 'attached_from_staged');
+
+    // Concurrently update busyArtId's paragraphs while busyJobStart is in flight -> verifyAudioJobInput throws 409 inside tx
+    // and Fix 9 ensures existing busyArtId.mp3 on disk is NEVER clobbered or unlinked!
+    const concurrentEdit = await req(v1, '/articles', {
+      method: 'POST',
+      token: staticToken,
+      body: {
+        external_id: 'web:r2-busy-slot',
+        title: 'Busy Slot Article (Concurrently Edited)',
+        source_platform: 'web',
+        source_author: 'Tester',
+        published_at: '2026-12-26',
+        raw_text: 'Completely revised paragraph text while background audio job was running.',
+      },
+    });
+    assert.equal(concurrentEdit.status, 200);
+
+    delayGroqMs = 0;
+    const finishedBusy = await req(v1, `/audio-jobs/${busyJobStart.data.job_id}?wait_sec=5`, { token: staticToken });
+    assert.equal(finishedBusy.data.status, 'failed', 'Concurrent paragraph edit must abort audio commit with 409');
+    assert.equal(existsSync(join(audioDirPath, `${busyArtId}.mp3`)), true, 'Existing .mp3 must remain intact on 409 tx rollback');
+    assert.equal(existsSync(join(audioDirPath, `${busyArtId}.m4a`)), false, 'Staged .m4a must not be installed on 409');
+    assert.equal(readFileSync(join(audioDirPath, `${busyArtId}.mp3`)).equals(seedMp3), true);
+    const leftoverTmps = readdirSync(audioDirPath).filter(n => n.startsWith('.tmp_'));
+    assert.deepEqual(leftoverTmps, [], 'Zero .tmp_ files may remain in audioDir after 409 rollback or atomic tx commit');
+
+    // 8. Keep-Alive Socket Drain (<= 64 KiB) vs Connection: close + Destroy (> 64 KiB / chunked) on Early 401/429 Failures
+    // 8a. Small known Content-Length (512 bytes <= 64 KiB) with bad Bearer token -> 401 drains body and keeps socket reusable!
+    await new Promise((resolvePromise, rejectPromise) => {
+      const sock = net.connect(port, '127.0.0.1', () => {
+        const smallBody = JSON.stringify({ pad: 'a'.repeat(490) });
+        const len = Buffer.byteLength(smallBody);
+        sock.write(
+          `POST /v1/articles HTTP/1.1\r\nHost: 127.0.0.1:${port}\r\nAuthorization: Bearer invalid_small_token_123456\r\nContent-Type: application/json\r\nContent-Length: ${len}\r\n\r\n`,
+        );
+        // Stream body 20ms after headers so !req.complete is true when 401 is generated
+        setTimeout(() => {
+          sock.write(smallBody);
+        }, 20);
+      });
+      sock.on('error', rejectPromise);
+      let phase = 1;
+      let acc = '';
+      sock.on('data', chunk => {
+        acc += chunk.toString('utf8');
+        if (phase === 1 && acc.includes('凭证无效')) {
+          assert.match(acc, /^HTTP\/1\.1 401 /);
+          assert.doesNotMatch(acc.split('\r\n\r\n')[0], /connection:\s*close/i, 'Small <=64KB 401 should keep connection alive');
+          phase = 2;
+          acc = '';
+          setTimeout(() => {
+            sock.write(`GET /read/v1/health HTTP/1.1\r\nHost: 127.0.0.1:${port}\r\nConnection: close\r\n\r\n`);
+          }, 40);
+        } else if (phase === 2 && acc.includes('"anyread-server"')) {
+          assert.match(acc, /^HTTP\/1\.1 200 /);
+          sock.end();
+          resolvePromise();
+        }
+      });
+    });
+
+    // 8b. Large Content-Length (200,000 bytes > 64 KiB) with incomplete body & bad token on both REST and POST /mcp -> Connection: close & socket closed!
+    for (const targetPath of ['/v1/articles', '/mcp']) {
+      await new Promise((resolvePromise, rejectPromise) => {
+        const sock = net.connect(port, '127.0.0.1', () => {
+          sock.write(
+            `POST ${targetPath} HTTP/1.1\r\nHost: 127.0.0.1:${port}\r\nAuthorization: Bearer invalid_large_token_123456\r\nContent-Type: application/json\r\nContent-Length: 200000\r\n\r\n{"partial":"`,
+          );
+        });
+        sock.on('error', () => {
+          // ECONNRESET after full response flush is acceptable when remote destroys half-sent body socket
+        });
+        let rawResp = '';
+        sock.on('data', chunk => {
+          rawResp += chunk.toString('utf8');
+        });
+        const failTimer = setTimeout(() => rejectPromise(new Error(`Socket did not close on incomplete large 401 for ${targetPath}`)), 3000);
+        sock.on('close', () => {
+          clearTimeout(failTimer);
+          assert.match(rawResp, /^HTTP\/1\.1 401 /, `Expected 401 on ${targetPath}`);
+          assert.match(rawResp.split('\r\n\r\n')[0], /connection:\s*close/i, `Expected Connection: close on incomplete >64KB ${targetPath}`);
+          resolvePromise();
+        });
+      });
+    }
+
+    // 8c. Incomplete body 429 capacity rejection on POST /mcp (> 4 MiB Content-Length while heavy slot is busy) -> 429 + Connection: close & socket closed!
+    delayGroqMs = 600;
+    const holdSlot = await req(readV1, `/articles/${busyArtId}/audio/extract`, {
+      method: 'POST',
+      token: staticToken,
+      body: { media_base64: clipB64, force: true, wait_sec: 0.05 },
+    });
+    assert.equal(holdSlot.status, 202);
+
+    await new Promise((resolvePromise, rejectPromise) => {
+      const sock = net.connect(port, '127.0.0.1', () => {
+        sock.write(
+          `POST /mcp HTTP/1.1\r\nHost: 127.0.0.1:${port}\r\nAuthorization: Bearer ${staticToken}\r\nContent-Type: application/json\r\nContent-Length: ${5 * 1024 * 1024}\r\n\r\n{"jsonrpc":"2.0"`,
+        );
+      });
+      sock.on('error', () => {});
+      let rawResp = '';
+      sock.on('data', chunk => {
+        rawResp += chunk.toString('utf8');
+      });
+      const failTimer = setTimeout(() => rejectPromise(new Error('Socket did not close on incomplete 5MB 429 POST /mcp')), 3000);
+      sock.on('close', () => {
+        clearTimeout(failTimer);
+        assert.match(rawResp, /^HTTP\/1\.1 429 /);
+        assert.match(rawResp.split('\r\n\r\n')[0], /connection:\s*close/i);
+        resolvePromise();
+      });
+    });
+    delayGroqMs = 0;
+  } finally {
+    srv.kill('SIGTERM');
+    mockGroq.close();
+    await new Promise(r => setTimeout(r, 200));
     rmSync(workDir, { recursive: true, force: true });
   }
 });

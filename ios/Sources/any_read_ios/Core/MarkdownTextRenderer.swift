@@ -31,13 +31,61 @@ public enum MarkdownInlineToken: Equatable, Sendable {
 }
 
 public enum MarkdownParser {
+    private static let cacheLock = NSLock()
+    nonisolated(unsafe) private static var cachedCompletedPrefix: String = ""
+    nonisolated(unsafe) private static var cachedCompletedBlocks: [MarkdownBlock] = []
+
     public static func parseBlocks(_ raw: String) -> [MarkdownBlock] {
         let normalized = raw
             .replacingOccurrences(of: "\r\n", with: "\n")
             .replacingOccurrences(of: "\r", with: "\n")
-        let lines = normalized.components(separatedBy: "\n")
+        guard !normalized.isEmpty else { return [] }
+
+        // Incremental prefix fast-path for streaming Markdown: reuse parsed blocks up to the last newline
+        if let lastNewline = normalized.lastIndex(of: "\n") {
+            let completedPrefix = String(normalized[...lastNewline])
+            let trailingLine = String(normalized[normalized.index(after: lastNewline)...])
+
+            cacheLock.lock()
+            let exactHit = (completedPrefix == cachedCompletedPrefix)
+            let extendsCached = !exactHit && !cachedCompletedPrefix.isEmpty && completedPrefix.hasPrefix(cachedCompletedPrefix)
+            let priorPrefix = cachedCompletedPrefix
+            let priorBlocks = cachedCompletedBlocks
+            cacheLock.unlock()
+
+            let prefixBlocks: [MarkdownBlock]
+            if exactHit {
+                prefixBlocks = priorBlocks
+            } else if extendsCached {
+                let deltaSub = String(completedPrefix.dropFirst(priorPrefix.count))
+                let deltaBlocks = parseLines(deltaSub.components(separatedBy: "\n"), startId: priorBlocks.count)
+                let combined = priorBlocks + deltaBlocks
+                cacheLock.lock()
+                cachedCompletedPrefix = completedPrefix
+                cachedCompletedBlocks = combined
+                cacheLock.unlock()
+                prefixBlocks = combined
+            } else {
+                let built = parseLines(completedPrefix.components(separatedBy: "\n"), startId: 0)
+                cacheLock.lock()
+                cachedCompletedPrefix = completedPrefix
+                cachedCompletedBlocks = built
+                cacheLock.unlock()
+                prefixBlocks = built
+            }
+
+            if trailingLine.trimmingCharacters(in: .whitespaces).isEmpty {
+                return prefixBlocks
+            }
+            return prefixBlocks + parseLines([trailingLine], startId: prefixBlocks.count)
+        }
+
+        return parseLines(normalized.components(separatedBy: "\n"), startId: 0)
+    }
+
+    private static func parseLines(_ lines: [String], startId: Int) -> [MarkdownBlock] {
         var blocks: [MarkdownBlock] = []
-        var nextId = 0
+        var nextId = startId
 
         for rawLine in lines {
             let trimmed = rawLine.trimmingCharacters(in: .whitespaces)
@@ -281,7 +329,6 @@ public struct RichMarkdownView: View {
     public let isStreaming: Bool
 
     @Environment(\.colorScheme) private var colorScheme
-    @ObservedObject private var store = ReadLibraryStore.shared
 
     public init(
         markdown: String,
@@ -297,22 +344,55 @@ public struct RichMarkdownView: View {
         MarkdownParser.parseBlocks(markdown)
     }
 
+    private var colorTheme: ReaderColorTheme {
+        ReadLibraryStore.shared.preferences.colorTheme
+    }
+
     private var isDark: Bool {
-        AppTheme.isDark(theme: store.preferences.colorTheme, scheme: colorScheme)
+        AppTheme.isDark(theme: colorTheme, scheme: colorScheme)
     }
 
     public var body: some View {
-        VStack(alignment: .leading, spacing: 9) {
-            ForEach(blocks) { block in
-                blockView(block)
+        let parsed = blocks
+        let lastId = parsed.last?.id
+        let dark = isDark
+        let pillBg = AppTheme.pillUnselectedBackground(theme: colorTheme, scheme: colorScheme)
+        let hairline = AppTheme.hairlineColor(theme: colorTheme, scheme: colorScheme)
+        return VStack(alignment: .leading, spacing: 9) {
+            ForEach(parsed) { block in
+                EquatableView(
+                    content: MarkdownBlockRowView(
+                        block: block,
+                        fontSize: fontSize,
+                        isDark: dark,
+                        isStreamingTail: isStreaming && block.id == lastId,
+                        pillBackground: pillBg,
+                        hairlineColor: hairline
+                    )
+                )
             }
         }
         .frame(maxWidth: .infinity, alignment: .leading)
         .textSelection(.enabled)
     }
+}
 
-    @ViewBuilder
-    private func blockView(_ block: MarkdownBlock) -> some View {
+private struct MarkdownBlockRowView: View, Equatable {
+    let block: MarkdownBlock
+    let fontSize: CGFloat
+    let isDark: Bool
+    let isStreamingTail: Bool
+    let pillBackground: Color
+    let hairlineColor: Color
+
+    nonisolated static func == (lhs: MarkdownBlockRowView, rhs: MarkdownBlockRowView) -> Bool {
+        lhs.block == rhs.block
+            && lhs.fontSize == rhs.fontSize
+            && lhs.isDark == rhs.isDark
+            && lhs.isStreamingTail == rhs.isStreamingTail
+    }
+
+    var body: some View {
         switch block {
         case .heading(_, let level, let text):
             Text(buildAttributedString(from: text, baseSize: level <= 2 ? fontSize + 1.5 : fontSize + 0.5, baseWeight: .semibold))
@@ -328,7 +408,7 @@ public struct RichMarkdownView: View {
                     .frame(width: 20, height: 20)
                     .background(
                         Circle()
-                            .fill(AppTheme.pillUnselectedBackground(theme: store.preferences.colorTheme, scheme: colorScheme))
+                            .fill(pillBackground)
                     )
                     .padding(.top, 1.5)
 
@@ -371,7 +451,7 @@ public struct RichMarkdownView: View {
 
         case .divider:
             Rectangle()
-                .fill(AppTheme.hairlineColor(theme: store.preferences.colorTheme, scheme: colorScheme))
+                .fill(hairlineColor)
                 .frame(height: 0.5)
                 .padding(.vertical, 3)
 
@@ -385,7 +465,7 @@ public struct RichMarkdownView: View {
     }
 
     private func buildAttributedString(from text: String, baseSize: CGFloat, baseWeight: Font.Weight) -> AttributedString {
-        let tokens = MarkdownParser.parseInline(text, streamingSafe: isStreaming)
+        let tokens = MarkdownParser.parseInline(text, streamingSafe: isStreamingTail)
         var result = AttributedString()
         let codeBg = isDark ? Color.white.opacity(0.11) : Color.black.opacity(0.06)
 

@@ -114,6 +114,7 @@ public struct DeepgramAuraTTSProvider: NeuralTTSProvider {
         cfg.timeoutIntervalForRequest = 45
         cfg.timeoutIntervalForResource = 90
         let session = URLSession(configuration: cfg, delegate: SameOriginAPIRedirectDelegate(), delegateQueue: nil)
+        defer { session.finishTasksAndInvalidate() }
 
         // Exponential backoff on HTTP 429 / transient 5xx (up to 3 attempts)
         let maxAttempts = 3
@@ -207,6 +208,9 @@ public enum SpeechASRClient {
 
         let fileBytes = Int64((try? audioFileURL.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? 0)
         let exceedsGroqLimit = fileBytes > groqMaxSafeBytes
+        if fileBytes > AudioMediaProcessor.maxUploadBytes && !canDeepgram {
+            throw SpeechPipelineError.fileTooLargeForUpload(fileBytes)
+        }
 
         enum EngineStep { case groq, deepgram }
         var plan: [EngineStep] = []
@@ -364,6 +368,7 @@ public enum SpeechASRClient {
         cfg.timeoutIntervalForRequest = 60
         cfg.timeoutIntervalForResource = 180
         let session = URLSession(configuration: cfg, delegate: SameOriginAPIRedirectDelegate(), delegateQueue: nil)
+        defer { session.finishTasksAndInvalidate() }
 
         let (data, response) = try await session.upload(for: req, fromFile: multipartFileURL)
         guard let http = response as? HTTPURLResponse else {
@@ -411,6 +416,7 @@ public enum SpeechASRClient {
         cfg.timeoutIntervalForRequest = 60
         cfg.timeoutIntervalForResource = 180
         let session = URLSession(configuration: cfg, delegate: SameOriginAPIRedirectDelegate(), delegateQueue: nil)
+        defer { session.finishTasksAndInvalidate() }
 
         let (data, response) = try await session.upload(for: req, fromFile: audioFileURL)
         guard let http = response as? HTTPURLResponse else {
@@ -569,8 +575,10 @@ public enum AudioMediaProcessor {
 
     /// Pure local audio extraction from any picked video/audio URL into mono AAC `.m4a`.
     /// Automatically re-encodes at 32 kbps / 16 kHz speech grade if the 56 kbps output exceeds 24 MiB.
+    /// Enforces the 25 MiB cap only when Groq ASR or `anyread-server` upload is required (`enforceMaxUploadBytes == true`).
     public static func extractMonoM4A(
         from sourceURL: URL,
+        enforceMaxUploadBytes: Bool = true,
         traceId: String? = nil
     ) async throws -> ExtractedAudioOutput {
         let start = AppDiagnostics.nowMonotonic()
@@ -627,7 +635,7 @@ public enum AudioMediaProcessor {
                 bitRate: 32_000
             )
             let compactBytes = Int64((try? compactURL.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? 0)
-            if compactBytes > maxUploadBytes {
+            if enforceMaxUploadBytes && compactBytes > maxUploadBytes {
                 try? FileManager.default.removeItem(at: compactURL)
                 throw SpeechPipelineError.fileTooLargeForUpload(compactBytes)
             }
@@ -676,16 +684,18 @@ public enum AudioMediaProcessor {
             throw SpeechPipelineError.audioCompositionFailed("无音频分块")
         }
 
-        let tempChunkURLs: [URL] = try mp3Chunks.enumerated().map { idx, data in
-            let u = FileManager.default.temporaryDirectory
-                .appendingPathComponent("anyread_tts_chunk_\(idx)_\(UUID().uuidString).mp3")
-            try data.write(to: u, options: .atomic)
-            return u
-        }
+        var tempChunkURLs: [URL] = []
+        tempChunkURLs.reserveCapacity(mp3Chunks.count)
         defer {
             for u in tempChunkURLs {
                 try? FileManager.default.removeItem(at: u)
             }
+        }
+        for (idx, data) in mp3Chunks.enumerated() {
+            let u = FileManager.default.temporaryDirectory
+                .appendingPathComponent("anyread_tts_chunk_\(idx)_\(UUID().uuidString).mp3")
+            tempChunkURLs.append(u)
+            try data.write(to: u, options: .atomic)
         }
 
         let composition = AVMutableComposition()
@@ -966,6 +976,9 @@ public final class ArticleAudioPipelineCoordinator: ObservableObject {
         stepMessage = "正在端上提取单声道原声（原视频不上传）…"
         let trace = AppDiagnostics.newTraceId()
         let configSnap = store.speechAudioConfig
+        let capturedOriginKey = store.activeOriginBucketKey
+        let capturedSessionEpoch = store.currentSessionEpoch
+        let shouldEnforce25MiBCap = !(article.id.hasPrefix("local_") && configSnap.isDeepgramReady)
 
         activeTask = Task { @MainActor in
             var extractedM4AURL: URL? = nil
@@ -983,6 +996,7 @@ public final class ArticleAudioPipelineCoordinator: ObservableObject {
             do {
                 let extracted = try await AudioMediaProcessor.extractMonoM4A(
                     from: temporaryPickedMediaURL,
+                    enforceMaxUploadBytes: shouldEnforce25MiBCap,
                     traceId: trace
                 )
                 extractedM4AURL = extracted.fileURL
@@ -990,6 +1004,10 @@ public final class ArticleAudioPipelineCoordinator: ObservableObject {
                 try? FileManager.default.removeItem(at: temporaryPickedMediaURL)
 
                 try Task.checkCancellation()
+                guard store.currentSessionEpoch == capturedSessionEpoch,
+                      store.activeOriginBucketKey == capturedOriginKey else {
+                    return
+                }
                 self.stepMessage = "正在进行毫秒级词级语音对齐…"
 
                 let asrOut = try await SpeechASRClient.transcribeWordTimestamps(
@@ -999,6 +1017,10 @@ public final class ArticleAudioPipelineCoordinator: ObservableObject {
                 )
 
                 try Task.checkCancellation()
+                guard store.currentSessionEpoch == capturedSessionEpoch,
+                      store.activeOriginBucketKey == capturedOriginKey else {
+                    return
+                }
                 let paragraphsSnap = article.paragraphs
                 let durSec = asrOut.durationSec ?? extracted.durationSec
                 let alignment = await Task.detached(priority: .userInitiated) {
@@ -1025,6 +1047,11 @@ public final class ArticleAudioPipelineCoordinator: ObservableObject {
                     ]
                 )
 
+                guard store.currentSessionEpoch == capturedSessionEpoch,
+                      store.activeOriginBucketKey == capturedOriginKey else {
+                    return
+                }
+
                 self.stepMessage = store.hasServerToken && !article.id.hasPrefix("local_")
                     ? "正在写入离线缓存并同步云端…"
                     : "正在写入本机离线缓存…"
@@ -1035,8 +1062,14 @@ public final class ArticleAudioPipelineCoordinator: ObservableObject {
                     preferredExt: "m4a",
                     audioSource: .original,
                     alignment: alignment,
-                    traceId: trace
+                    traceId: trace,
+                    expectedOriginKey: capturedOriginKey,
+                    expectedSessionEpoch: capturedSessionEpoch
                 )
+                guard store.currentSessionEpoch == capturedSessionEpoch,
+                      store.activeOriginBucketKey == capturedOriginKey else {
+                    return
+                }
                 onArticleUpdated(savedArticle)
                 AudioTrackPlayer.shared.refreshTimelineIfActive(article: savedArticle)
                 AppHaptics.success()
@@ -1044,6 +1077,10 @@ public final class ArticleAudioPipelineCoordinator: ObservableObject {
                 self.isErrorFeedback = false
                 self.bannerFeedback = "原声绑定完成 · 对齐匹配率 \(pct)%"
             } catch {
+                guard store.currentSessionEpoch == capturedSessionEpoch,
+                      store.activeOriginBucketKey == capturedOriginKey else {
+                    return
+                }
                 if !AppDiagnostics.isCancellation(error) {
                     self.isErrorFeedback = true
                     self.bannerFeedback = error.localizedDescription
@@ -1085,6 +1122,8 @@ public final class ArticleAudioPipelineCoordinator: ObservableObject {
         let totalChars = chunks.reduce(0) { $0 + $1.charCount }
         let voiceId = SpeechAudioConfig.sanitizedVoiceId(configSnap.deepgramVoiceId)
         let provider = self.ttsProvider
+        let capturedOriginKey = store.activeOriginBucketKey
+        let capturedSessionEpoch = store.currentSessionEpoch
 
         activeTask = Task { @MainActor in
             var composedM4AURL: URL? = nil
@@ -1193,28 +1232,49 @@ public final class ArticleAudioPipelineCoordinator: ObservableObject {
                         )
                         let parasSnap = article.paragraphs
                         let durSec = Double(composed.totalDurationMs) / 1000.0
-                        alignment = await Task.detached(priority: .userInitiated) {
+                        let groqAlignment = await Task.detached(priority: .userInitiated) {
                             TranscriptAligner.align(
                                 paragraphs: parasSnap,
                                 asrWords: groqOut.words,
                                 audioDurationSec: durSec
                             )
                         }.value
-                        AppDiagnostics.logger.log(
-                            .info,
-                            module: "speech",
-                            event: "align_completed",
-                            traceId: trace,
-                            fields: [
-                                "article_ref": .string(AppDiagnostics.shortRef(article.id)),
-                                "pipeline": .string("deepgram_tts"),
-                                "provider": .string("groq"),
-                                "matched_words": .integer(Int64(alignment.matchedWords)),
-                                "article_words": .integer(Int64(alignment.totalArticleWords)),
-                                "matched_ratio": .number((alignment.matchedRatio * 1000.0).rounded() / 1000.0),
-                                "duration_sec": .integer(Int64(alignment.durationSec)),
-                            ]
-                        )
+                        if groqAlignment.matchedRatio >= 0.55 {
+                            alignment = groqAlignment
+                            AppDiagnostics.logger.log(
+                                .info,
+                                module: "speech",
+                                event: "align_completed",
+                                traceId: trace,
+                                fields: [
+                                    "article_ref": .string(AppDiagnostics.shortRef(article.id)),
+                                    "pipeline": .string("deepgram_tts"),
+                                    "provider": .string("groq"),
+                                    "matched_words": .integer(Int64(groqAlignment.matchedWords)),
+                                    "article_words": .integer(Int64(groqAlignment.totalArticleWords)),
+                                    "matched_ratio": .number((groqAlignment.matchedRatio * 1000.0).rounded() / 1000.0),
+                                    "duration_sec": .integer(Int64(groqAlignment.durationSec)),
+                                ]
+                            )
+                        } else {
+                            AppDiagnostics.logger.log(
+                                .warning,
+                                module: "speech",
+                                event: "align_low_match_chunk_fallback",
+                                traceId: trace,
+                                fields: [
+                                    "article_ref": .string(AppDiagnostics.shortRef(article.id)),
+                                    "matched_ratio": .number((groqAlignment.matchedRatio * 1000.0).rounded() / 1000.0),
+                                    "chunk_count": .integer(Int64(chunks.count)),
+                                ]
+                            )
+                            alignment = TranscriptAligner.alignFromSynthesizedChunks(
+                                paragraphs: article.paragraphs,
+                                chunks: chunks,
+                                chunkTimingsMs: composed.chunkTimingsMs,
+                                totalDurationMs: composed.totalDurationMs
+                            )
+                        }
                     } catch {
                         if AppDiagnostics.isCancellation(error) { throw error }
                         alignment = TranscriptAligner.alignFromSynthesizedChunks(
@@ -1233,6 +1293,11 @@ public final class ArticleAudioPipelineCoordinator: ObservableObject {
                     )
                 }
 
+                guard store.currentSessionEpoch == capturedSessionEpoch,
+                      store.activeOriginBucketKey == capturedOriginKey else {
+                    return
+                }
+
                 self.stepMessage = store.hasServerToken && !article.id.hasPrefix("local_")
                     ? "正在写入离线缓存并同步云端共享…"
                     : "正在写入本机离线缓存…"
@@ -1243,14 +1308,24 @@ public final class ArticleAudioPipelineCoordinator: ObservableObject {
                     preferredExt: "m4a",
                     audioSource: .deepgramTTS,
                     alignment: alignment,
-                    traceId: trace
+                    traceId: trace,
+                    expectedOriginKey: capturedOriginKey,
+                    expectedSessionEpoch: capturedSessionEpoch
                 )
+                guard store.currentSessionEpoch == capturedSessionEpoch,
+                      store.activeOriginBucketKey == capturedOriginKey else {
+                    return
+                }
                 onArticleUpdated(savedArticle)
                 AudioTrackPlayer.shared.refreshTimelineIfActive(article: savedArticle)
                 AppHaptics.success()
                 self.isErrorFeedback = false
                 self.bannerFeedback = "拟真音轨已生成（共 \(chunks.count) 段）· 多端可直接复播"
             } catch {
+                guard store.currentSessionEpoch == capturedSessionEpoch,
+                      store.activeOriginBucketKey == capturedOriginKey else {
+                    return
+                }
                 if !AppDiagnostics.isCancellation(error) {
                     AppDiagnostics.logger.log(
                         .error,
@@ -1289,6 +1364,8 @@ public final class ArticleAudioPipelineCoordinator: ObservableObject {
         stepMessage = "正在准备音轨并重新对齐时间轴…"
         let trace = AppDiagnostics.newTraceId()
         let configSnap = store.speechAudioConfig
+        let capturedOriginKey = store.activeOriginBucketKey
+        let capturedSessionEpoch = store.currentSessionEpoch
 
         activeTask = Task { @MainActor in
             defer {
@@ -1315,12 +1392,22 @@ public final class ArticleAudioPipelineCoordinator: ObservableObject {
                     throw AudioCacheError.invalidRemoteURL
                 }
 
+                guard store.currentSessionEpoch == capturedSessionEpoch,
+                      store.activeOriginBucketKey == capturedOriginKey else {
+                    return
+                }
+
                 self.stepMessage = "正在运行词级强制对齐…"
                 let asrOut = try await SpeechASRClient.transcribeWordTimestamps(
                     audioFileURL: audioURL,
                     config: configSnap,
                     traceId: trace
                 )
+
+                guard store.currentSessionEpoch == capturedSessionEpoch,
+                      store.activeOriginBucketKey == capturedOriginKey else {
+                    return
+                }
 
                 let parasSnap = article.paragraphs
                 let durFallback = asrOut.durationSec ?? article.durationSec.map(Double.init)
@@ -1348,19 +1435,30 @@ public final class ArticleAudioPipelineCoordinator: ObservableObject {
                     ]
                 )
 
-                if let updated = await store.updateAlignedTimestampsOnly(
-                    articleId: article.id,
-                    alignment: alignment,
-                    traceId: trace
-                ) {
-                    onArticleUpdated(updated)
-                    AudioTrackPlayer.shared.refreshTimelineIfActive(article: updated)
+                guard store.currentSessionEpoch == capturedSessionEpoch,
+                      store.activeOriginBucketKey == capturedOriginKey,
+                      let updated = await store.updateAlignedTimestampsOnly(
+                          articleId: article.id,
+                          alignment: alignment,
+                          traceId: trace,
+                          expectedOriginKey: capturedOriginKey,
+                          expectedSessionEpoch: capturedSessionEpoch
+                      ),
+                      store.currentSessionEpoch == capturedSessionEpoch,
+                      store.activeOriginBucketKey == capturedOriginKey else {
+                    return
                 }
+                onArticleUpdated(updated)
+                AudioTrackPlayer.shared.refreshTimelineIfActive(article: updated)
                 AppHaptics.success()
                 let pct = Int((alignment.matchedRatio * 100.0).rounded())
                 self.isErrorFeedback = false
                 self.bannerFeedback = "时间轴已重新校准 · 匹配率 \(pct)%"
             } catch {
+                guard store.currentSessionEpoch == capturedSessionEpoch,
+                      store.activeOriginBucketKey == capturedOriginKey else {
+                    return
+                }
                 if !AppDiagnostics.isCancellation(error) {
                     self.isErrorFeedback = true
                     self.bannerFeedback = error.localizedDescription

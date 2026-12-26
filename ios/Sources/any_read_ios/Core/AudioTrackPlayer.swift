@@ -172,9 +172,42 @@ public final class AudioPlaybackClock: ObservableObject {
     public init() {}
 }
 
+private final class LiveAudioTransportStateBox: @unchecked Sendable {
+    private let lock = NSLock()
+    private var currentCacheKey: String? = nil
+    private var actionableTransport: Bool = false
+
+    func setActiveCacheKey(_ key: String?) {
+        lock.lock()
+        currentCacheKey = key
+        lock.unlock()
+    }
+
+    func protectedKeys() -> Set<String> {
+        lock.lock()
+        let key = currentCacheKey
+        lock.unlock()
+        guard let key, !key.isEmpty else { return [] }
+        return [key]
+    }
+
+    func setActionableTransport(_ active: Bool) {
+        lock.lock()
+        actionableTransport = active
+        lock.unlock()
+    }
+
+    func hasActionableTransport() -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return actionableTransport
+    }
+}
+
 @MainActor
 public final class AudioTrackPlayer: NSObject, ObservableObject {
     public static let shared = AudioTrackPlayer()
+    nonisolated private static let liveStateBox = LiveAudioTransportStateBox()
 
     public let clock = AudioPlaybackClock()
 
@@ -182,7 +215,11 @@ public final class AudioTrackPlayer: NSObject, ObservableObject {
     @Published public private(set) var isActive: Bool = false
     @Published public private(set) var isPlaying: Bool = false
     @Published public private(set) var isBuffering: Bool = false
-    public private(set) var activeCacheKey: String?
+    public private(set) var activeCacheKey: String? {
+        didSet {
+            Self.liveStateBox.setActiveCacheKey(activeCacheKey)
+        }
+    }
     @Published public private(set) var activeArticleId: String? = nil
     @Published public private(set) var activeArticleTitle: String = ""
     @Published public private(set) var activeArticleAuthor: String = ""
@@ -196,13 +233,31 @@ public final class AudioTrackPlayer: NSObject, ObservableObject {
     @Published public var isTapSentenceToPlayEnabled: Bool = false
     @Published public private(set) var lastPlaybackError: String? = nil
 
+    private struct PlaybackRebuildContext {
+        let article: ReadArticle
+        let serverBaseURL: String
+        let bearerToken: String
+        let resolvedOrigin: String?
+        let remoteURL: URL?
+        var didAttemptRemoteFallbackAfterCacheFailure: Bool
+    }
+
     private var player: AVPlayer? = nil
     private var timeObserverToken: Any? = nil
     private var itemEndObserver: NSObjectProtocol? = nil
     private var itemFailedObserver: NSObjectProtocol? = nil
+    private var interruptionObserver: NSObjectProtocol? = nil
+    private var routeChangeObserver: NSObjectProtocol? = nil
     private var statusObservation: NSKeyValueObservation? = nil
+    private var timeControlObservation: NSKeyValueObservation? = nil
+    private var backgroundCacheDownloadTask: Task<Void, Never>? = nil
+    private var rebuildContext: PlaybackRebuildContext? = nil
+    private var isCurrentItemFromLocalCache: Bool = false
+    private var isSeeking: Bool = false
+    private var wasPlayingBeforeInterruption: Bool = false
     private var timeline: [TimedSentenceItem] = []
-    private var playbackEpoch: UInt64 = 0
+    private var playerItemEpoch: UInt64 = 0
+    private var transportActionEpoch: UInt64 = 0
     private var isPerformingLoopPause: Bool = false
     private var sessionTraceId: String? = nil
     private var didConfigureRemoteCommands: Bool = false
@@ -214,6 +269,79 @@ public final class AudioTrackPlayer: NSObject, ObservableObject {
 
     private override init() {
         super.init()
+        AudioDiskCache.shared.setLiveProtectedKeysProvider {
+            Self.liveStateBox.protectedKeys()
+        }
+        registerAudioSessionObservers()
+    }
+
+    private func registerAudioSessionObservers() {
+        interruptionObserver = NotificationCenter.default.addObserver(
+            forName: AVAudioSession.interruptionNotification,
+            object: AVAudioSession.sharedInstance(),
+            queue: .main
+        ) { [weak self] note in
+            let typeRaw = note.userInfo?[AVAudioSessionInterruptionTypeKey] as? UInt
+            let optionsRaw = note.userInfo?[AVAudioSessionInterruptionOptionKey] as? UInt ?? 0
+            Task { @MainActor [weak self] in
+                guard let self, let typeRaw,
+                      let type = AVAudioSession.InterruptionType(rawValue: typeRaw) else {
+                    return
+                }
+                let options = AVAudioSession.InterruptionOptions(rawValue: optionsRaw)
+                self.handleAudioSessionInterruption(type: type, options: options)
+            }
+        }
+
+        routeChangeObserver = NotificationCenter.default.addObserver(
+            forName: AVAudioSession.routeChangeNotification,
+            object: AVAudioSession.sharedInstance(),
+            queue: .main
+        ) { [weak self] note in
+            let reasonRaw = note.userInfo?[AVAudioSessionRouteChangeReasonKey] as? UInt
+            Task { @MainActor [weak self] in
+                guard let self, let reasonRaw,
+                      let reason = AVAudioSession.RouteChangeReason(rawValue: reasonRaw) else {
+                    return
+                }
+                if reason == .oldDeviceUnavailable {
+                    self.wasPlayingBeforeInterruption = false
+                    if self.isActive && self.isPlaying {
+                        self.pausePreservingPositionIfPlaying()
+                    }
+                }
+            }
+        }
+    }
+
+    private func handleAudioSessionInterruption(
+        type: AVAudioSession.InterruptionType,
+        options: AVAudioSession.InterruptionOptions
+    ) {
+        guard isActive else {
+            wasPlayingBeforeInterruption = false
+            return
+        }
+        switch type {
+        case .began:
+            wasPlayingBeforeInterruption = isPlaying
+            if isPlaying {
+                transportActionEpoch &+= 1
+                isPerformingLoopPause = false
+                isSeeking = false
+                player?.pause()
+                isPlaying = false
+                updateNowPlayingMetadata()
+            }
+        case .ended:
+            let shouldResume = wasPlayingBeforeInterruption && options.contains(.shouldResume)
+            wasPlayingBeforeInterruption = false
+            if shouldResume && !isPlaying {
+                togglePauseResume()
+            }
+        @unknown default:
+            break
+        }
     }
 
     public func isPlayingArticle(_ articleId: String) -> Bool {
@@ -250,7 +378,7 @@ public final class AudioTrackPlayer: NSObject, ObservableObject {
         bearerToken: String,
         traceId: String? = nil
     ) {
-        SpeechService.shared.stop()
+        SpeechService.shared.stop(resumePausedAudioTrack: false)
         previewAudioPlayer?.stop()
         previewAudioPlayer = nil
 
@@ -272,8 +400,12 @@ public final class AudioTrackPlayer: NSObject, ObservableObject {
         let resolvedOrigin = ServerOriginGuard.canonicalOrigin(for: serverBaseURL)
         let scopedKey = AudioDiskCache.scopedCacheKey(for: article.audioCacheKey, origin: resolvedOrigin)
 
-        // Fast-path: if already loaded for the exact same origin + article revision, just seek to the requested sentence!
-        if isActive, activeCacheKey == scopedKey, player?.currentItem != nil {
+        // Fast-path: if already loaded with a healthy AVPlayerItem for the exact same origin + article revision, just seek!
+        if isActive,
+           activeCacheKey == scopedKey,
+           let currentItem = player?.currentItem,
+           currentItem.status != .failed,
+           currentItem.error == nil {
             timeline = builtTimeline
             queueTotal = builtTimeline.count
             seekToQueueIndex(targetIdx, autoPlay: true)
@@ -281,11 +413,14 @@ public final class AudioTrackPlayer: NSObject, ObservableObject {
         }
 
         tearDownPlayerOnly()
-        playbackEpoch &+= 1
-        let currentEpoch = playbackEpoch
+        playerItemEpoch &+= 1
+        transportActionEpoch &+= 1
+        let currentItemEpoch = playerItemEpoch
+        let currentActionEpoch = transportActionEpoch
         let trace = traceId ?? AppDiagnostics.newTraceId()
         sessionTraceId = trace
         lastPlaybackError = nil
+        wasPlayingBeforeInterruption = false
 
         let cachedLocalURL = AudioDiskCache.shared.cachedFileURL(for: article.audioCacheKey, origin: resolvedOrigin, touchAccessDate: true)
         let remoteURL = Self.resolveRemoteAudioURL(article: article, serverBaseURL: serverBaseURL)
@@ -294,6 +429,15 @@ public final class AudioTrackPlayer: NSObject, ObservableObject {
             lastPlaybackError = "当前文章暂无可播放音轨"
             return
         }
+
+        rebuildContext = PlaybackRebuildContext(
+            article: article,
+            serverBaseURL: serverBaseURL,
+            bearerToken: bearerToken,
+            resolvedOrigin: resolvedOrigin,
+            remoteURL: remoteURL,
+            didAttemptRemoteFallbackAfterCacheFailure: false
+        )
 
         configureAudioSessionForTrack(traceId: trace)
         setupRemoteTransportCommandsIfNeeded()
@@ -311,18 +455,69 @@ public final class AudioTrackPlayer: NSObject, ObservableObject {
         playbackSpeed = Self.clampSpeed(preferredSpeed)
         isLoopingSentence = false
         isPerformingLoopPause = false
+        isSeeking = false
         isActive = true
+        isCurrentItemFromLocalCache = (cachedLocalURL != nil)
         isBuffering = (cachedLocalURL == nil)
         isPlaying = true
+        syncRemoteCommandCenterState()
 
         let initialSeekMs = builtTimeline[targetIdx].startMs
         clock.currentTimeMs = initialSeekMs
         clock.durationMs = max(builtTimeline.last?.endMs ?? 0, (article.durationSec ?? 0) * 1000)
 
+        mountAndStartAVPlayer(
+            cachedLocalURL: cachedLocalURL,
+            remoteURL: remoteURL,
+            article: article,
+            resolvedOrigin: resolvedOrigin,
+            scopedKey: scopedKey,
+            serverBaseURL: serverBaseURL,
+            bearerToken: bearerToken,
+            initialSeekMs: initialSeekMs,
+            autoPlay: true,
+            itemEpoch: currentItemEpoch,
+            actionEpoch: currentActionEpoch,
+            trace: trace
+        )
+
+        updateNowPlayingMetadata()
+        AppDiagnostics.logger.log(
+            .info,
+            module: "speech",
+            event: "track_started",
+            traceId: trace,
+            fields: [
+                "article_ref": .string(AppDiagnostics.shortRef(article.id)),
+                "audio_source": .string(AppDiagnostics.safeLabel(audioSource.rawValue.isEmpty ? "external" : audioSource.rawValue)),
+                "from_cache": .bool(cachedLocalURL != nil),
+                "sentence_count": .integer(Int64(builtTimeline.count)),
+                "start_index": .integer(Int64(targetIdx)),
+                "speed_x100": .integer(Int64((playbackSpeed * 100).rounded())),
+            ]
+        )
+    }
+
+    private func mountAndStartAVPlayer(
+        cachedLocalURL: URL?,
+        remoteURL: URL?,
+        article: ReadArticle,
+        resolvedOrigin: String?,
+        scopedKey: String,
+        serverBaseURL: String,
+        bearerToken: String,
+        initialSeekMs: Int,
+        autoPlay: Bool,
+        itemEpoch: UInt64,
+        actionEpoch: UInt64,
+        trace: String
+    ) {
         let asset: AVURLAsset
         if let localURL = cachedLocalURL {
+            isCurrentItemFromLocalCache = true
             asset = AVURLAsset(url: localURL)
         } else if let rURL = remoteURL {
+            isCurrentItemFromLocalCache = false
             var headers: [String: String] = [:]
             let safeBearer = Self.audioBearer(for: rURL, articleId: article.id, serverBaseURL: serverBaseURL, token: bearerToken)
             if !safeBearer.isEmpty {
@@ -332,9 +527,11 @@ public final class AudioTrackPlayer: NSObject, ObservableObject {
                 url: rURL,
                 options: headers.isEmpty ? nil : ["AVURLAssetHTTPHeaderFieldsKey": headers]
             )
-            // Trigger background atomic download into AudioDiskCache so next play & offline commute are 0-traffic instant!
+            // Trigger cancellable background atomic download into AudioDiskCache so next play & offline commute are 0-traffic instant!
             let aid = article.audioCacheKey
-            Task.detached(priority: .utility) {
+            backgroundCacheDownloadTask?.cancel()
+            backgroundCacheDownloadTask = Task.detached(priority: .utility) {
+                guard !Task.isCancelled else { return }
                 _ = try? await AudioDiskCache.shared.downloadAndCacheIfNeeded(
                     articleId: aid,
                     origin: resolvedOrigin,
@@ -356,44 +553,85 @@ public final class AudioTrackPlayer: NSObject, ObservableObject {
         avPlayer.automaticallyWaitsToMinimizeStalling = (cachedLocalURL == nil)
         self.player = avPlayer
 
-        observePlayerItem(item, player: avPlayer, epoch: currentEpoch, initialSeekMs: initialSeekMs, traceId: trace)
-        attachPeriodicTimeObserver(to: avPlayer, epoch: currentEpoch)
+        observePlayerItem(item, player: avPlayer, itemEpoch: itemEpoch, initialSeekMs: initialSeekMs, traceId: trace)
+        attachPeriodicTimeObserver(to: avPlayer, itemEpoch: itemEpoch)
 
         if initialSeekMs > 0 {
+            isSeeking = true
             let targetTime = CMTime(value: Int64(initialSeekMs), timescale: 1000)
             avPlayer.seek(to: targetTime, toleranceBefore: .zero, toleranceAfter: .zero) { [weak self] _ in
                 Task { @MainActor [weak self] in
-                    guard let self, self.playbackEpoch == currentEpoch, self.isPlaying else { return }
-                    self.player?.playImmediately(atRate: self.playbackSpeed)
+                    guard let self,
+                          self.playerItemEpoch == itemEpoch,
+                          self.transportActionEpoch == actionEpoch,
+                          self.isActive else { return }
+                    self.isSeeking = false
+                    if autoPlay && self.isPlaying {
+                        self.player?.playImmediately(atRate: self.playbackSpeed)
+                    }
                     self.updateNowPlayingMetadata()
                 }
             }
-        } else {
+        } else if autoPlay {
+            isSeeking = false
             avPlayer.playImmediately(atRate: playbackSpeed)
         }
+    }
 
-        updateNowPlayingMetadata()
-        AppDiagnostics.logger.log(
-            .info,
-            module: "speech",
-            event: "track_started",
-            traceId: trace,
-            fields: [
-                "article_ref": .string(AppDiagnostics.shortRef(article.id)),
-                "audio_source": .string(AppDiagnostics.safeLabel(audioSource.rawValue.isEmpty ? "external" : audioSource.rawValue)),
-                "from_cache": .bool(cachedLocalURL != nil),
-                "sentence_count": .integer(Int64(builtTimeline.count)),
-                "start_index": .integer(Int64(targetIdx)),
-                "speed_x100": .integer(Int64((playbackSpeed * 100).rounded())),
-            ]
+    private func rebuildAndRetryCurrentTrack(forceRemoteOnly: Bool) -> Bool {
+        guard isActive, let ctx = rebuildContext, !timeline.isEmpty else { return false }
+        let savedTimeline = timeline
+        let savedIdx = max(0, min(savedTimeline.count - 1, queueIndex))
+        let resumeMs = max(savedTimeline[savedIdx].startMs, clock.currentTimeMs)
+        let scopedKey = activeCacheKey ?? AudioDiskCache.scopedCacheKey(for: ctx.article.audioCacheKey, origin: ctx.resolvedOrigin)
+
+        let cachedLocalURL: URL? = forceRemoteOnly
+            ? nil
+            : AudioDiskCache.shared.cachedFileURL(for: ctx.article.audioCacheKey, origin: ctx.resolvedOrigin, touchAccessDate: true)
+        guard cachedLocalURL != nil || ctx.remoteURL != nil else { return false }
+
+        tearDownPlayerOnly(keepTimeline: true)
+        timeline = savedTimeline
+        playerItemEpoch &+= 1
+        transportActionEpoch &+= 1
+        let currentItemEpoch = playerItemEpoch
+        let currentActionEpoch = transportActionEpoch
+        let trace = sessionTraceId ?? AppDiagnostics.newTraceId()
+        sessionTraceId = trace
+        lastPlaybackError = nil
+        isPerformingLoopPause = false
+        isSeeking = false
+        isBuffering = (cachedLocalURL == nil)
+        isPlaying = true
+        configureAudioSessionForTrack(traceId: trace)
+        syncRemoteCommandCenterState()
+
+        mountAndStartAVPlayer(
+            cachedLocalURL: cachedLocalURL,
+            remoteURL: ctx.remoteURL,
+            article: ctx.article,
+            resolvedOrigin: ctx.resolvedOrigin,
+            scopedKey: scopedKey,
+            serverBaseURL: ctx.serverBaseURL,
+            bearerToken: ctx.bearerToken,
+            initialSeekMs: resumeMs,
+            autoPlay: true,
+            itemEpoch: currentItemEpoch,
+            actionEpoch: currentActionEpoch,
+            trace: trace
         )
+        updateNowPlayingMetadata()
+        return true
     }
 
     public func togglePauseResume() {
-        guard isActive, let player else { return }
+        guard isActive else { return }
         if isPlaying {
-            playbackEpoch &+= 1
+            guard let player else { return }
+            transportActionEpoch &+= 1
             isPerformingLoopPause = false
+            isSeeking = false
+            wasPlayingBeforeInterruption = false
             player.pause()
             isPlaying = false
             updateNowPlayingMetadata()
@@ -408,12 +646,22 @@ public final class AudioTrackPlayer: NSObject, ObservableObject {
                 ]
             )
         } else {
-            playbackEpoch &+= 1
-            let currentEpoch = playbackEpoch
+            if player == nil || player?.currentItem == nil || player?.currentItem?.status == .failed || player?.currentItem?.error != nil {
+                if rebuildAndRetryCurrentTrack(forceRemoteOnly: false) {
+                    return
+                }
+            }
+            guard let player else { return }
+            transportActionEpoch &+= 1
             isPerformingLoopPause = false
+            isSeeking = false
+            lastPlaybackError = nil
             configureAudioSessionForTrack(traceId: sessionTraceId)
-            attachPeriodicTimeObserverIfNeeded(epoch: currentEpoch)
+            if timeObserverToken == nil {
+                attachPeriodicTimeObserver(to: player, itemEpoch: playerItemEpoch)
+            }
             isPlaying = true
+            syncRemoteCommandCenterState()
             player.playImmediately(atRate: playbackSpeed)
             updateNowPlayingMetadata()
             AppDiagnostics.logger.log(
@@ -522,7 +770,7 @@ public final class AudioTrackPlayer: NSObject, ObservableObject {
     /// Plays a short preview audio buffer (e.g., Deepgram Aura-2 voice sample in Settings) without touching article state.
     public func playPreviewAudioData(_ data: Data) throws {
         stop()
-        SpeechService.shared.stop()
+        SpeechService.shared.stop(resumePausedAudioTrack: false)
         configureAudioSessionForTrack(traceId: nil)
         let audioPlayer = try AVAudioPlayer(data: data)
         audioPlayer.prepareToPlay()
@@ -538,17 +786,31 @@ public final class AudioTrackPlayer: NSObject, ObservableObject {
     // MARK: - Private Implementation
 
     private func seekToQueueIndex(_ idx: Int, autoPlay: Bool) {
-        guard idx >= 0, idx < timeline.count, let player else { return }
-        playbackEpoch &+= 1
-        let currentEpoch = playbackEpoch
+        guard idx >= 0, idx < timeline.count else { return }
+        if player == nil || player?.currentItem == nil || player?.currentItem?.status == .failed || player?.currentItem?.error != nil {
+            queueIndex = idx
+            activeSentenceId = timeline[idx].id
+            activeParagraphIndex = timeline[idx].paragraphIndex
+            clock.currentTimeMs = timeline[idx].startMs
+            if autoPlay && rebuildAndRetryCurrentTrack(forceRemoteOnly: false) {
+                return
+            }
+        }
+        guard let player else { return }
+        transportActionEpoch &+= 1
+        let currentItemEpoch = playerItemEpoch
+        let currentActionEpoch = transportActionEpoch
         isPerformingLoopPause = false
+        isSeeking = true
 
         let targetItem = timeline[idx]
         if queueIndex != idx { queueIndex = idx }
         if activeSentenceId != targetItem.id { activeSentenceId = targetItem.id }
         if activeParagraphIndex != targetItem.paragraphIndex { activeParagraphIndex = targetItem.paragraphIndex }
         clock.currentTimeMs = targetItem.startMs
-        attachPeriodicTimeObserverIfNeeded(epoch: currentEpoch)
+        if timeObserverToken == nil {
+            attachPeriodicTimeObserver(to: player, itemEpoch: currentItemEpoch)
+        }
 
         let cmTarget = CMTime(value: Int64(targetItem.startMs), timescale: 1000)
         if autoPlay {
@@ -557,7 +819,11 @@ public final class AudioTrackPlayer: NSObject, ObservableObject {
         }
         player.seek(to: cmTarget, toleranceBefore: .zero, toleranceAfter: .zero) { [weak self] _ in
             Task { @MainActor [weak self] in
-                guard let self, self.playbackEpoch == currentEpoch else { return }
+                guard let self,
+                      self.playerItemEpoch == currentItemEpoch,
+                      self.transportActionEpoch == currentActionEpoch,
+                      self.isActive else { return }
+                self.isSeeking = false
                 if autoPlay && self.isPlaying {
                     self.player?.playImmediately(atRate: self.playbackSpeed)
                 }
@@ -582,8 +848,13 @@ public final class AudioTrackPlayer: NSObject, ObservableObject {
         let prevTotal = queueTotal
         let prevIdx = queueIndex
 
-        playbackEpoch &+= 1
+        playerItemEpoch &+= 1
+        transportActionEpoch &+= 1
         isPerformingLoopPause = false
+        isSeeking = false
+        wasPlayingBeforeInterruption = false
+        rebuildContext = nil
+        isCurrentItemFromLocalCache = false
         tearDownPlayerOnly()
 
         isActive = false
@@ -603,6 +874,7 @@ public final class AudioTrackPlayer: NSObject, ObservableObject {
         clock.durationMs = 0
         sessionTraceId = nil
         MPNowPlayingInfoCenter.default().nowPlayingInfo = nil
+        syncRemoteCommandCenterState()
 
         if wasActive {
             AppDiagnostics.logger.log(
@@ -618,9 +890,13 @@ public final class AudioTrackPlayer: NSObject, ObservableObject {
         }
     }
 
-    private func tearDownPlayerOnly() {
+    private func tearDownPlayerOnly(keepTimeline: Bool = false) {
+        backgroundCacheDownloadTask?.cancel()
+        backgroundCacheDownloadTask = nil
         statusObservation?.invalidate()
         statusObservation = nil
+        timeControlObservation?.invalidate()
+        timeControlObservation = nil
         if let obs = itemEndObserver {
             NotificationCenter.default.removeObserver(obs)
             itemEndObserver = nil
@@ -633,16 +909,62 @@ public final class AudioTrackPlayer: NSObject, ObservableObject {
             player.removeTimeObserver(token)
         }
         timeObserverToken = nil
+        isSeeking = false
         player?.pause()
         player?.replaceCurrentItem(with: nil)
         player = nil
-        timeline = []
+        if !keepTimeline {
+            timeline = []
+        }
+    }
+
+    private func handlePlayerItemFailure(error: Error?, itemEpoch: UInt64, traceId: String) {
+        guard playerItemEpoch == itemEpoch, isActive else { return }
+
+        // If a cached local file is corrupt/unplayable, evict it from AudioDiskCache and transparently retry once via remoteURL!
+        if isCurrentItemFromLocalCache,
+           var ctx = rebuildContext,
+           !ctx.didAttemptRemoteFallbackAfterCacheFailure,
+           ctx.remoteURL != nil {
+            ctx.didAttemptRemoteFallbackAfterCacheFailure = true
+            rebuildContext = ctx
+            AudioDiskCache.shared.removeCachedAudio(articleId: ctx.article.audioCacheKey, origin: ctx.resolvedOrigin)
+            AppDiagnostics.logger.log(
+                .warning,
+                module: "speech",
+                event: "cache_corrupt_fallback_remote",
+                traceId: traceId,
+                fields: [
+                    "article_ref": .string(AppDiagnostics.shortRef(ctx.article.id)),
+                ]
+            )
+            if rebuildAndRetryCurrentTrack(forceRemoteOnly: true) {
+                return
+            }
+        }
+
+        isBuffering = false
+        isPlaying = false
+        isSeeking = false
+        lastPlaybackError = "音轨加载失败，请检查网络或重试"
+        updateNowPlayingMetadata()
+        if let error {
+            AppDiagnostics.logger.log(
+                .error,
+                module: "speech",
+                event: "track_failed",
+                traceId: traceId,
+                fields: AppDiagnostics.errorFields(error, extra: [
+                    "article_ref": .string(AppDiagnostics.shortRef(activeArticleId ?? "")),
+                ])
+            )
+        }
     }
 
     private func observePlayerItem(
         _ item: AVPlayerItem,
         player: AVPlayer,
-        epoch: UInt64,
+        itemEpoch: UInt64,
         initialSeekMs: Int,
         traceId: String
     ) {
@@ -651,7 +973,7 @@ public final class AudioTrackPlayer: NSObject, ObservableObject {
             let err = observedItem.error
             let rawDurSec = CMTimeGetSeconds(observedItem.duration)
             Task { @MainActor [weak self] in
-                guard let self, self.playbackEpoch == epoch else { return }
+                guard let self, self.playerItemEpoch == itemEpoch else { return }
                 switch st {
                 case .readyToPlay:
                     self.isBuffering = false
@@ -660,25 +982,48 @@ public final class AudioTrackPlayer: NSObject, ObservableObject {
                     }
                     self.updateNowPlayingMetadata()
                 case .failed:
-                    self.isBuffering = false
-                    self.isPlaying = false
-                    self.lastPlaybackError = "音轨加载失败，请检查网络或重试"
-                    if let err {
-                        AppDiagnostics.logger.log(
-                            .error,
-                            module: "speech",
-                            event: "track_failed",
-                            traceId: traceId,
-                            fields: AppDiagnostics.errorFields(err, extra: [
-                                "article_ref": .string(AppDiagnostics.shortRef(self.activeArticleId ?? "")),
-                            ])
-                        )
-                    }
+                    self.handlePlayerItemFailure(error: err, itemEpoch: itemEpoch, traceId: traceId)
                 case .unknown:
                     break
                 @unknown default:
                     break
                 }
+            }
+        }
+
+        timeControlObservation = player.observe(\.timeControlStatus, options: [.new]) { [weak self] observedPlayer, _ in
+            let tcStatus = observedPlayer.timeControlStatus
+            Task { @MainActor [weak self] in
+                guard let self, self.playerItemEpoch == itemEpoch, self.isActive else { return }
+                switch tcStatus {
+                case .waitingToPlayAtSpecifiedRate:
+                    if !self.isBuffering { self.isBuffering = true }
+                    self.updateNowPlayingMetadata()
+                case .playing:
+                    if self.isBuffering { self.isBuffering = false }
+                    if !self.isPlaying { self.isPlaying = true }
+                    self.updateNowPlayingMetadata()
+                case .paused:
+                    if self.isBuffering { self.isBuffering = false }
+                    if !self.isPerformingLoopPause && !self.isSeeking && self.isPlaying {
+                        self.isPlaying = false
+                    }
+                    self.updateNowPlayingMetadata()
+                @unknown default:
+                    break
+                }
+            }
+        }
+
+        itemFailedObserver = NotificationCenter.default.addObserver(
+            forName: .AVPlayerItemFailedToPlayToEndTime,
+            object: item,
+            queue: .main
+        ) { [weak self] note in
+            let err = (note.userInfo?[AVPlayerItemFailedToPlayToEndTimeErrorKey] as? Error)
+            Task { @MainActor [weak self] in
+                guard let self, self.playerItemEpoch == itemEpoch, self.isActive else { return }
+                self.handlePlayerItemFailure(error: err, itemEpoch: itemEpoch, traceId: traceId)
             }
         }
 
@@ -688,9 +1033,9 @@ public final class AudioTrackPlayer: NSObject, ObservableObject {
             queue: .main
         ) { [weak self] _ in
             Task { @MainActor [weak self] in
-                guard let self, self.playbackEpoch == epoch, self.isActive else { return }
+                guard let self, self.playerItemEpoch == itemEpoch, self.isActive else { return }
                 if self.isLoopingSentence && !self.timeline.isEmpty {
-                    self.triggerLoopReplayForCurrentSentence(epoch: epoch)
+                    self.triggerLoopReplayForCurrentSentence(itemEpoch: itemEpoch)
                 } else {
                     self.stop(completedNaturally: true)
                 }
@@ -698,29 +1043,28 @@ public final class AudioTrackPlayer: NSObject, ObservableObject {
         }
     }
 
-    private func attachPeriodicTimeObserverIfNeeded(epoch: UInt64) {
-        guard let player else { return }
+    private func attachPeriodicTimeObserver(to player: AVPlayer, itemEpoch: UInt64) {
         if let token = timeObserverToken {
             player.removeTimeObserver(token)
             timeObserverToken = nil
         }
-        attachPeriodicTimeObserver(to: player, epoch: epoch)
-    }
-
-    private func attachPeriodicTimeObserver(to player: AVPlayer, epoch: UInt64) {
         let interval = CMTime(value: 50, timescale: 1000) // 50ms precision for crisp loop boundaries
         timeObserverToken = player.addPeriodicTimeObserver(forInterval: interval, queue: .main) { [weak self] cmTime in
             let sec = CMTimeGetSeconds(cmTime)
             guard sec.isFinite, sec >= 0 else { return }
             let ms = Int((sec * 1000.0).rounded())
             Task { @MainActor [weak self] in
-                guard let self, self.playbackEpoch == epoch, self.isActive, !self.isPerformingLoopPause else { return }
-                self.handlePlaybackTick(ms: ms, epoch: epoch)
+                guard let self,
+                      self.playerItemEpoch == itemEpoch,
+                      self.isActive,
+                      !self.isPerformingLoopPause,
+                      !self.isSeeking else { return }
+                self.handlePlaybackTick(ms: ms, itemEpoch: itemEpoch)
             }
         }
     }
 
-    private func handlePlaybackTick(ms: Int, epoch: UInt64) {
+    private func handlePlaybackTick(ms: Int, itemEpoch: UInt64) {
         clock.currentTimeMs = ms
         guard !timeline.isEmpty, queueIndex >= 0, queueIndex < timeline.count else { return }
 
@@ -730,7 +1074,7 @@ public final class AudioTrackPlayer: NSObject, ObservableObject {
             activeItem: currentItem,
             isLooping: isLoopingSentence
         ) {
-            triggerLoopReplayForCurrentSentence(epoch: epoch)
+            triggerLoopReplayForCurrentSentence(itemEpoch: itemEpoch)
             return
         }
 
@@ -747,12 +1091,14 @@ public final class AudioTrackPlayer: NSObject, ObservableObject {
         }
     }
 
-    private func triggerLoopReplayForCurrentSentence(epoch: UInt64) {
+    private func triggerLoopReplayForCurrentSentence(itemEpoch: UInt64) {
         guard !isPerformingLoopPause,
               queueIndex >= 0,
               queueIndex < timeline.count,
               let player else { return }
 
+        transportActionEpoch &+= 1
+        let loopActionEpoch = transportActionEpoch
         isPerformingLoopPause = true
         let targetStartMs = timeline[queueIndex].startMs
         player.pause()
@@ -761,7 +1107,8 @@ public final class AudioTrackPlayer: NSObject, ObservableObject {
             // Gentle ~350ms breath pause before replaying the looped sentence
             try? await Task.sleep(nanoseconds: 350_000_000)
             guard let self,
-                  self.playbackEpoch == epoch,
+                  self.playerItemEpoch == itemEpoch,
+                  self.transportActionEpoch == loopActionEpoch,
                   self.isActive,
                   self.isPlaying else {
                 return
@@ -773,11 +1120,19 @@ public final class AudioTrackPlayer: NSObject, ObservableObject {
             }
             let seekTime = CMTime(value: Int64(targetStartMs), timescale: 1000)
             self.clock.currentTimeMs = targetStartMs
+            self.isSeeking = true
             self.player?.seek(to: seekTime, toleranceBefore: .zero, toleranceAfter: .zero) { [weak self] _ in
                 Task { @MainActor [weak self] in
-                    guard let self, self.playbackEpoch == epoch, self.isActive, self.isPlaying else { return }
+                    guard let self,
+                          self.playerItemEpoch == itemEpoch,
+                          self.transportActionEpoch == loopActionEpoch,
+                          self.isActive else { return }
+                    self.isSeeking = false
                     self.isPerformingLoopPause = false
-                    self.player?.playImmediately(atRate: self.playbackSpeed)
+                    if self.isPlaying {
+                        self.player?.playImmediately(atRate: self.playbackSpeed)
+                    }
+                    self.updateNowPlayingMetadata()
                 }
             }
         }
@@ -816,6 +1171,19 @@ public final class AudioTrackPlayer: NSObject, ObservableObject {
         MPNowPlayingInfoCenter.default().nowPlayingInfo = info
     }
 
+    /// Synchronizes `MPRemoteCommandCenter` `.isEnabled` flags with `isActive || SpeechService.shared.isQueueActive`.
+    public func syncRemoteCommandCenterState() {
+        setupRemoteTransportCommandsIfNeeded()
+        let enabled = isActive || SpeechService.shared.isQueueActive
+        Self.liveStateBox.setActionableTransport(enabled)
+        let center = MPRemoteCommandCenter.shared()
+        center.playCommand.isEnabled = enabled
+        center.pauseCommand.isEnabled = enabled
+        center.togglePlayPauseCommand.isEnabled = enabled
+        center.nextTrackCommand.isEnabled = enabled
+        center.previousTrackCommand.isEnabled = enabled
+    }
+
     /// Registers `MPRemoteCommandCenter` handlers using strictly `nonisolated` closures that hop via `Task { @MainActor in ... }`
     /// so non-main-queue system media callbacks NEVER trigger a Swift 6 `@MainActor` isolation SIGTRAP!
     private func setupRemoteTransportCommandsIfNeeded() {
@@ -826,44 +1194,69 @@ public final class AudioTrackPlayer: NSObject, ObservableObject {
 
     nonisolated private static func installNonisolatedRemoteCommands() {
         let center = MPRemoteCommandCenter.shared()
-        center.playCommand.isEnabled = true
-        center.pauseCommand.isEnabled = true
-        center.togglePlayPauseCommand.isEnabled = true
-        center.nextTrackCommand.isEnabled = true
-        center.previousTrackCommand.isEnabled = true
+        center.playCommand.isEnabled = false
+        center.pauseCommand.isEnabled = false
+        center.togglePlayPauseCommand.isEnabled = false
+        center.nextTrackCommand.isEnabled = false
+        center.previousTrackCommand.isEnabled = false
 
         center.playCommand.addTarget { _ in
+            guard liveStateBox.hasActionableTransport() else { return .noActionableNowPlayingItem }
             Task { @MainActor in
                 let p = AudioTrackPlayer.shared
-                if p.isActive && !p.isPlaying { p.togglePauseResume() }
+                if p.isActive {
+                    if !p.isPlaying { p.togglePauseResume() }
+                } else if SpeechService.shared.isQueueActive && SpeechService.shared.isPaused {
+                    SpeechService.shared.togglePauseResume()
+                }
             }
             return .success
         }
         center.pauseCommand.addTarget { _ in
+            guard liveStateBox.hasActionableTransport() else { return .noActionableNowPlayingItem }
             Task { @MainActor in
                 let p = AudioTrackPlayer.shared
-                if p.isActive && p.isPlaying { p.togglePauseResume() }
+                if p.isActive {
+                    if p.isPlaying { p.togglePauseResume() }
+                } else if SpeechService.shared.isQueueActive && !SpeechService.shared.isPaused {
+                    SpeechService.shared.togglePauseResume()
+                }
             }
             return .success
         }
         center.togglePlayPauseCommand.addTarget { _ in
+            guard liveStateBox.hasActionableTransport() else { return .noActionableNowPlayingItem }
             Task { @MainActor in
                 let p = AudioTrackPlayer.shared
-                if p.isActive { p.togglePauseResume() }
+                if p.isActive {
+                    p.togglePauseResume()
+                } else if SpeechService.shared.isQueueActive {
+                    SpeechService.shared.togglePauseResume()
+                }
             }
             return .success
         }
         center.nextTrackCommand.addTarget { _ in
+            guard liveStateBox.hasActionableTransport() else { return .noActionableNowPlayingItem }
             Task { @MainActor in
                 let p = AudioTrackPlayer.shared
-                if p.isActive { p.nextSentence() }
+                if p.isActive {
+                    p.nextSentence()
+                } else if SpeechService.shared.isQueueActive {
+                    SpeechService.shared.nextSentence()
+                }
             }
             return .success
         }
         center.previousTrackCommand.addTarget { _ in
+            guard liveStateBox.hasActionableTransport() else { return .noActionableNowPlayingItem }
             Task { @MainActor in
                 let p = AudioTrackPlayer.shared
-                if p.isActive { p.previousSentence() }
+                if p.isActive {
+                    p.previousSentence()
+                } else if SpeechService.shared.isQueueActive {
+                    SpeechService.shared.previousSentence()
+                }
             }
             return .success
         }

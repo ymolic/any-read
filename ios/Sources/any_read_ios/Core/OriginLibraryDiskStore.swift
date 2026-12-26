@@ -174,17 +174,24 @@ public enum OriginLibraryDiskStore {
                 guard let sArt = snapById[gArt.id] else { return gArt }
                 if sArt.updatedAt > gArt.updatedAt {
                     var newer = sArt
-                    if gArt.readProgress > newer.readProgress {
-                        newer.readProgress = gArt.readProgress
-                        newer.lastParagraphIndex = max(newer.lastParagraphIndex, gArt.lastParagraphIndex)
-                    }
                     if !newer.hasBodyLoaded && gArt.hasBodyLoaded {
                         newer.paragraphs = gArt.paragraphs
                         newer.annotations = gArt.annotations
                     }
                     return newer
+                } else if gArt.updatedAt > sArt.updatedAt {
+                    var newer = gArt
+                    if !newer.hasBodyLoaded && sArt.hasBodyLoaded {
+                        newer.paragraphs = sArt.paragraphs
+                        newer.annotations = sArt.annotations
+                    }
+                    return newer
                 } else {
                     var newer = gArt
+                    if sArt.readProgress > newer.readProgress {
+                        newer.readProgress = sArt.readProgress
+                        newer.lastParagraphIndex = max(newer.lastParagraphIndex, sArt.lastParagraphIndex)
+                    }
                     if !newer.hasBodyLoaded && sArt.hasBodyLoaded {
                         newer.paragraphs = sArt.paragraphs
                         newer.annotations = sArt.annotations
@@ -242,6 +249,7 @@ public enum OriginLibraryDiskStore {
         let hadManifest = (manifest != nil)
 
         var maxSeq: UInt64 = manifest?.writeSequence ?? 0
+        var didMutateOrMigrate = false
         var localArticles: [ReadArticle] = readJSONChecked(
             localArticlesURL(in: storeDir),
             target: "local_articles",
@@ -250,6 +258,9 @@ public enum OriginLibraryDiskStore {
 
         if let manifest {
             let globalOwner = normalizeBucketOrigin(manifest.globalFilesOwnerOrigin)
+            if globalOwner != targetKey {
+                didMutateOrMigrate = true
+            }
             let ownerSnap: PerOriginLibrarySnapshot? = readValidatedSnapshot(
                 for: globalOwner,
                 in: storeDir,
@@ -285,9 +296,11 @@ public enum OriginLibraryDiskStore {
                         nowMs: nowMs
                     )
                     try? writeAtomic(salvaged, to: originSnapshotURL(for: globalOwner, in: storeDir))
+                    didMutateOrMigrate = true
                 }
             }
         } else {
+            didMutateOrMigrate = true
             // One-time upgrade from pre-manifest store (<= v0.5.4 / 254e3f9) or deleted manifest:
             let legacyOwner: String = {
                 if let hint = legacyTokenOriginHint, !hint.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
@@ -341,6 +354,9 @@ public enum OriginLibraryDiskStore {
         if let targetSnap, targetSnap.writeSequence > maxSeq {
             maxSeq = targetSnap.writeSequence
         }
+        if targetSnap == nil {
+            didMutateOrMigrate = true
+        }
 
         let assembledArticles = assembleWorkingArticles(
             remoteArticles: targetSnap?.remoteArticles ?? [],
@@ -350,15 +366,18 @@ public enum OriginLibraryDiskStore {
         )
         let assembledVocab = targetSnap?.vocabItems ?? []
 
-        maxSeq &+= 1
-        _ = try? persistStateSynchronously(
-            storeDir: storeDir,
-            ownerOriginKey: targetKey,
-            articles: assembledArticles,
-            vocabItems: assembledVocab,
-            sequence: maxSeq,
-            nowMs: nowMs
-        )
+        // Skip redundant 5-file rewrite on steady-state cold start when manifest already owns `targetKey` and no salvage occurred
+        if didMutateOrMigrate {
+            maxSeq &+= 1
+            _ = try? persistStateSynchronously(
+                storeDir: storeDir,
+                ownerOriginKey: targetKey,
+                articles: assembledArticles,
+                vocabItems: assembledVocab,
+                sequence: maxSeq,
+                nowMs: nowMs
+            )
+        }
 
         return LibraryBootstrapResult(
             ownerOriginKey: targetKey,
@@ -509,6 +528,57 @@ public enum OriginLibraryDiskStore {
         localSnap.updatedAtMs = nowMs
         try? writeAtomic(localSnap, to: originSnapshotURL(for: ServerOriginGuard.localUnboundBucketKey, in: storeDir))
         return promoted
+    }
+
+    /// Purges a signed-out origin's persisted remote articles and vocabulary snapshot from disk while preserving
+    /// user-created offline `local_*` articles, and reconciles global mirror files if `activeOwnerKey` matches.
+    public static func purgeSignedOutOriginSynchronously(
+        storeDir: URL,
+        signedOutOriginKey: String?,
+        activeOwnerKey: String,
+        preservedArticles: [ReadArticle],
+        sequence: UInt64,
+        nowMs: Int64 = Int64(Date().timeIntervalSince1970 * 1000)
+    ) {
+        let userLocals = extractUserLocalArticles(from: preservedArticles)
+        try? writeAtomic(userLocals, to: localArticlesURL(in: storeDir))
+
+        if let rawSignedOut = signedOutOriginKey,
+           !rawSignedOut.isEmpty {
+            let normSignedOut = normalizeBucketOrigin(rawSignedOut)
+            if normSignedOut != ServerOriginGuard.localUnboundBucketKey {
+                let emptyTombstone = PerOriginLibrarySnapshot(
+                    origin: normSignedOut,
+                    writeSequence: sequence,
+                    updatedAtMs: nowMs,
+                    remoteArticles: [],
+                    vocabItems: []
+                )
+                try? writeAtomic(emptyTombstone, to: originSnapshotURL(for: normSignedOut, in: storeDir))
+            }
+        }
+
+        let normActive = normalizeBucketOrigin(activeOwnerKey)
+        if normActive != ServerOriginGuard.localUnboundBucketKey {
+            let emptyActiveTombstone = PerOriginLibrarySnapshot(
+                origin: normActive,
+                writeSequence: sequence,
+                updatedAtMs: nowMs,
+                remoteArticles: [],
+                vocabItems: []
+            )
+            try? writeAtomic(emptyActiveTombstone, to: originSnapshotURL(for: normActive, in: storeDir))
+        } else {
+            try? FileManager.default.removeItem(at: originSnapshotURL(for: normActive, in: storeDir))
+        }
+        _ = try? persistStateSynchronously(
+            storeDir: storeDir,
+            ownerOriginKey: normActive,
+            articles: preservedArticles,
+            vocabItems: [],
+            sequence: sequence,
+            nowMs: nowMs
+        )
     }
 
     // MARK: - Internal Helpers

@@ -680,16 +680,32 @@ public enum TranscriptAligner {
             idx = endChunkIdx + 1
         }
 
-        // Fill any unassigned sentences proportionally if needed
-        let rawBounds: [(startMs: Int, endMs: Int)]
-        if assigned.allSatisfy({ $0 != nil }) {
-            rawBounds = assigned.compactMap { $0 }
-        } else {
-            rawBounds = distributeProportionally(
-                weights: flat.map(\.weight),
-                windowStartMs: 0,
-                windowEndMs: safeTotalMs
-            )
+        // Interpolate only individual unassigned sentences inside neighbor chunk gaps while preserving all measured chunk bounds
+        var rawBounds: [(startMs: Int, endMs: Int)] = Array(repeating: (0, 0), count: flat.count)
+        var sIdx = 0
+        while sIdx < flat.count {
+            if let hit = assigned[sIdx] {
+                rawBounds[sIdx] = hit
+                sIdx += 1
+            } else {
+                var endNil = sIdx
+                while endNil < flat.count && assigned[endNil] == nil {
+                    endNil += 1
+                }
+                let windowStart = sIdx > 0 ? rawBounds[sIdx - 1].endMs : 0
+                let rawWindowEnd = endNil < flat.count ? (assigned[endNil]?.startMs ?? safeTotalMs) : safeTotalMs
+                let windowEnd = max(windowStart + (endNil - sIdx) * 60, min(safeTotalMs, rawWindowEnd))
+                let sliceWeights = (sIdx..<endNil).map { flat[$0].weight }
+                let interpolated = distributeProportionally(
+                    weights: sliceWeights,
+                    windowStartMs: windowStart,
+                    windowEndMs: windowEnd
+                )
+                for k in 0..<(endNil - sIdx) {
+                    rawBounds[sIdx + k] = interpolated[k]
+                }
+                sIdx = endNil
+            }
         }
 
         let finalized = applyBuffersAndEnforceMonotonicity(
@@ -763,7 +779,7 @@ public enum TranscriptAligner {
         let m = asrNorms.count
         guard n >= 12, m >= 12 else { return [] }
 
-        // Use rare 2-grams (occurring <= 2 times in each sequence) as high-confidence anchors
+        // 1. Primary rare 2-gram anchors (occurring <= 2 times in each sequence)
         var artBigrams: [String: [Int]] = [:]
         var asrBigrams: [String: [Int]] = [:]
         for i in 0..<(n - 1) {
@@ -785,14 +801,105 @@ public enum TranscriptAligner {
                 }
             }
         }
-        guard !pairs.isEmpty else { return [] }
-        pairs.sort { lhs, rhs in
+
+        let chain = extractStrictLIS(from: pairs)
+
+        // Filter out overlapping adjacent bigram anchors (keep strictly monotone step >= 2)
+        var bigramAnchors: [(artIdx: Int, asrIdx: Int)] = []
+        for item in chain {
+            if let prev = bigramAnchors.last {
+                guard item.artIdx > prev.artIdx + 1, item.asrIdx > prev.asrIdx + 1 else { continue }
+            }
+            bigramAnchors.append(item)
+        }
+
+        // 2. Secondary unique single-word anchors (`count == 1 && length >= 5`) inside any bigram gap > 512 tokens
+        var combinedAnchors: [(artIdx: Int, asrIdx: Int)] = []
+        combinedAnchors.reserveCapacity(bigramAnchors.count + 16)
+
+        var gapArtStart = 0
+        var gapAsrStart = 0
+        for anchor in bigramAnchors {
+            let gapArtEnd = anchor.artIdx
+            let gapAsrEnd = anchor.asrIdx
+            if gapArtEnd > gapArtStart, gapAsrEnd > gapAsrStart,
+               (gapArtEnd - gapArtStart > 512 || gapAsrEnd - gapAsrStart > 512) {
+                let secondary = findUniqueSingleWordAnchorsInSlice(
+                    articleNorms: articleNorms,
+                    asrNorms: asrNorms,
+                    artRange: gapArtStart..<gapArtEnd,
+                    asrRange: gapAsrStart..<gapAsrEnd
+                )
+                combinedAnchors.append(contentsOf: secondary)
+            }
+            combinedAnchors.append(anchor)
+            gapArtStart = anchor.artIdx + 2
+            gapAsrStart = anchor.asrIdx + 2
+        }
+
+        if n > gapArtStart, m > gapAsrStart,
+           (n - gapArtStart > 512 || m - gapAsrStart > 512) {
+            let tailSecondary = findUniqueSingleWordAnchorsInSlice(
+                articleNorms: articleNorms,
+                asrNorms: asrNorms,
+                artRange: gapArtStart..<n,
+                asrRange: gapAsrStart..<m
+            )
+            combinedAnchors.append(contentsOf: tailSecondary)
+        }
+
+        return combinedAnchors
+    }
+
+    private static func findUniqueSingleWordAnchorsInSlice(
+        articleNorms: [String],
+        asrNorms: [String],
+        artRange: Range<Int>,
+        asrRange: Range<Int>
+    ) -> [(artIdx: Int, asrIdx: Int)] {
+        guard !artRange.isEmpty, !asrRange.isEmpty else { return [] }
+        // `>= 0` stores unique index; `-1` marks repeated (>= 2 occurrences)
+        var uniqueArtPos: [String: Int] = [:]
+        for i in artRange {
+            let tok = articleNorms[i]
+            guard tok.count >= 5 else { continue }
+            if uniqueArtPos[tok] == nil {
+                uniqueArtPos[tok] = i
+            } else {
+                uniqueArtPos[tok] = -1
+            }
+        }
+        var uniqueAsrPos: [String: Int] = [:]
+        for j in asrRange {
+            let tok = asrNorms[j]
+            guard tok.count >= 5, let aIdx = uniqueArtPos[tok], aIdx >= 0 else { continue }
+            if uniqueAsrPos[tok] == nil {
+                uniqueAsrPos[tok] = j
+            } else {
+                uniqueAsrPos[tok] = -1
+            }
+        }
+
+        var pairs: [(artIdx: Int, asrIdx: Int)] = []
+        for (tok, bIdx) in uniqueAsrPos where bIdx >= 0 {
+            if let aIdx = uniqueArtPos[tok], aIdx >= 0 {
+                pairs.append((aIdx, bIdx))
+            }
+        }
+        return extractStrictLIS(from: pairs)
+    }
+
+    private static func extractStrictLIS(
+        from rawPairs: [(artIdx: Int, asrIdx: Int)]
+    ) -> [(artIdx: Int, asrIdx: Int)] {
+        guard !rawPairs.isEmpty else { return [] }
+        let pairs = rawPairs.sorted { lhs, rhs in
             if lhs.artIdx != rhs.artIdx { return lhs.artIdx < rhs.artIdx }
             return lhs.asrIdx > rhs.asrIdx
         }
 
         // O(K log K) Strictly Increasing Subsequence on `asrIdx`
-        var tails: [Int] = [] // indices into `pairs`
+        var tails: [Int] = []
         var parent = Array(repeating: -1, count: pairs.count)
 
         for idx in 0..<pairs.count {
@@ -824,16 +931,7 @@ public enum TranscriptAligner {
             cur = parent[cur]
         }
         chain.reverse()
-
-        // Filter out overlapping adjacent bigram anchors (keep strictly monotone step >= 2)
-        var nonOverlapping: [(artIdx: Int, asrIdx: Int)] = []
-        for item in chain {
-            if let prev = nonOverlapping.last {
-                guard item.artIdx > prev.artIdx + 1, item.asrIdx > prev.asrIdx + 1 else { continue }
-            }
-            nonOverlapping.append(item)
-        }
-        return nonOverlapping
+        return chain
     }
 
     private static func bandedFuzzyDP(a: [String], b: [String]) -> [Int?] {
@@ -841,7 +939,8 @@ public enum TranscriptAligner {
         let m = b.count
         guard n > 0, m > 0 else { return Array(repeating: nil, count: n) }
 
-        let band = max(96, abs(m - n) + max(n, m) / 3)
+        let minStepBand = (m + max(1, n) - 1) / max(1, n) + 16
+        let band = min(max(384, minStepBand), max(96, abs(m - n) / 4 + max(n, m) / 4))
         let negInf = Int32.min / 4
         let gapPenalty: Int32 = -2
 
@@ -856,14 +955,24 @@ public enum TranscriptAligner {
         ptrRows.append([0] + Array(repeating: 2, count: row0Max))
         var prevScores: [Int32] = (0...row0Max).map { Int32($0) * gapPenalty }
 
+        // Reusable edit-distance buffers to avoid per-cell heap allocations across O(N + M) banded cells
+        var editPrev: [Int] = []
+        var editCur: [Int] = []
+        var bufX: [UInt8] = []
+        var bufY: [UInt8] = []
+        editPrev.reserveCapacity(32)
+        editCur.reserveCapacity(32)
+        bufX.reserveCapacity(32)
+        bufY.reserveCapacity(32)
+
         for i in 1...n {
+            let prevRange = rowRanges[i - 1]
             let center = Int((Int64(i) * Int64(m)) / Int64(max(1, n)))
-            let jMin = max(0, center - band)
-            let jMax = min(m, center + band)
+            let jMin = min(prevRange.upperBound, max(0, center - band))
+            let jMax = max(jMin, max(prevRange.lowerBound, min(m, center + band)))
             let width = jMax - jMin + 1
             var curScores = Array(repeating: negInf, count: width)
             var curPtrs = Array(repeating: UInt8(1), count: width)
-            let prevRange = rowRanges[i - 1]
 
             @inline(__always)
             func prevScore(at j: Int) -> Int32 {
@@ -871,6 +980,7 @@ public enum TranscriptAligner {
                 return prevScores[j - prevRange.lowerBound]
             }
 
+            let wordA = a[i - 1]
             for j in jMin...jMax {
                 let offset = j - jMin
                 if j == 0 {
@@ -895,7 +1005,14 @@ public enum TranscriptAligner {
                 // Option 0: align A[i-1] with B[j-1] (diag)
                 let diagBase = prevScore(at: j - 1)
                 if diagBase > negInf / 2 {
-                    let sim = tokenMatchScore(a[i - 1], b[j - 1])
+                    let sim = tokenMatchScore(
+                        wordA,
+                        b[j - 1],
+                        editPrev: &editPrev,
+                        editCur: &editCur,
+                        bufX: &bufX,
+                        bufY: &bufY
+                    )
                     let diag = diagBase + sim
                     if diag >= best {
                         best = diag
@@ -912,7 +1029,7 @@ public enum TranscriptAligner {
             prevScores = curScores
         }
 
-        // Backtrack from (n, m) (or best reachable end if m outside band, though jMax at i==n always includes m)
+        // Backtrack from (n, m)
         var aligned = Array<Int?>(repeating: nil, count: n)
         var ci = n
         var cj = min(m, rowRanges[n].upperBound)
@@ -930,7 +1047,14 @@ public enum TranscriptAligner {
             }
             let dir = ptrRows[ci][cj - r.lowerBound]
             if dir == 0 && cj > 0 {
-                if tokenMatchScore(a[ci - 1], b[cj - 1]) > 0 {
+                if tokenMatchScore(
+                    a[ci - 1],
+                    b[cj - 1],
+                    editPrev: &editPrev,
+                    editCur: &editCur,
+                    bufX: &bufX,
+                    bufY: &bufY
+                ) > 0 {
                     aligned[ci - 1] = cj - 1
                 }
                 ci -= 1
@@ -945,42 +1069,68 @@ public enum TranscriptAligner {
         return aligned
     }
 
-    private static func tokenMatchScore(_ x: String, _ y: String) -> Int32 {
+    private static func tokenMatchScore(
+        _ x: String,
+        _ y: String,
+        editPrev: inout [Int],
+        editCur: inout [Int],
+        bufX: inout [UInt8],
+        bufY: inout [UInt8]
+    ) -> Int32 {
         if x == y { return 5 }
-        let lx = x.count
-        let ly = y.count
+        let lx = x.utf8.count
+        let ly = y.utf8.count
         guard lx >= 3, ly >= 3, abs(lx - ly) <= 3 else {
             return -3
         }
-        let bx = Array(x.utf8)
-        let by = Array(y.utf8)
+        bufX.removeAll(keepingCapacity: true)
+        bufY.removeAll(keepingCapacity: true)
+        bufX.append(contentsOf: x.utf8)
+        bufY.append(contentsOf: y.utf8)
+
         // Fast common-prefix stem bonus (e.g. "resonate" vs "resonates", "optimizing" vs "optimize")
         var commonPrefix = 0
-        let minLen = min(bx.count, by.count)
-        while commonPrefix < minLen && bx[commonPrefix] == by[commonPrefix] {
+        let minLen = min(bufX.count, bufY.count)
+        while commonPrefix < minLen && bufX[commonPrefix] == bufY[commonPrefix] {
             commonPrefix += 1
         }
-        if commonPrefix >= 5 || (commonPrefix >= 4 && max(bx.count, by.count) <= 6) {
+        let maxLen = max(bufX.count, bufY.count)
+        if commonPrefix >= 5 || (commonPrefix >= 4 && maxLen <= 6) {
             return 3
         }
-        let dist = asciiEditDistance(bx, by, maxAllowed: 2)
-        let maxLen = max(bx.count, by.count)
+        let dist = asciiEditDistance(bufX, bufY, maxAllowed: 2, prev: &editPrev, cur: &editCur)
         if dist == 1 && maxLen >= 4 { return 3 }
         if dist == 2 && maxLen >= 7 { return 2 }
         return -3
     }
 
-    private static func asciiEditDistance(_ a: [UInt8], _ b: [UInt8], maxAllowed: Int) -> Int {
+    private static func asciiEditDistance(
+        _ a: [UInt8],
+        _ b: [UInt8],
+        maxAllowed: Int,
+        prev: inout [Int],
+        cur: inout [Int]
+    ) -> Int {
         if abs(a.count - b.count) > maxAllowed { return maxAllowed + 1 }
-        var prev = Array(0...b.count)
-        var cur = Array(repeating: 0, count: b.count + 1)
+        let cols = b.count + 1
+        if prev.count < cols {
+            prev = Array(repeating: 0, count: cols)
+        }
+        if cur.count < cols {
+            cur = Array(repeating: 0, count: cols)
+        }
+        for j in 0...b.count {
+            prev[j] = j
+        }
         for i in 1...a.count {
             cur[0] = i
-            var rowMin = cur[0]
+            var rowMin = i
+            let ai = a[i - 1]
             for j in 1...b.count {
-                let cost = (a[i - 1] == b[j - 1]) ? 0 : 1
-                cur[j] = min(prev[j] + 1, cur[j - 1] + 1, prev[j - 1] + cost)
-                if cur[j] < rowMin { rowMin = cur[j] }
+                let cost = (ai == b[j - 1]) ? 0 : 1
+                let v = min(prev[j] + 1, cur[j - 1] + 1, prev[j - 1] + cost)
+                cur[j] = v
+                if v < rowMin { rowMin = v }
             }
             if rowMin > maxAllowed { return maxAllowed + 1 }
             swap(&prev, &cur)

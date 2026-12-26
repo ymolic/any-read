@@ -101,10 +101,19 @@ public struct InteractiveEnglishTextView: UIViewRepresentable {
         }
     }
 
+    private static func fallbackReaderTextWidth(for view: UIView) -> CGFloat {
+        let sceneWidth = view.window?.windowScene?.screen.bounds.width
+        let winWidth = view.window?.bounds.width
+        let containerWidth = winWidth ?? sceneWidth ?? 390
+        let horizontalPadding: CGFloat = UIDevice.current.userInterfaceIdiom == .pad ? 72 : 44
+        return max(120, min(containerWidth, 660) - horizontalPadding)
+    }
+
     @available(iOS 16.0, *)
     public func sizeThatFits(_ proposal: ProposedViewSize, uiView: SelfSizingTextView, context: Context) -> CGSize? {
-        let rawWidth = proposal.width ?? (UIScreen.main.bounds.width - 40)
-        let targetWidth = rawWidth.isFinite ? max(120, rawWidth) : max(120, UIScreen.main.bounds.width - 40)
+        let fallbackWidth = Self.fallbackReaderTextWidth(for: uiView)
+        let rawWidth = proposal.width ?? fallbackWidth
+        let targetWidth = rawWidth.isFinite ? max(120, rawWidth) : fallbackWidth
         if let cached = context.coordinator.cachedSize(forWidth: targetWidth) {
             return cached
         }
@@ -121,7 +130,7 @@ public struct InteractiveEnglishTextView: UIViewRepresentable {
         private var lastLayoutWidth: CGFloat = 0
 
         public override var intrinsicContentSize: CGSize {
-            let w = bounds.width > 10 ? bounds.width : max(120, UIScreen.main.bounds.width - 40)
+            let w = bounds.width > 10 ? bounds.width : InteractiveEnglishTextView.fallbackReaderTextWidth(for: self)
             let s = sizeThatFits(CGSize(width: w, height: .greatestFiniteMagnitude))
             return CGSize(width: UIView.noIntrinsicMetric, height: max(20, ceil(s.height) + 2))
         }
@@ -149,12 +158,13 @@ public struct InteractiveEnglishTextView: UIViewRepresentable {
         let phraseSignature: Int
         let localSpeakingSentenceId: String?
         let localSelectionSignature: String?
-        let activeVocabTerms: Set<String>
+        let localMatchedVocabHash: Int
         let highlightPhrases: Bool
         let highlightVocab: Bool
         let fontSize: CGFloat
         let lineSpacing: CGFloat
         let useSerifFont: Bool
+        let boldTextEnabled: Bool
         let isDark: Bool
     }
 
@@ -195,7 +205,9 @@ public struct InteractiveEnglishTextView: UIViewRepresentable {
 
             var textHasher = Hasher()
             var phraseHasher = Hasher()
+            var vocabHasher = Hasher()
             var localSpeaking: String? = nil
+            let checkVocab = parent.highlightVocab && !parent.activeVocabTerms.isEmpty
             for sent in parent.sentences {
                 textHasher.combine(sent.text)
                 if let speakId = parent.speakingSentenceId, speakId == sent.id {
@@ -206,9 +218,20 @@ public struct InteractiveEnglishTextView: UIViewRepresentable {
                     for sp in spans {
                         phraseHasher.combine(sp.nsRange.location)
                         phraseHasher.combine(sp.nsRange.length)
+                        if checkVocab && parent.activeVocabTerms.contains(sp.text.lowercased()) {
+                            vocabHasher.combine(sent.id)
+                            vocabHasher.combine(sp.nsRange.location)
+                            vocabHasher.combine(sp.nsRange.length)
+                        }
                     }
                 } else {
                     phraseHasher.combine(0)
+                }
+                if checkVocab {
+                    for tok in cachedTokens(for: sent) where parent.activeVocabTerms.contains(tok.text.lowercased()) {
+                        vocabHasher.combine(sent.id)
+                        vocabHasher.combine(tok.index)
+                    }
                 }
             }
 
@@ -227,12 +250,13 @@ public struct InteractiveEnglishTextView: UIViewRepresentable {
                 phraseSignature: phraseHasher.finalize(),
                 localSpeakingSentenceId: localSpeaking,
                 localSelectionSignature: localSelSig,
-                activeVocabTerms: parent.highlightVocab ? parent.activeVocabTerms : [],
+                localMatchedVocabHash: checkVocab ? vocabHasher.finalize() : 0,
                 highlightPhrases: parent.highlightPhrases,
                 highlightVocab: parent.highlightVocab,
                 fontSize: parent.fontSize,
                 lineSpacing: parent.lineSpacing,
                 useSerifFont: parent.useSerifFont,
+                boldTextEnabled: UIAccessibility.isBoldTextEnabled,
                 isDark: isDark
             )
         }
@@ -385,6 +409,12 @@ public struct InteractiveEnglishTextView: UIViewRepresentable {
                                       ph.nsRange.length > 0,
                                       ph.nsRange.location + ph.nsRange.length <= sentAttr.length {
                                 sentAttr.addAttribute(.backgroundColor, value: tapHighlight, range: ph.nsRange)
+                            } else if sel.selectedStartTokenIndex >= 0,
+                                      sel.selectedStartTokenIndex < tokens.count {
+                                let r = tokens[sel.selectedStartTokenIndex].nsRange
+                                if r.location >= 0 && r.length > 0 && r.location + r.length <= sentAttr.length {
+                                    sentAttr.addAttribute(.backgroundColor, value: tapHighlight, range: r)
+                                }
                             }
                         }
                     }
@@ -414,6 +444,16 @@ public struct InteractiveEnglishTextView: UIViewRepresentable {
         }
 
         private func globalHighlightRange(for sel: LookupSelection, in segs: [SentenceSegment]) -> NSRange? {
+            if sel.activeScope == .paragraph {
+                guard let lastSeg = segs.last else { return nil }
+                // In Bilingual Mode each sentence has its own InteractiveEnglishTextView: only resolve paragraph anchor on the paragraph's final sentence so the popover sits below the whole paragraph.
+                if let lastParaSent = sel.paragraph.sentences.last,
+                   segs.count == 1,
+                   lastSeg.sentence.id != lastParaSent.id {
+                    return nil
+                }
+                return NSRange(location: 0, length: lastSeg.globalRange.location + lastSeg.globalRange.length)
+            }
             guard let seg = segs.first(where: { $0.sentence.index == sel.sentenceIndex }) else { return nil }
             switch sel.activeScope {
             case .word:
@@ -430,6 +470,9 @@ public struct InteractiveEnglishTextView: UIViewRepresentable {
                     return NSRange(location: seg.globalRange.location + startLoc, length: (endTok.location + endTok.length) - startLoc)
                 } else if let ph = sel.matchedPhrase {
                     return NSRange(location: seg.globalRange.location + ph.nsRange.location, length: ph.nsRange.length)
+                } else if sel.selectedStartTokenIndex >= 0 && sel.selectedStartTokenIndex < seg.tokens.count {
+                    let r = seg.tokens[sel.selectedStartTokenIndex].nsRange
+                    return NSRange(location: seg.globalRange.location + r.location, length: r.length)
                 }
             case .sentence, .paragraph:
                 return seg.globalRange
@@ -517,14 +560,18 @@ public struct InteractiveEnglishTextView: UIViewRepresentable {
                 y: location.y - tv.textContainerInset.top
             )
 
-            let charIndex: Int
-            if let textPosition = tv.closestPosition(to: location) {
-                charIndex = tv.offset(from: tv.beginningOfDocument, to: textPosition)
-            } else {
-                let lm = tv.layoutManager
-                let glyphIdx = lm.glyphIndex(for: adjusted, in: tv.textContainer, fractionOfDistanceThroughGlyph: nil)
-                charIndex = lm.characterIndexForGlyph(at: glyphIdx)
+            let lm = tv.layoutManager
+            lm.ensureLayout(for: tv.textContainer)
+            guard lm.numberOfGlyphs > 0 else { return }
+
+            let glyphIdx = lm.glyphIndex(for: adjusted, in: tv.textContainer, fractionOfDistanceThroughGlyph: nil)
+            let usedLineRect = lm.lineFragmentUsedRect(forGlyphAt: glyphIdx, effectiveRange: nil)
+            // Ignore taps on blank line-end right margins or empty vertical padding below the last line.
+            guard !usedLineRect.isNull, usedLineRect.insetBy(dx: -14, dy: -10).contains(adjusted) else {
+                return
             }
+
+            let charIndex = lm.characterIndexForGlyph(at: glyphIdx)
 
             let seg = segments.first(where: { NSLocationInRange(charIndex, $0.globalRange) })
                 ?? segments.min(by: { abs($0.globalRange.location - charIndex) < abs($1.globalRange.location - charIndex) })
@@ -541,10 +588,22 @@ public struct InteractiveEnglishTextView: UIViewRepresentable {
             var tappedTokenIdx: Int? = segment.tokens.firstIndex(where: {
                 NSLocationInRange(localOffset, $0.nsRange) || localOffset == ($0.nsRange.location + $0.nsRange.length)
             })
-            if tappedTokenIdx == nil {
-                tappedTokenIdx = segment.tokens.enumerated().min(by: { a, b in
-                    distance(from: localOffset, to: a.element.nsRange) < distance(from: localOffset, to: b.element.nsRange)
-                })?.offset
+            if tappedTokenIdx == nil,
+               let nearest = segment.tokens.enumerated().min(by: { a, b in
+                   distance(from: localOffset, to: a.element.nsRange) < distance(from: localOffset, to: b.element.nsRange)
+               }) {
+                let tokenGlobalRange = NSRange(
+                    location: segment.globalRange.location + nearest.element.nsRange.location,
+                    length: nearest.element.nsRange.length
+                )
+                let tokGlyphRange = lm.glyphRange(forCharacterRange: tokenGlobalRange, actualCharacterRange: nil)
+                let tokBox = lm.boundingRect(forGlyphRange: tokGlyphRange, in: tv.textContainer)
+                if !tokBox.isNull && tokBox.insetBy(dx: -14, dy: -10).contains(adjusted) {
+                    tappedTokenIdx = nearest.offset
+                }
+            }
+            if !segment.tokens.isEmpty && tappedTokenIdx == nil {
+                return
             }
 
             let matchedPhrase = segment.phrases.first(where: {
@@ -582,16 +641,19 @@ public struct InteractiveEnglishTextView: UIViewRepresentable {
             let lm = tv.layoutManager
             let glyphRange = lm.glyphRange(forCharacterRange: nsRange, actualCharacterRange: nil)
             if glyphRange.location != NSNotFound && glyphRange.length > 0 {
-                // Anchor vertical bounds to the uniform line fragment rect so non-descender words
-                // ("learners") and descender words ("impossible") get identical zero-bleed clearance!
-                let lineRect = lm.lineFragmentRect(forGlyphAt: glyphRange.location, effectiveRange: nil)
+                // Span from first line fragment to last line fragment so multi-line phrases/sentences/paragraphs
+                // anchor cleanly below their final wrapped line instead of occluding Lines 2..N.
+                let firstLineRect = lm.lineFragmentRect(forGlyphAt: glyphRange.location, effectiveRange: nil)
+                let lastGlyphIdx = max(glyphRange.location, NSMaxRange(glyphRange) - 1)
+                let lastLineRect = lm.lineFragmentRect(forGlyphAt: lastGlyphIdx, effectiveRange: nil)
                 let glyphBox = lm.boundingRect(forGlyphRange: glyphRange, in: tv.textContainer)
-                if !lineRect.isNull && lineRect.height > 0 {
+                if !firstLineRect.isNull && firstLineRect.height > 0 {
+                    let bottomY = lastLineRect.isNull ? firstLineRect.maxY : max(firstLineRect.maxY, lastLineRect.maxY)
                     let localRect = CGRect(
                         x: glyphBox.minX + tv.textContainerInset.left,
-                        y: lineRect.minY + tv.textContainerInset.top,
+                        y: firstLineRect.minY + tv.textContainerInset.top,
                         width: max(24, glyphBox.width),
-                        height: lineRect.height
+                        height: max(firstLineRect.height, bottomY - firstLineRect.minY)
                     )
                     return tv.convert(localRect, to: tv.window)
                 }
@@ -620,7 +682,7 @@ public struct InteractiveEnglishTextView: UIViewRepresentable {
             if serif, let desc = UIFontDescriptor.preferredFontDescriptor(withTextStyle: .body).withDesign(.serif) {
                 return UIFont(descriptor: desc, size: size)
             }
-            return UIFont.systemFont(ofSize: size, weight: .regular)
+            return UIFont.systemFont(ofSize: size, weight: UIAccessibility.isBoldTextEnabled ? .medium : .regular)
         }
     }
 }

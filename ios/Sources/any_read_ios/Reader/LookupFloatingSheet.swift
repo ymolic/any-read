@@ -39,6 +39,55 @@ private struct MaxHeightProposingLayout: Layout {
     }
 }
 
+private final class StreamDeltaCoalescer: @unchecked Sendable {
+    private let lock = NSLock()
+    private var pending: String = ""
+    private var flushTask: Task<Void, Never>? = nil
+    private var cancelled: Bool = false
+
+    func enqueue(_ delta: String, flush: @escaping @MainActor @Sendable (String) -> Void) {
+        lock.lock()
+        guard !cancelled else {
+            lock.unlock()
+            return
+        }
+        pending += delta
+        if flushTask == nil {
+            flushTask = Task { @MainActor [weak self] in
+                try? await Task.sleep(nanoseconds: 33_000_000)
+                guard !Task.isCancelled, let self else { return }
+                if let batch = self.drainForFlush(), !batch.isEmpty {
+                    flush(batch)
+                }
+            }
+        }
+        lock.unlock()
+    }
+
+    private func drainForFlush() -> String? {
+        lock.lock()
+        defer { lock.unlock() }
+        flushTask = nil
+        guard !cancelled else {
+            pending = ""
+            return nil
+        }
+        let batch = pending
+        pending = ""
+        return batch
+    }
+
+    func cancel() {
+        lock.lock()
+        cancelled = true
+        pending = ""
+        let task = flushTask
+        flushTask = nil
+        lock.unlock()
+        task?.cancel()
+    }
+}
+
 // MARK: - Compact In-Place Floating Popover Card (Anchors directly to tapped word without shifting body scroll)
 
 public struct AnchoredLookupPopover: View {
@@ -343,79 +392,167 @@ public struct AnchoredLookupPopover: View {
     }
 
     private var phoneticAndPhraseRow: some View {
-        HStack(spacing: 8) {
-            Button {
-                speech.speak(selection.activeText, accent: store.preferences.speechAccent, rate: store.preferences.speechRate)
-            } label: {
-                HStack(spacing: 5) {
-                    HStack(spacing: 2) {
-                        Text(store.preferences.speechAccent == .us ? "美" : "英")
-                            .font(.system(size: 11, weight: .semibold))
-                        Image(systemName: "speaker.wave.2.fill")
-                            .font(.system(size: 9))
-                    }
-                    .padding(.horizontal, 6)
-                    .padding(.vertical, 3)
-                    .background(Capsule().fill(AppTheme.pillUnselectedBackground(theme: store.preferences.colorTheme, scheme: colorScheme)))
-                    .foregroundStyle(.secondary)
+        let showPhraseControls = selection.activeScope == .phrase
+            && (selection.canExpandLeft || selection.canExpandRight || selection.isExpandedPhrase)
+        let hasPhoneticOrAudioMeta = onPlaySentenceAudio != nil
+            || (localEntry?.phonetic.isEmpty == false)
+            || (localEntry?.lemmaOf?.isEmpty == false)
 
-                    if let ph = localEntry?.phonetic, !ph.isEmpty {
-                        Text("/\(ph)/")
-                            .font(.system(size: 13, design: .monospaced))
-                            .foregroundStyle(.secondary)
-                    }
-                }
-            }
-            .buttonStyle(.plain)
-
-            if let base = localEntry?.lemmaOf, !base.isEmpty {
-                Text("← \(base)")
-                    .font(.system(size: 12, weight: .medium))
-                    .foregroundStyle(.secondary)
-            }
-
-            Spacer(minLength: 4)
-
-            if let playTrack = onPlaySentenceAudio {
+        return VStack(alignment: .leading, spacing: 7) {
+            HStack(spacing: 7) {
                 Button {
-                    AppHaptics.impactLight()
-                    playTrack(selection.sentence.id, selection.paragraphIndex)
+                    speech.speak(selection.activeText, accent: store.preferences.speechAccent, rate: store.preferences.speechRate)
                 } label: {
-                    HStack(spacing: 3.5) {
-                        Image(systemName: "play.fill")
-                            .font(.system(size: 9, weight: .bold))
-                        Text("播原句")
-                            .font(.system(size: 11.5, weight: .medium))
+                    HStack(spacing: 5) {
+                        HStack(spacing: 2) {
+                            Text(store.preferences.speechAccent == .us ? "美" : "英")
+                                .font(.system(size: 11, weight: .semibold))
+                                .lineLimit(1)
+                                .fixedSize(horizontal: true, vertical: false)
+                            Image(systemName: "speaker.wave.2.fill")
+                                .font(.system(size: 9))
+                        }
+                        .padding(.horizontal, 6)
+                        .padding(.vertical, 3)
+                        .background(Capsule().fill(AppTheme.pillUnselectedBackground(theme: store.preferences.colorTheme, scheme: colorScheme)))
+                        .foregroundStyle(.secondary)
+
+                        if let ph = localEntry?.phonetic, !ph.isEmpty {
+                            Text("/\(ph)/")
+                                .font(.system(size: 13, design: .monospaced))
+                                .foregroundStyle(.secondary)
+                                .lineLimit(1)
+                                .truncationMode(.tail)
+                        }
                     }
-                    .padding(.horizontal, 7.5)
-                    .padding(.vertical, 3.5)
-                    .background(Capsule().fill(AppTheme.pillUnselectedBackground(theme: store.preferences.colorTheme, scheme: colorScheme)))
-                    .foregroundStyle(.primary)
                 }
                 .buttonStyle(.plain)
-                .accessibilityIdentifier("popover.playOriginalSentencePill")
+
+                if let base = localEntry?.lemmaOf, !base.isEmpty {
+                    Text("← \(base)")
+                        .font(.system(size: 12, weight: .medium))
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                        .truncationMode(.tail)
+                }
+
+                Spacer(minLength: 4)
+
+                if let playTrack = onPlaySentenceAudio {
+                    Button {
+                        AppHaptics.impactLight()
+                        playTrack(selection.sentence.id, selection.paragraphIndex)
+                    } label: {
+                        HStack(spacing: 3.5) {
+                            Image(systemName: "play.fill")
+                                .font(.system(size: 9, weight: .bold))
+                            Text("播原句")
+                                .font(.system(size: 11.5, weight: .medium))
+                                .lineLimit(1)
+                                .fixedSize(horizontal: true, vertical: false)
+                        }
+                        .padding(.horizontal, 7.5)
+                        .padding(.vertical, 3.5)
+                        .background(Capsule().fill(AppTheme.pillUnselectedBackground(theme: store.preferences.colorTheme, scheme: colorScheme)))
+                        .foregroundStyle(.primary)
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityIdentifier("popover.playOriginalSentencePill")
+                }
+
+                if selection.activeScope == .word, let ph = selection.matchedPhrase {
+                    Button {
+                        AppHaptics.selection()
+                        AppMotion.animate(.easeOut(duration: 0.14), reduceMotion: reduceMotion) {
+                            selection.activateScope(.phrase)
+                        }
+                    } label: {
+                        HStack(spacing: 3) {
+                            Text(ph.text)
+                                .font(.system(size: 12, weight: .medium))
+                                .lineLimit(1)
+                            Image(systemName: "chevron.right")
+                                .font(.system(size: 9, weight: .semibold))
+                        }
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 4)
+                        .background(Capsule().fill(AppTheme.pillUnselectedBackground(theme: store.preferences.colorTheme, scheme: colorScheme)))
+                        .foregroundStyle(.primary)
+                    }
+                    .buttonStyle(.plain)
+                } else if showPhraseControls && !hasPhoneticOrAudioMeta {
+                    popoverPhraseSpanButtons
+                }
             }
 
-            if selection.activeScope == .word, let ph = selection.matchedPhrase {
+            if showPhraseControls && hasPhoneticOrAudioMeta {
+                HStack(spacing: 6) {
+                    popoverPhraseSpanButtons
+                    Spacer(minLength: 0)
+                }
+            }
+        }
+    }
+
+    private var popoverPhraseSpanButtons: some View {
+        HStack(spacing: 4) {
+            if selection.canExpandLeft {
                 Button {
                     AppHaptics.selection()
                     AppMotion.animate(.easeOut(duration: 0.14), reduceMotion: reduceMotion) {
-                        selection.activeScope = .phrase
+                        selection.expandLeft()
                     }
                 } label: {
-                    HStack(spacing: 3) {
-                        Text(ph.text)
-                            .font(.system(size: 12, weight: .medium))
-                            .lineLimit(1)
-                        Image(systemName: "chevron.right")
-                            .font(.system(size: 9, weight: .semibold))
-                    }
-                    .padding(.horizontal, 8)
-                    .padding(.vertical, 4)
-                    .background(Capsule().fill(AppTheme.pillUnselectedBackground(theme: store.preferences.colorTheme, scheme: colorScheme)))
-                    .foregroundStyle(.primary)
+                    Text("‹左扩")
+                        .font(.system(size: 11, weight: .medium))
+                        .lineLimit(1)
+                        .fixedSize(horizontal: true, vertical: false)
+                        .padding(.horizontal, 7)
+                        .padding(.vertical, 3.5)
+                        .background(Capsule().fill(AppTheme.pillUnselectedBackground(theme: store.preferences.colorTheme, scheme: colorScheme)))
+                        .foregroundStyle(.primary)
                 }
                 .buttonStyle(.plain)
+                .accessibilityLabel("向左扩词")
+                .accessibilityIdentifier("popover.expandLeft")
+            }
+            if selection.canExpandRight {
+                Button {
+                    AppHaptics.selection()
+                    AppMotion.animate(.easeOut(duration: 0.14), reduceMotion: reduceMotion) {
+                        selection.expandRight()
+                    }
+                } label: {
+                    Text("右扩›")
+                        .font(.system(size: 11, weight: .medium))
+                        .lineLimit(1)
+                        .fixedSize(horizontal: true, vertical: false)
+                        .padding(.horizontal, 7)
+                        .padding(.vertical, 3.5)
+                        .background(Capsule().fill(AppTheme.pillUnselectedBackground(theme: store.preferences.colorTheme, scheme: colorScheme)))
+                        .foregroundStyle(.primary)
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("向右扩词")
+                .accessibilityIdentifier("popover.expandRight")
+            }
+            if selection.isExpandedPhrase {
+                Button {
+                    AppHaptics.selection()
+                    AppMotion.animate(.easeOut(duration: 0.14), reduceMotion: reduceMotion) {
+                        selection.shrinkSelection()
+                    }
+                } label: {
+                    Image(systemName: "arrow.uturn.backward")
+                        .font(.system(size: 10.5, weight: .semibold))
+                        .padding(.horizontal, 6.5)
+                        .padding(.vertical, 4)
+                        .background(Capsule().fill(AppTheme.pillUnselectedBackground(theme: store.preferences.colorTheme, scheme: colorScheme)))
+                        .foregroundStyle(.secondary)
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("缩回选词")
+                .accessibilityIdentifier("popover.shrinkPhrase")
             }
         }
     }
@@ -536,11 +673,13 @@ public struct AnchoredLookupPopover: View {
                 HStack(spacing: 3) {
                     Text("详细释义")
                         .font(.system(size: 13.5, weight: .medium))
+                        .lineLimit(1)
+                        .fixedSize(horizontal: true, vertical: false)
                     Image(systemName: "chevron.right")
                         .font(.system(size: 10, weight: .semibold))
                 }
                 .foregroundStyle(.primary.opacity(0.75))
-                .padding(.trailing, 8)
+                .padding(.trailing, 4)
                 .frame(height: 40)
                 .contentShape(Rectangle())
             }
@@ -557,7 +696,7 @@ public struct AnchoredLookupPopover: View {
                     Button {
                         AppHaptics.selection()
                         AppMotion.animate(.easeOut(duration: 0.14), reduceMotion: reduceMotion) {
-                            selection.activeScope = scope
+                            selection.activateScope(scope)
                         }
                     } label: {
                         HStack(spacing: 2) {
@@ -601,6 +740,8 @@ public struct AnchoredLookupPopover: View {
                         .font(.system(size: 10.5, weight: .semibold))
                     Text("AI")
                         .font(.system(size: 12.5, weight: .semibold))
+                        .lineLimit(1)
+                        .fixedSize(horizontal: true, vertical: false)
                 }
                 .padding(.horizontal, 11)
                 .frame(height: 32)
@@ -826,6 +967,7 @@ public struct LookupDetailSheet: View {
     @State private var copiedToast: String? = nil
     @State private var expandAllEnglishDefs: Bool = false
     @State private var detailTraceId: String = AppDiagnostics.newTraceId()
+    @State private var activeExplainTraceId: String = ""
 
     public init(article: ReadArticle, selection: Binding<LookupSelection>, autoStartAI: Bool = false) {
         self.article = article
@@ -887,8 +1029,15 @@ public struct LookupDetailSheet: View {
             refreshState(triggerAI: false)
         }
         .onDisappear {
+            activeExplainTraceId = ""
             explainTask?.cancel()
             translateTask?.cancel()
+        }
+        .onChange(of: store.activeSessionResetToken) { _ in
+            activeExplainTraceId = ""
+            explainTask?.cancel()
+            translateTask?.cancel()
+            dismiss()
         }
     }
 
@@ -899,7 +1048,7 @@ public struct LookupDetailSheet: View {
                 Button {
                     AppHaptics.selection()
                     AppMotion.animate(.easeOut(duration: 0.14), reduceMotion: reduceMotion) {
-                        selection.activeScope = scope
+                        selection.activateScope(scope)
                     }
                 } label: {
                     Text(scope.title)
@@ -964,13 +1113,14 @@ public struct LookupDetailSheet: View {
                             .foregroundStyle(.primary)
                     }
                     .buttonStyle(.plain)
+                    .accessibilityLabel("朗读")
 
                     if selection.activeScope == .word || selection.activeScope == .phrase {
+                        let isSaved = savedVocabItem != nil
                         Button {
                             AppHaptics.impactLight()
                             toggleSaveVocab()
                         } label: {
-                            let isSaved = savedVocabItem != nil
                             Image(systemName: isSaved ? "star.fill" : "star")
                                 .font(.system(size: 15, weight: .medium))
                                 .frame(width: 36, height: 36)
@@ -978,6 +1128,7 @@ public struct LookupDetailSheet: View {
                                 .foregroundStyle(isSaved ? AppTheme.warmHighlight : .primary)
                         }
                         .buttonStyle(.plain)
+                        .accessibilityLabel(isSaved ? "取消收藏" : "收藏到生词本")
                     }
                 }
             }
@@ -1232,6 +1383,7 @@ public struct LookupDetailSheet: View {
                             .foregroundStyle(.primary)
                     }
                     .buttonStyle(.plain)
+                    .accessibilityLabel("重新翻译")
                 }
             }
 
@@ -1315,6 +1467,7 @@ public struct LookupDetailSheet: View {
                 Spacer()
                 if isExplaining {
                     Button("停止") {
+                        activeExplainTraceId = ""
                         explainTask?.cancel()
                         isExplaining = false
                     }
@@ -1475,6 +1628,7 @@ public struct LookupDetailSheet: View {
     }
 
     private func refreshState(triggerAI: Bool) {
+        activeExplainTraceId = ""
         explainTask?.cancel()
         translateTask?.cancel()
         isTranslating = false
@@ -1665,10 +1819,17 @@ public struct LookupDetailSheet: View {
         }
 
         let explainTrace = AppDiagnostics.newTraceId()
+        let capturedSessionEpoch = store.currentSessionEpoch
+        let capturedLemmaHint = localEntry?.lemmaOf
+        activeExplainTraceId = explainTrace
         aiText = ""
         aiEngineLabel = provider.model
         isExplaining = true
+        explainTask?.cancel()
+
+        let coalescer = StreamDeltaCoalescer()
         explainTask = Task {
+            defer { coalescer.cancel() }
             do {
                 let full = try await LLMExplainService.shared.streamExplain(
                     scope: scope,
@@ -1679,10 +1840,16 @@ public struct LookupDetailSheet: View {
                     provider: provider,
                     traceId: explainTrace,
                     onDelta: { delta in
-                        Task { @MainActor in self.aiText += delta }
+                        coalescer.enqueue(delta) { @MainActor batch in
+                            guard self.activeExplainTraceId == explainTrace else { return }
+                            self.aiText += batch
+                        }
                     }
                 )
-                guard !Task.isCancelled else { return }
+                coalescer.cancel()
+                guard !Task.isCancelled,
+                      activeExplainTraceId == explainTrace,
+                      store.currentSessionEpoch == capturedSessionEpoch else { return }
                 aiText = full
                 isExplaining = false
                 store.saveAnnotation(
@@ -1695,14 +1862,16 @@ public struct LookupDetailSheet: View {
                     resultText: full,
                     traceId: explainTrace
                 )
-                // Auto-sync AI note if this word/phrase is already in the user's vocabulary book
-                if (scope == .word || scope == .phrase), let existing = store.isTermSaved(targetText) {
+                // Auto-sync AI note if this word/phrase (or its base lemma) is already in the user's vocabulary book
+                if (scope == .word || scope == .phrase),
+                   let existing = store.matchingSavedVocab(for: targetText, lemmaHint: capturedLemmaHint) {
                     var updated = existing
                     updated.aiNote = full
                     store.saveVocabItem(updated, traceId: explainTrace)
                 }
             } catch {
-                guard !Task.isCancelled else { return }
+                coalescer.cancel()
+                guard !Task.isCancelled, activeExplainTraceId == explainTrace else { return }
                 isExplaining = false
                 aiError = error.localizedDescription
             }
@@ -1710,6 +1879,7 @@ public struct LookupDetailSheet: View {
     }
 
     private func loadCachedOrTriggerFocusMode(_ mode: AIExplainFocusMode) {
+        activeExplainTraceId = ""
         explainTask?.cancel()
         isExplaining = false
         aiError = nil
@@ -1802,17 +1972,21 @@ public struct LookupDetailSheet: View {
     }
 
     private func syncAINoteToVocab() {
-        let meaning = localEntry?.translation.isEmpty == false
+        let existing = savedVocabItem
+        let fallbackMeaning = localEntry?.translation.isEmpty == false
             ? AnchoredLookupPopover.normalizeChinesePOS(localEntry?.translation ?? "")
             : (translationText.isEmpty ? selection.prebuiltZh : translationText)
-        let targetTerm = savedVocabItem?.term ?? selection.activeText
+        let preservedMeaning = (existing?.meaning.isEmpty == false) ? (existing?.meaning ?? fallbackMeaning) : fallbackMeaning
+        let preservedPhonetic = (existing?.phonetic.isEmpty == false) ? (existing?.phonetic ?? "") : (localEntry?.phonetic ?? "")
+        let targetTerm = existing?.term ?? selection.activeText
         store.saveVocabItem(VocabItem(
+            id: existing?.id ?? UUID().uuidString,
             term: targetTerm,
-            itemType: selection.activeScope == .phrase ? "phrase" : "word",
-            phonetic: localEntry?.phonetic ?? "",
-            meaning: meaning,
+            itemType: existing?.itemType ?? (selection.activeScope == .phrase ? "phrase" : "word"),
+            phonetic: preservedPhonetic,
+            meaning: preservedMeaning,
             aiNote: aiText,
-            status: savedVocabItem?.status ?? .new,
+            status: existing?.status ?? .new,
             contextSentence: selection.sentence.text,
             sourceArticleId: article.id,
             sourceTitle: article.title,
@@ -1854,6 +2028,39 @@ public struct LookupDetailSheet: View {
         return attr
     }
 
+    /// Builds a curly-apostrophe (`'`/`’`), multi-whitespace, and non-word-edge safe regex pattern
+    /// for highlighting or cloze-masking English words, contractions (`don’t`), and phrases (`rule of thumb`).
+    public nonisolated static func wholeTermRegexPattern(for candidate: String) -> String? {
+        let target = candidate.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !target.isEmpty else { return nil }
+
+        var body = ""
+        var prevWasSpace = false
+        for ch in target {
+            if ch.isWhitespace {
+                if !prevWasSpace {
+                    body += "\\s+"
+                    prevWasSpace = true
+                }
+            } else {
+                prevWasSpace = false
+                if ch == "'" || ch == "’" {
+                    body += "['’]"
+                } else {
+                    body += NSRegularExpression.escapedPattern(for: String(ch))
+                }
+            }
+        }
+        guard !body.isEmpty else { return nil }
+
+        func isWordChar(_ c: Character) -> Bool {
+            c.isLetter || c.isNumber || c == "_"
+        }
+        let lead = target.first.map(isWordChar) == true ? "\\b" : "(?<!\\w)"
+        let trail = target.last.map(isWordChar) == true ? "\\b" : "(?!\\w)"
+        return lead + body + trail
+    }
+
     static func findHighlightRange(
         of candidate: String,
         in sentence: String,
@@ -1861,11 +2068,8 @@ public struct LookupDetailSheet: View {
     ) -> Range<AttributedString.Index>? {
         let target = candidate.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !target.isEmpty else { return nil }
-        let escaped = NSRegularExpression.escapedPattern(for: target)
-        let startsWord = target.first.map { $0.isLetter || $0.isNumber } ?? false
-        let endsWord = target.last.map { $0.isLetter || $0.isNumber } ?? false
-        let pattern = (startsWord ? "\\b" : "") + escaped + (endsWord ? "\\b" : "")
-        if let strRange = sentence.range(of: pattern, options: [.regularExpression, .caseInsensitive]),
+        if let pattern = wholeTermRegexPattern(for: target),
+           let strRange = sentence.range(of: pattern, options: [.regularExpression, .caseInsensitive]),
            let attrRange = Range(strRange, in: attr) {
             return attrRange
         }

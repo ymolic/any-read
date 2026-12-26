@@ -16,6 +16,17 @@ public struct VocabReviewSheet: View {
     @ObservedObject private var store = ReadLibraryStore.shared
     @ObservedObject private var speech = SpeechService.shared
 
+    private struct ReviewUndoEntry {
+        let previousItemSnapshot: VocabItem
+        let previousCheckInDates: [String]
+        let previousIndex: Int
+        let previousEncounterCursor: Int
+        let previousReviewedCount: Int
+        let previousGraduatedCount: Int
+        let previousAgainRequeueCounts: [String: Int]
+        let didAppendRequeue: Bool
+    }
+
     @State private var queue: [VocabItem]
     @State private var currentIndex: Int = 0
     @State private var isRevealed: Bool = false
@@ -23,6 +34,7 @@ public struct VocabReviewSheet: View {
     @State private var reviewedCount: Int = 0
     @State private var graduatedInSession: Int = 0
     @State private var againRequeueCounts: [String: Int] = [:]
+    @State private var undoStack: [ReviewUndoEntry] = []
     @State private var showClozeHint: Bool = true
     @State private var reviewTraceId: String = AppDiagnostics.newTraceId()
     @State private var reviewStartedAt: Double = AppDiagnostics.nowMonotonic()
@@ -96,7 +108,14 @@ public struct VocabReviewSheet: View {
 
                         bottomActionBar(item)
                             .padding(.horizontal, 18)
-                            .padding(.bottom, 16)
+                            .padding(.bottom, AppTheme.isPad ? 8 : 16)
+
+                        if AppTheme.isPad {
+                            Text("Space 翻面 · 1–4 评分 · R 发音 · ⌘Z 撤销")
+                                .font(.system(size: 11.5, weight: .medium))
+                                .foregroundStyle(.tertiary)
+                                .padding(.bottom, 10)
+                        }
                     }
                     .frame(maxWidth: 680)
                     .background {
@@ -106,6 +125,23 @@ public struct VocabReviewSheet: View {
             }
             .compatibleInlineNavigationTitle(isScopedSession ? "本篇巩固" : "今日复习")
             .toolbar {
+                ToolbarItem(placement: .navigationBarLeading) {
+                    if !undoStack.isEmpty {
+                        Button {
+                            undoLastRating()
+                        } label: {
+                            HStack(spacing: 3) {
+                                Image(systemName: "arrow.uturn.backward")
+                                    .font(.system(size: 12.5, weight: .semibold))
+                                Text("撤销")
+                                    .font(.system(size: 14, weight: .medium))
+                            }
+                            .foregroundStyle(.secondary)
+                        }
+                        .accessibilityLabel("撤销上一次评分")
+                        .accessibilityIdentifier("review.undoButton")
+                    }
+                }
                 ToolbarItem(placement: .navigationBarTrailing) {
                     Button("完成") {
                         speech.stop()
@@ -212,6 +248,18 @@ public struct VocabReviewSheet: View {
                 speech.speak(item.term, accent: store.preferences.speechAccent, rate: store.preferences.speechRate)
             }
             .keyboardShortcut("r", modifiers: [])
+
+            if !undoStack.isEmpty {
+                Button("") {
+                    undoLastRating()
+                }
+                .keyboardShortcut("z", modifiers: [.command])
+
+                Button("") {
+                    undoLastRating()
+                }
+                .keyboardShortcut("z", modifiers: [])
+            }
 
             if !isRevealed {
                 Button("") {
@@ -632,10 +680,36 @@ public struct VocabReviewSheet: View {
                     .font(.system(size: 22, weight: .bold))
                     .foregroundStyle(.primary)
                     .accessibilityIdentifier("review.completedTitle")
-                Text("已完成 \(reviewedCount) 次回忆评分 · 稳固 \(graduatedInSession) 词 · 连续 \(max(1, store.streakDays)) 天")
+                Text(
+                    store.streakDays > 0
+                        ? "已完成 \(reviewedCount) 次回忆评分 · 稳固 \(graduatedInSession) 词 · 连续 \(store.streakDays) 天"
+                        : "已完成 \(reviewedCount) 次回忆评分 · 稳固 \(graduatedInSession) 词"
+                )
                     .font(.system(size: 14).monospacedDigit())
                     .foregroundStyle(.secondary)
                     .multilineTextAlignment(.center)
+            }
+
+            if !undoStack.isEmpty {
+                Button {
+                    undoLastRating()
+                } label: {
+                    Label("撤销最后一题评分", systemImage: "arrow.uturn.backward")
+                        .font(.system(size: 13.5, weight: .medium))
+                        .foregroundStyle(.secondary)
+                }
+                .buttonStyle(.plain)
+                .keyboardShortcut("z", modifiers: [.command])
+                .background {
+                    Button("") {
+                        undoLastRating()
+                    }
+                    .keyboardShortcut("z", modifiers: [])
+                    .frame(width: 0, height: 0)
+                    .opacity(0)
+                    .allowsHitTesting(false)
+                    .accessibilityHidden(true)
+                }
             }
 
             HStack(spacing: 12) {
@@ -657,6 +731,7 @@ public struct VocabReviewSheet: View {
                     reviewedCount = 0
                     graduatedInSession = 0
                     againRequeueCounts = [:]
+                    undoStack = []
                     let trace = AppDiagnostics.newTraceId()
                     reviewTraceId = trace
                     reviewStartedAt = AppDiagnostics.nowMonotonic()
@@ -714,6 +789,14 @@ public struct VocabReviewSheet: View {
 
     private func rateCurrent(item: VocabItem, rating: FSRSRating) {
         speech.stop()
+        let preSnapshot = store.vocabItems.first(where: { $0.id == item.id }) ?? item
+        let preCheckInDates = store.preferences.reviewCheckInDates
+        let preIndex = currentIndex
+        let preEncounterCursor = encounterCursor
+        let preReviewedCount = reviewedCount
+        let preGraduatedCount = graduatedInSession
+        let preAgainCounts = againRequeueCounts
+
         let result = store.rateVocabFSRS(id: item.id, rating: rating, traceId: reviewTraceId)
         let updatedItem = result?.0 ?? item
         let outcome = result?.1
@@ -730,6 +813,17 @@ public struct VocabReviewSheet: View {
         } else if rating == .good || rating == .easy {
             graduatedInSession += 1
         }
+
+        undoStack.append(ReviewUndoEntry(
+            previousItemSnapshot: preSnapshot,
+            previousCheckInDates: preCheckInDates,
+            previousIndex: preIndex,
+            previousEncounterCursor: preEncounterCursor,
+            previousReviewedCount: preReviewedCount,
+            previousGraduatedCount: preGraduatedCount,
+            previousAgainRequeueCounts: preAgainCounts,
+            didAppendRequeue: didRequeueAgain
+        ))
 
         let isLastCard = (currentIndex + 1) >= queue.count
         if rating == .easy || isLastCard {
@@ -774,6 +868,28 @@ public struct VocabReviewSheet: View {
         }
     }
 
+    private func undoLastRating() {
+        guard let last = undoStack.popLast() else { return }
+        speech.stop()
+        AppHaptics.selection()
+        store.restoreVocabSnapshot(last.previousItemSnapshot, previousCheckInDates: last.previousCheckInDates)
+        if last.didAppendRequeue, !queue.isEmpty {
+            queue.removeLast()
+        }
+        if last.previousIndex >= 0 && last.previousIndex < queue.count {
+            queue[last.previousIndex] = last.previousItemSnapshot
+        }
+        let anim: Animation? = reduceMotion ? nil : .easeOut(duration: 0.18)
+        withAnimation(anim) {
+            againRequeueCounts = last.previousAgainRequeueCounts
+            reviewedCount = last.previousReviewedCount
+            graduatedInSession = last.previousGraduatedCount
+            currentIndex = last.previousIndex
+            encounterCursor = last.previousEncounterCursor
+            isRevealed = true
+        }
+    }
+
     private func fsrsStatePill(_ state: FSRSState) -> some View {
         let isDark = AppTheme.isDark(theme: store.preferences.colorTheme, scheme: colorScheme)
         let isUrgent = (state == .new || state == .relearning)
@@ -798,27 +914,51 @@ public struct VocabReviewSheet: View {
 
     private func clozeMaskedSentence(_ sentence: String, term: String) -> AttributedString {
         var masked = sentence
+        // Replace ALL inflected occurrences (sorted longest-first, curly-apostrophe & non-word boundary safe)
+        // so sentences containing contractions ("don’t") or multiple forms ("fail" + "failed") never leak the answer.
         for cand in VocabDetailSheet.inflectedHighlightCandidates(for: term) {
-            let pattern = "\\b" + NSRegularExpression.escapedPattern(for: cand) + "\\b"
+            guard let termPattern = LookupDetailSheet.wholeTermRegexPattern(for: cand) else { continue }
+            let pattern = "(?<!______)" + termPattern
             if let regex = try? NSRegularExpression(pattern: pattern, options: [.caseInsensitive]) {
                 let nsRange = NSRange(location: 0, length: (masked as NSString).length)
                 if regex.firstMatch(in: masked, range: nsRange) != nil {
                     masked = regex.stringByReplacingMatches(in: masked, range: nsRange, withTemplate: "______")
-                    break
                 }
             }
         }
-        if !masked.contains("______") {
-            let fallbackPattern = NSRegularExpression.escapedPattern(for: term)
-            if let regex = try? NSRegularExpression(pattern: fallbackPattern, options: [.caseInsensitive]) {
-                let nsRange = NSRange(location: 0, length: (masked as NSString).length)
-                masked = regex.stringByReplacingMatches(in: masked, range: nsRange, withTemplate: "______")
+        // Handle separable phrasal verbs (e.g. "figure out" -> "She figured the whole problem out")
+        if !masked.contains("______") && term.contains(" ") {
+            let stopParticles: Set<String> = ["a", "an", "the", "of", "to", "in", "on", "at", "for", "with", "it", "one"]
+            let parts = term.split(whereSeparator: \.isWhitespace).map(String.init)
+            for part in parts where part.count >= 2 {
+                let cands = stopParticles.contains(part.lowercased())
+                    ? [part]
+                    : VocabDetailSheet.inflectedHighlightCandidates(for: part)
+                for cand in cands {
+                    guard let pattern = LookupDetailSheet.wholeTermRegexPattern(for: cand) else { continue }
+                    if let regex = try? NSRegularExpression(pattern: pattern, options: [.caseInsensitive]) {
+                        let nsRange = NSRange(location: 0, length: (masked as NSString).length)
+                        if regex.firstMatch(in: masked, range: nsRange) != nil {
+                            masked = regex.stringByReplacingMatches(in: masked, range: nsRange, withTemplate: "______")
+                            break
+                        }
+                    }
+                }
             }
         }
+        if !masked.contains("______"),
+           let fallbackPattern = LookupDetailSheet.wholeTermRegexPattern(for: term),
+           let regex = try? NSRegularExpression(pattern: fallbackPattern, options: [.caseInsensitive]) {
+            let nsRange = NSRange(location: 0, length: (masked as NSString).length)
+            masked = regex.stringByReplacingMatches(in: masked, range: nsRange, withTemplate: "______")
+        }
         var attr = AttributedString(masked)
-        if let r = attr.range(of: "______") {
+        var searchStart = attr.startIndex
+        while searchStart < attr.endIndex,
+              let r = attr[searchStart..<attr.endIndex].range(of: "______") {
             attr[r].font = .system(size: 15, weight: .semibold)
             attr[r].foregroundColor = AppTheme.warmHighlight
+            searchStart = r.upperBound
         }
         return attr
     }

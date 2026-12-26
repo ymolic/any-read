@@ -273,6 +273,17 @@ public actor AnyReadAPIClient {
         return (url, cleanBase, origin)
     }
 
+    private nonisolated static func buildPathWithQuery(_ path: String, queryItems: [URLQueryItem]) -> String {
+        var comps = URLComponents()
+        comps.path = path
+        comps.queryItems = queryItems
+        let encodedQuery = comps.percentEncodedQuery?.replacingOccurrences(of: "+", with: "%2B")
+        if let encodedQuery, !encodedQuery.isEmpty {
+            return "\(path)?\(encodedQuery)"
+        }
+        return path
+    }
+
     private func verifyValidatedURL(baseURL: String, path: String, token: String?) throws -> (url: URL, cleanBase: String, origin: String) {
         try Self.validateRequestTarget(
             baseURL: baseURL,
@@ -385,7 +396,14 @@ public actor AnyReadAPIClient {
         var result: [ReadArticle] = []
         var cursor = ""
         repeat {
-            let path = "/articles?limit=100&offset=\(result.count)&sync_after=\(cursor)"
+            let path = Self.buildPathWithQuery(
+                "/articles",
+                queryItems: [
+                    URLQueryItem(name: "limit", value: "100"),
+                    URLQueryItem(name: "offset", value: String(result.count)),
+                    URLQueryItem(name: "sync_after", value: cursor),
+                ]
+            )
             let data = try await send(baseURL: baseURL, token: token, path: path, route: "articles_list", method: "GET", body: nil, traceId: traceId)
             let page = try JSONDecoder().decode(Page.self, from: data)
             result.append(contentsOf: page.articles)
@@ -608,6 +626,7 @@ public actor AnyReadAPIClient {
         return try JSONDecoder().decode(Resp.self, from: data).article
     }
 
+    @discardableResult
     public func updateProgress(
         articleId: String,
         progress: Double,
@@ -616,7 +635,7 @@ public actor AnyReadAPIClient {
         baseURL: String,
         token: String,
         traceId: String? = nil
-    ) async throws {
+    ) async throws -> Int64? {
         var dict: [String: Any] = [
             "read_progress": progress,
             "last_paragraph_index": lastParagraphIndex,
@@ -624,7 +643,14 @@ public actor AnyReadAPIClient {
         if let isStarred { dict["is_starred"] = isStarred }
         let body = try JSONSerialization.data(withJSONObject: dict)
         let safeId = try Self.encodePathSegment(articleId)
-        _ = try await send(baseURL: baseURL, token: token, path: "/articles/\(safeId)/progress", route: "article_progress", method: "PUT", body: body, traceId: traceId)
+        let data = try await send(baseURL: baseURL, token: token, path: "/articles/\(safeId)/progress", route: "article_progress", method: "PUT", body: body, traceId: traceId)
+        struct ProgressResp: Decodable {
+            struct ArticleStamp: Decodable {
+                let updated_at: Int64?
+            }
+            let article: ArticleStamp?
+        }
+        return (try? JSONDecoder().decode(ProgressResp.self, from: data))?.article?.updated_at
     }
 
     public func saveAnnotation(
@@ -662,7 +688,11 @@ public actor AnyReadAPIClient {
         var result: [VocabItem] = []
         var cursor = ""
         repeat {
-            let data = try await send(baseURL: baseURL, token: token, path: "/vocab?sync_after=\(cursor)", route: "vocab_list", method: "GET", body: nil, traceId: traceId)
+            let path = Self.buildPathWithQuery(
+                "/vocab",
+                queryItems: [URLQueryItem(name: "sync_after", value: cursor)]
+            )
+            let data = try await send(baseURL: baseURL, token: token, path: path, route: "vocab_list", method: "GET", body: nil, traceId: traceId)
             let page = try JSONDecoder().decode(Page.self, from: data)
             result.append(contentsOf: page.items)
             guard let next = page.next_cursor else {
@@ -749,7 +779,11 @@ public actor AnyReadAPIClient {
             "scheduled_days": item.scheduledDays,
             "updated_at": item.updatedAt,
         ]
-        if let lastRev = item.lastReviewedAt { payload["last_reviewed_at"] = lastRev }
+        if let lastRev = item.lastReviewedAt {
+            payload["last_reviewed_at"] = lastRev
+        } else {
+            payload["last_reviewed_at"] = NSNull()
+        }
         let body = try JSONSerialization.data(withJSONObject: payload)
         let safeId = try Self.encodePathSegment(item.id)
         let data = try await send(baseURL: baseURL, token: token, path: "/vocab/\(safeId)", route: "vocab_status", method: "PATCH", body: body, traceId: traceId)

@@ -2,6 +2,9 @@ import AnyDiagnostics
 import Foundation
 import NaturalLanguage
 import SQLite3
+#if canImport(UIKit)
+import UIKit
+#endif
 
 public struct LocalDictEntry: Equatable, Sendable {
     public let query: String
@@ -53,7 +56,11 @@ public final class LocalDictionaryEngine: @unchecked Sendable {
     public static let shared = LocalDictionaryEngine()
 
     private let lock = NSLock()
+    private let bulkLoadLock = NSLock()
     private var db: OpaquePointer?
+    private var databaseURL: URL?
+    private var memoryIndexEpoch: UInt64 = 0
+    private var memoryWarningObserver: NSObjectProtocol?
     private var phraseIndexLoaded = false
     private var lemmaMemoryIndexLoaded = false
     /// First-word -> list of (lowercased phrase tokens, phrase key) sorted longest-first
@@ -69,12 +76,49 @@ public final class LocalDictionaryEngine: @unchecked Sendable {
 
     private init() {
         openDatabase()
+        #if canImport(UIKit)
+        memoryWarningObserver = NotificationCenter.default.addObserver(
+            forName: UIApplication.didReceiveMemoryWarningNotification,
+            object: nil,
+            queue: nil
+        ) { [weak self] _ in
+            self?.evictRebuildableMemoryIndexes()
+        }
+        #endif
     }
 
     deinit {
+        if let memoryWarningObserver {
+            NotificationCenter.default.removeObserver(memoryWarningObserver)
+        }
         if let db {
             sqlite3_close(db)
         }
+    }
+
+    /// Releases rebuildable in-memory lemma & phrase lookup tables under system memory pressure.
+    public func evictRebuildableMemoryIndexes() {
+        lock.lock()
+        memoryIndexEpoch &+= 1
+        phraseIndexLoaded = false
+        lemmaMemoryIndexLoaded = false
+        phrasesByFirstWord.removeAll(keepingCapacity: false)
+        baseByInflected.removeAll(keepingCapacity: false)
+        inflectionsByBase.removeAll(keepingCapacity: false)
+        lock.unlock()
+    }
+
+    private func openSeparateReadOnlyConnection(at url: URL) -> OpaquePointer? {
+        var handle: OpaquePointer?
+        let flags = SQLITE_OPEN_READONLY | SQLITE_OPEN_NOMUTEX
+        let rc = sqlite3_open_v2(url.path, &handle, flags, nil)
+        if rc == SQLITE_OK, let handle {
+            return handle
+        }
+        if let handle {
+            sqlite3_close(handle)
+        }
+        return nil
     }
 
     private func openDatabase() {
@@ -99,6 +143,7 @@ public final class LocalDictionaryEngine: @unchecked Sendable {
         }
 
         self.bundleFound = true
+        self.databaseURL = url
         var handle: OpaquePointer?
         let flags = SQLITE_OPEN_READONLY | SQLITE_OPEN_NOMUTEX
         let rc = sqlite3_open_v2(url.path, &handle, flags, nil)
@@ -175,26 +220,46 @@ public final class LocalDictionaryEngine: @unchecked Sendable {
         )
     }
 
+    public static func foldDiacritics(_ text: String) -> String {
+        text.precomposedStringWithCanonicalMapping
+            .folding(options: [.diacriticInsensitive, .widthInsensitive], locale: Locale(identifier: "en_US_POSIX"))
+            .lowercased()
+    }
+
+    private static let wordTrimAllowedCharacters: CharacterSet = {
+        var allowed = CharacterSet.alphanumerics
+        allowed.formUnion(.nonBaseCharacters)
+        allowed.insert(charactersIn: "'-’")
+        return allowed
+    }()
+
     public func lookupWord(_ rawWord: String) -> LocalDictEntry? {
         let cleaned = rawWord
-            .trimmingCharacters(in: CharacterSet.alphanumerics.union(CharacterSet(charactersIn: "'-’")).inverted)
+            .precomposedStringWithCanonicalMapping
+            .trimmingCharacters(in: Self.wordTrimAllowedCharacters.inverted)
             .replacingOccurrences(of: "’", with: "'")
             .lowercased()
         guard !cleaned.isEmpty else { return nil }
 
+        // Phase A: Fast indexed SQLite lookups under lock (Steps 1..4) — zero NLTagger work inside lock.
         lock.lock()
-        defer { lock.unlock() }
-        guard let db else { return nil }
+        guard let db else {
+            lock.unlock()
+            return nil
+        }
 
         // 1. Direct lookup (with stub & unranked inflection enrichment via `lemmas` table)
         if let direct = fetchEntryLocked(db: db, key: cleaned, query: rawWord, lemmaOf: nil, formLabel: nil) {
-            return enrichDirectEntryLocked(db: db, direct: direct, cleaned: cleaned, query: rawWord)
+            let enriched = enrichDirectEntryLocked(db: db, direct: direct, cleaned: cleaned, query: rawWord)
+            lock.unlock()
+            return enriched
         }
 
         // 2. Strip possessive `'s` or contractions
         if cleaned.hasSuffix("'s") && cleaned.count > 2 {
             let root = String(cleaned.dropLast(2))
             if let e = fetchEntryLocked(db: db, key: root, query: rawWord, lemmaOf: root, formLabel: "所有格") {
+                lock.unlock()
                 return e
             }
         }
@@ -202,23 +267,75 @@ public final class LocalDictionaryEngine: @unchecked Sendable {
         // 3. ECDICT `lemmas` table reverse lookup
         if let (base, ftype) = fetchLemmaLocked(db: db, inflected: cleaned),
            let baseEntry = fetchEntryLocked(db: db, key: base, query: rawWord, lemmaOf: base, formLabel: formTypeDisplay(ftype)) {
+            lock.unlock()
             return baseEntry
         }
 
         // 4. Hyphenated compound resolution BEFORE NLTagger & suffix stripping (prevents NLTagger splitting "high-agency" -> "high")
         if cleaned.contains("-") {
             if let compoundHit = resolveHyphenatedCompoundLocked(db: db, cleaned: cleaned, query: rawWord) {
+                lock.unlock()
                 return compoundHit
             }
         }
+        lock.unlock()
 
-        // 5. Apple NaturalLanguage lemmatizer fallback (strictly full-token match only)
-        if let nlLemma = nlLemmatize(cleaned), nlLemma != cleaned,
-           let baseEntry = fetchEntryLocked(db: db, key: nlLemma, query: rawWord, lemmaOf: nlLemma, formLabel: "原型") {
+        // 5. Apple NaturalLanguage lemmatizer fallback OUTSIDE SQLite lock (strictly full-token match only)
+        let nlCandidate = nlLemmatize(cleaned)
+        let folded = Self.foldDiacritics(cleaned)
+        let hasFoldedFallback = !folded.isEmpty && folded != cleaned
+        let foldedNLCandidate: String? = hasFoldedFallback ? nlLemmatize(folded) : nil
+
+        lock.lock()
+        defer { lock.unlock() }
+        guard let dbAfterNL = self.db else { return nil }
+
+        if let nlLemma = nlCandidate, nlLemma != cleaned,
+           let baseEntry = fetchEntryLocked(db: dbAfterNL, key: nlLemma, query: rawWord, lemmaOf: nlLemma, formLabel: "原型") {
             return baseEntry
         }
 
         // 6. Simple morphological suffix stripping fallback (-s, -es, -ed, -ing, -ly)
+        if let suffixHit = lookupBySuffixStrippingLocked(db: dbAfterNL, token: cleaned, query: rawWord) {
+            return suffixHit
+        }
+
+        // 7. Diacritic-folding fallback for accented loanwords (e.g. "café" -> "cafe", "résumé" -> "resume", "naïve" -> "naive", "cliché" -> "cliche")
+        if hasFoldedFallback {
+            if let direct = fetchEntryLocked(db: dbAfterNL, key: folded, query: rawWord, lemmaOf: nil, formLabel: nil) {
+                return enrichDirectEntryLocked(db: dbAfterNL, direct: direct, cleaned: folded, query: rawWord)
+            }
+            if folded.hasSuffix("'s") && folded.count > 2 {
+                let root = String(folded.dropLast(2))
+                if let e = fetchEntryLocked(db: dbAfterNL, key: root, query: rawWord, lemmaOf: root, formLabel: "所有格") {
+                    return e
+                }
+            }
+            if let (base, ftype) = fetchLemmaLocked(db: dbAfterNL, inflected: folded),
+               let baseEntry = fetchEntryLocked(db: dbAfterNL, key: base, query: rawWord, lemmaOf: base, formLabel: formTypeDisplay(ftype)) {
+                return baseEntry
+            }
+            if folded.contains("-"),
+               let compoundHit = resolveHyphenatedCompoundLocked(db: dbAfterNL, cleaned: folded, query: rawWord) {
+                return compoundHit
+            }
+            if let foldedNL = foldedNLCandidate, foldedNL != folded,
+               let baseEntry = fetchEntryLocked(db: dbAfterNL, key: foldedNL, query: rawWord, lemmaOf: foldedNL, formLabel: "原型") {
+                return baseEntry
+            }
+            if let suffixHit = lookupBySuffixStrippingLocked(db: dbAfterNL, token: folded, query: rawWord) {
+                return suffixHit
+            }
+        }
+
+        return nil
+    }
+
+    private func lookupBySuffixStrippingLocked(
+        db: OpaquePointer,
+        token: String,
+        query: String
+    ) -> LocalDictEntry? {
         for (suffix, replacements, label) in [
             ("ies", ["y"], "复数/三单"),
             ("ied", ["y"], "过去式"),
@@ -228,22 +345,22 @@ public final class LocalDictionaryEngine: @unchecked Sendable {
             ("s", [""], "复数/三单"),
             ("ly", [""], "副词形"),
         ] {
-            if cleaned.hasSuffix(suffix) && cleaned.count > suffix.count + 2 {
-                let stem = String(cleaned.dropLast(suffix.count))
+            if token.hasSuffix(suffix) && token.count > suffix.count + 2 {
+                let stem = String(token.dropLast(suffix.count))
                 for rep in replacements {
                     let cand = stem + rep
-                    if let baseEntry = fetchEntryLocked(db: db, key: cand, query: rawWord, lemmaOf: cand, formLabel: label) {
+                    if let baseEntry = fetchEntryLocked(db: db, key: cand, query: query, lemmaOf: cand, formLabel: label) {
                         return baseEntry
                     }
                 }
             }
         }
-
         return nil
     }
 
     public func lookupPhrase(_ rawPhrase: String) -> LocalDictEntry? {
         let normalized = rawPhrase
+            .precomposedStringWithCanonicalMapping
             .trimmingCharacters(in: .whitespacesAndNewlines)
             .replacingOccurrences(of: "’", with: "'")
             .replacingOccurrences(of: "\\s+", with: " ", options: .regularExpression)
@@ -254,30 +371,44 @@ public final class LocalDictionaryEngine: @unchecked Sendable {
             return lookupWord(normalized)
         }
 
+        let parts = normalized.split(separator: " ").map(String.init)
+        var dbLemmaFirst: String? = nil
+
         lock.lock()
-        defer { lock.unlock() }
-        guard let db else { return nil }
+        guard let db else {
+            lock.unlock()
+            return nil
+        }
 
         // 1. Direct phrase match
         if let hit = fetchPhraseLocked(db: db, key: normalized, query: rawPhrase, lemmaOf: nil) {
+            lock.unlock()
             return hit
         }
 
-        // 2. Lemmatize first verb token (e.g. "boils down to" -> "boil down to", "figured out" -> "figure out")
-        let parts = normalized.split(separator: " ").map(String.init)
-        if parts.count >= 2 {
-            var candidates: [String] = []
-            if let (base, _) = fetchLemmaLocked(db: db, inflected: parts[0]) {
-                candidates.append(base)
+        // 2a. Lemmatize first verb token via SQLite `lemmas` table
+        if parts.count >= 2, let (base, _) = fetchLemmaLocked(db: db, inflected: parts[0]), base != parts[0] {
+            dbLemmaFirst = base
+            let variant = ([base] + parts.dropFirst()).joined(separator: " ")
+            if let hit = fetchPhraseLocked(db: db, key: variant, query: rawPhrase, lemmaOf: variant) {
+                lock.unlock()
+                return hit
             }
-            if let nlBase = nlLemmatize(parts[0]), !candidates.contains(nlBase) {
-                candidates.append(nlBase)
-            }
-            for base in candidates where base != parts[0] {
-                let variant = ([base] + parts.dropFirst()).joined(separator: " ")
-                if let hit = fetchPhraseLocked(db: db, key: variant, query: rawPhrase, lemmaOf: variant) {
-                    return hit
-                }
+        }
+        lock.unlock()
+
+        // 2b. Apple NaturalLanguage first-token lemmatization OUTSIDE SQLite lock
+        let nlFirst: String? = parts.count >= 2 ? nlLemmatize(parts[0]) : nil
+        let foldedPhrase = Self.foldDiacritics(normalized)
+
+        lock.lock()
+        defer { lock.unlock() }
+        guard let dbAfterNL = self.db else { return nil }
+
+        if parts.count >= 2, let nlBase = nlFirst, nlBase != parts[0], nlBase != dbLemmaFirst {
+            let variant = ([nlBase] + parts.dropFirst()).joined(separator: " ")
+            if let hit = fetchPhraseLocked(db: dbAfterNL, key: variant, query: rawPhrase, lemmaOf: variant) {
+                return hit
             }
         }
 
@@ -287,7 +418,14 @@ public final class LocalDictionaryEngine: @unchecked Sendable {
                 .replacingOccurrences(of: "-", with: " ")
                 .replacingOccurrences(of: "\\s+", with: " ", options: .regularExpression)
             if dehyphenated != normalized,
-               let hit = fetchPhraseLocked(db: db, key: dehyphenated, query: rawPhrase, lemmaOf: nil) {
+               let hit = fetchPhraseLocked(db: dbAfterNL, key: dehyphenated, query: rawPhrase, lemmaOf: nil) {
+                return hit
+            }
+        }
+
+        // 4. Diacritic-folding phrase fallback (e.g. "déjà vu" -> "deja vu")
+        if !foldedPhrase.isEmpty && foldedPhrase != normalized {
+            if let hit = fetchPhraseLocked(db: dbAfterNL, key: foldedPhrase, query: rawPhrase, lemmaOf: nil) {
                 return hit
             }
         }
@@ -297,11 +435,19 @@ public final class LocalDictionaryEngine: @unchecked Sendable {
 
     /// Fast offline SQLite prefix search across 123,641 words and 25,000 phrases.
     public func searchSuggestions(_ rawQuery: String, limit: Int = 18) -> [LocalDictEntry] {
-        let q = rawQuery
+        let rawQ = rawQuery
+            .precomposedStringWithCanonicalMapping
             .trimmingCharacters(in: .whitespacesAndNewlines)
             .replacingOccurrences(of: "’", with: "'")
             .lowercased()
-        guard !q.isEmpty else { return [] }
+        guard !rawQ.isEmpty else { return [] }
+        let foldedQ = Self.foldDiacritics(rawQ)
+        let q: String
+        if foldedQ != rawQ && !hasExactWordEntry(rawQ) {
+            q = foldedQ
+        } else {
+            q = rawQ
+        }
 
         lock.lock()
         defer { lock.unlock() }
@@ -464,9 +610,10 @@ public final class LocalDictionaryEngine: @unchecked Sendable {
         return results.sorted { $0.nsRange.location < $1.nsRange.location }
     }
 
-    /// Tokenize English words with exact UTF-16 `NSRange` inside `text`.
+    /// Tokenize English words (including accented Latin loanwords like `café`, `résumé`, `naïve`, `cliché`)
+    /// with exact UTF-16 `NSRange` inside `text`.
     private static let wordTokenRegex: NSRegularExpression? = try? NSRegularExpression(
-        pattern: "[A-Za-z]+(?:['’\\-][A-Za-z]+)*"
+        pattern: "[A-Za-z\\u00C0-\\u00D6\\u00D8-\\u00F6\\u00F8-\\u024F]+(?:['’\\-][A-Za-z\\u00C0-\\u00D6\\u00D8-\\u00F6\\u00F8-\\u024F]+)*"
     )
 
     public static func tokenizeWords(_ text: String) -> [WordToken] {
@@ -548,12 +695,29 @@ public final class LocalDictionaryEngine: @unchecked Sendable {
 
     private func ensureLemmaMemoryIndexLoaded() {
         lock.lock()
-        guard !lemmaMemoryIndexLoaded, let db else {
+        if lemmaMemoryIndexLoaded {
             lock.unlock()
             return
         }
-        lemmaMemoryIndexLoaded = true
+        let dbURL = databaseURL
+        lock.unlock()
+
+        guard let dbURL else { return }
+
+        bulkLoadLock.lock()
+        defer { bulkLoadLock.unlock() }
+
+        lock.lock()
+        if lemmaMemoryIndexLoaded {
+            lock.unlock()
+            return
+        }
+        let startEpoch = memoryIndexEpoch
+        lock.unlock()
+
         let start = AppDiagnostics.nowMonotonic()
+        guard let bgDB = openSeparateReadOnlyConnection(at: dbURL) else { return }
+        defer { sqlite3_close(bgDB) }
 
         var stmt: OpaquePointer?
         var bMap: [String: String] = [:]
@@ -562,7 +726,7 @@ public final class LocalDictionaryEngine: @unchecked Sendable {
         iMap.reserveCapacity(24_000)
 
         let sql = "SELECT inflected, base_word FROM lemmas"
-        if sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK, let stmt {
+        if sqlite3_prepare_v2(bgDB, sql, -1, &stmt, nil) == SQLITE_OK, let stmt {
             while sqlite3_step(stmt) == SQLITE_ROW {
                 if let inf = columnText(stmt, 0)?.lowercased(),
                    let base = columnText(stmt, 1)?.lowercased(),
@@ -573,11 +737,16 @@ public final class LocalDictionaryEngine: @unchecked Sendable {
             }
             sqlite3_finalize(stmt)
         }
-        self.baseByInflected = bMap
-        self.inflectionsByBase = iMap
         let mappedCount = bMap.count
         let rootCount = iMap.count
         let elapsed = AppDiagnostics.elapsedMS(since: start)
+
+        lock.lock()
+        if memoryIndexEpoch == startEpoch {
+            self.baseByInflected = bMap
+            self.inflectionsByBase = iMap
+            self.lemmaMemoryIndexLoaded = true
+        }
         lock.unlock()
 
         AppDiagnostics.logger.log(
@@ -601,14 +770,20 @@ public final class LocalDictionaryEngine: @unchecked Sendable {
         lock.lock()
         let bMap = baseByInflected
         let iMap = inflectionsByBase
-        let dbPtr = db
+        let dbURL = databaseURL
         lock.unlock()
+
+        let bgDB = dbURL.flatMap { openSeparateReadOnlyConnection(at: $0) }
+        defer {
+            if let bgDB { sqlite3_close(bgDB) }
+        }
 
         var out: [String: Set<String>] = [:]
         out.reserveCapacity(normalizedTerms.count)
 
         for raw in normalizedTerms {
             let norm = raw
+                .precomposedStringWithCanonicalMapping
                 .trimmingCharacters(in: .whitespacesAndNewlines)
                 .replacingOccurrences(of: "’", with: "'")
                 .lowercased()
@@ -620,7 +795,7 @@ public final class LocalDictionaryEngine: @unchecked Sendable {
                     out[raw] = [norm]
                     continue
                 }
-                let firstForms = singleWordFamily(first, bMap: bMap, iMap: iMap, dbPtr: dbPtr)
+                let firstForms = singleWordFamily(first, bMap: bMap, iMap: iMap, bgDB: bgDB)
                 let tail = parts.dropFirst().joined(separator: " ")
                 var phraseForms: Set<String> = [norm]
                 for form in firstForms.prefix(10) {
@@ -628,7 +803,13 @@ public final class LocalDictionaryEngine: @unchecked Sendable {
                 }
                 out[raw] = phraseForms
             } else {
-                out[raw] = singleWordFamily(norm, bMap: bMap, iMap: iMap, dbPtr: dbPtr)
+                var forms = singleWordFamily(norm, bMap: bMap, iMap: iMap, bgDB: bgDB)
+                let folded = Self.foldDiacritics(norm)
+                if !folded.isEmpty && folded != norm {
+                    forms.formUnion(singleWordFamily(folded, bMap: bMap, iMap: iMap, bgDB: bgDB))
+                    forms.insert(norm + "s")
+                }
+                out[raw] = forms
             }
         }
         return out
@@ -641,6 +822,35 @@ public final class LocalDictionaryEngine: @unchecked Sendable {
         lock.lock()
         defer { lock.unlock() }
         guard let db else { return false }
+        return hasExactEntryOnConnection(db: db, key: key)
+    }
+
+    /// Lemma-aware single-word recognition check for OCR post-processing & page-number protection.
+    /// Recognizes base entries, irregular/regular inflections, and accented loanwords without synthesizing compounds,
+    /// while ignoring unranked pure Roman-numeral abbreviation stubs (`ii`, `iii`, `iv`, `vii`, `xii`).
+    public func isRecognizedWord(_ rawWord: String) -> Bool {
+        let cleaned = rawWord
+            .precomposedStringWithCanonicalMapping
+            .trimmingCharacters(in: Self.wordTrimAllowedCharacters.inverted)
+            .replacingOccurrences(of: "’", with: "'")
+            .lowercased()
+        guard !cleaned.isEmpty, !cleaned.contains(" "), !cleaned.contains("-") else {
+            return false
+        }
+        guard let entry = lookupWord(cleaned), entry.formLabel != "复合词" else {
+            return false
+        }
+        if entry.collins == 0 && !entry.oxford && cleaned.count <= 4
+            && cleaned.allSatisfy({ "ivxl".contains($0) }) {
+            let tr = entry.translation
+            if tr.contains("罗马数字") || tr.hasPrefix("abbr.") || tr.hasPrefix("[计]") {
+                return false
+            }
+        }
+        return true
+    }
+
+    private func hasExactEntryOnConnection(db: OpaquePointer, key: String) -> Bool {
         var stmt: OpaquePointer?
         let sql = "SELECT 1 FROM entries WHERE word = ? LIMIT 1"
         guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK, let stmt else { return false }
@@ -653,7 +863,7 @@ public final class LocalDictionaryEngine: @unchecked Sendable {
         _ word: String,
         bMap: [String: String],
         iMap: [String: [String]],
-        dbPtr: OpaquePointer?
+        bgDB: OpaquePointer?
     ) -> Set<String> {
         var roots: Set<String> = [word]
         if let mappedRoot = bMap[word] {
@@ -665,14 +875,12 @@ public final class LocalDictionaryEngine: @unchecked Sendable {
                     roots.insert(cand)
                     break
                 }
-                if let dbPtr {
-                    lock.lock()
-                    let exists = fetchEntryLocked(db: dbPtr, key: cand, query: cand, lemmaOf: nil, formLabel: nil) != nil
-                    lock.unlock()
-                    if exists {
-                        roots.insert(cand)
-                        break
-                    }
+                if let bgDB, hasExactEntryOnConnection(db: bgDB, key: cand) {
+                    roots.insert(cand)
+                    break
+                } else if bgDB == nil && hasExactWordEntry(cand) {
+                    roots.insert(cand)
+                    break
                 }
             }
         }
@@ -694,19 +902,36 @@ public final class LocalDictionaryEngine: @unchecked Sendable {
 
     private func ensurePhraseIndexLoaded() {
         lock.lock()
-        guard !phraseIndexLoaded, let db else {
+        if phraseIndexLoaded {
             lock.unlock()
             return
         }
-        phraseIndexLoaded = true
-        let start = AppDiagnostics.nowMonotonic()
+        let dbURL = databaseURL
+        lock.unlock()
 
-        // Load top 8,000 most frequent 2..5 word phrases into fast in-memory lookup map
+        guard let dbURL else { return }
+
+        bulkLoadLock.lock()
+        defer { bulkLoadLock.unlock() }
+
+        lock.lock()
+        if phraseIndexLoaded {
+            lock.unlock()
+            return
+        }
+        let startEpoch = memoryIndexEpoch
+        lock.unlock()
+
+        let start = AppDiagnostics.nowMonotonic()
+        guard let bgDB = openSeparateReadOnlyConnection(at: dbURL) else { return }
+        defer { sqlite3_close(bgDB) }
+
+        // Load top 8,000 most frequent 2..5 word phrases into fast in-memory lookup map on dedicated read-only handle
         var stmt: OpaquePointer?
         var loadedCount = 0
+        var map: [String: [([String], String)]] = [:]
         let sql = "SELECT phrase FROM phrases ORDER BY frq DESC, length(phrase) ASC LIMIT 8000"
-        if sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK, let stmt {
-            var map: [String: [([String], String)]] = [:]
+        if sqlite3_prepare_v2(bgDB, sql, -1, &stmt, nil) == SQLITE_OK, let stmt {
             while sqlite3_step(stmt) == SQLITE_ROW {
                 if let p = columnText(stmt, 0) {
                     let parts = p.split(separator: " ").map(String.init)
@@ -721,10 +946,15 @@ public final class LocalDictionaryEngine: @unchecked Sendable {
             for key in map.keys {
                 map[key]?.sort { $0.0.count > $1.0.count }
             }
-            self.phrasesByFirstWord = map
         }
-        let bucketCount = phrasesByFirstWord.count
+        let bucketCount = map.count
         let elapsed = AppDiagnostics.elapsedMS(since: start)
+
+        lock.lock()
+        if memoryIndexEpoch == startEpoch {
+            self.phrasesByFirstWord = map
+            self.phraseIndexLoaded = true
+        }
         lock.unlock()
 
         AppDiagnostics.logger.log(

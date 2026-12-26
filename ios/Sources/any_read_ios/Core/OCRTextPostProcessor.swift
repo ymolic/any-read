@@ -22,11 +22,26 @@ public struct OCRRecognizedLine: Equatable, Sendable {
 /// strips isolated page-number noise, merges intra-paragraph hard line wraps, and preserves paragraph breaks across pages.
 public enum OCRTextPostProcessor {
     private static let preservedCompoundPrefixes: Set<String> = [
-        "self", "well", "high", "low", "non", "all", "half", "full", "part",
-        "cross", "multi", "inter", "intra", "counter", "co", "ex", "re",
-        "pre", "post", "anti", "pro", "ultra", "semi", "sub", "mid",
-        "long", "short", "real", "open", "closed", "user", "first", "second",
-        "third", "one", "two", "three", "four", "five", "ten", "state", "world",
+        "self", "well", "high", "low", "non", "all", "half", "full",
+        "cross", "multi", "intra", "counter", "co", "ex",
+        "post", "anti", "ultra", "semi", "mid",
+        "long", "short", "closed", "user", "first", "second",
+        "third", "one", "two", "three", "four", "five", "ten", "world",
+    ]
+
+    /// Bound Latin/English prefixes that frequently exist as short dictionary headwords (`re`, `pre`, `pro`, `sub`, `inter`, etc.)
+    /// and must never be joined with a compound hyphen when broken across an OCR line wrap.
+    private static let boundPrefixes: Set<String> = [
+        "re", "pre", "pro", "sub", "inter", "intra", "un", "in", "im",
+        "dis", "mis", "de", "en", "em", "con", "com", "per", "trans",
+        "super", "hyper", "auto", "bi", "tri", "uni", "poly", "mono",
+        "micro", "macro",
+    ]
+
+    private static let nonTerminalAbbreviations: Set<String> = [
+        "mr.", "mrs.", "ms.", "dr.", "prof.", "sr.", "jr.", "st.",
+        "vs.", "v.", "e.g.", "i.e.", "u.s.", "u.k.", "fig.", "no.",
+        "vol.", "etc.",
     ]
 
     /// Cleans spatially observed OCR lines from multiple scanned pages into publication-clean paragraphs separated by `\n\n`.
@@ -54,7 +69,7 @@ public enum OCRTextPostProcessor {
                     return a.minX < b.minX
                 }
 
-            let withoutNoise = stripHeaderFooterPageNumbers(sorted)
+            let withoutNoise = stripHeaderFooterPageNumbers(sorted, isKnownWord: isKnownWord)
             guard !withoutNoise.isEmpty else { continue }
 
             let heights = withoutNoise.map(\.height).sorted()
@@ -120,12 +135,12 @@ public enum OCRTextPostProcessor {
                 .components(separatedBy: "\n")
                 .map { normalizeLigaturesAndWhitespace($0) }
 
-            // Strip leading/trailing isolated page numbers while keeping interior blank lines intact
+            // Strip leading/trailing margin isolated page numbers while keeping interior lines intact
             var start = 0
             var end = rawLines.count - 1
             while start <= end {
                 let t = rawLines[start]
-                if t.isEmpty || isIsolatedPageNumberNoise(t) {
+                if t.isEmpty || isIsolatedPageNumberNoise(t, isKnownWord: isKnownWord) {
                     start += 1
                 } else {
                     break
@@ -133,7 +148,7 @@ public enum OCRTextPostProcessor {
             }
             while end >= start {
                 let t = rawLines[end]
-                if t.isEmpty || isIsolatedPageNumberNoise(t) {
+                if t.isEmpty || isIsolatedPageNumberNoise(t, isKnownWord: isKnownWord) {
                     end -= 1
                 } else {
                     break
@@ -150,7 +165,7 @@ public enum OCRTextPostProcessor {
                         paragraphs.append(current)
                         current = []
                     }
-                } else if !isIsolatedPageNumberNoise(line) {
+                } else {
                     current.append(line)
                 }
             }
@@ -185,35 +200,62 @@ public enum OCRTextPostProcessor {
             .trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
-    public static func isIsolatedPageNumberNoise(_ rawLine: String) -> Bool {
+    public static func isIsolatedPageNumberNoise(
+        _ rawLine: String,
+        isKnownWord: ((String) -> Bool)? = nil
+    ) -> Bool {
         let trimmed = rawLine.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty, trimmed.count <= 24 else { return false }
-        let patterns = [
+
+        let numericPatterns = [
             "^[-–—|\\[\\(]*\\s*\\d{1,4}\\s*[-–—|\\]\\)]*$",
             "^(?i:page|p\\.|pg\\.)\\s*\\d{1,4}(?:\\s*(?:/|of)\\s*\\d{1,4})?$",
             "^\\d{1,4}\\s*/\\s*\\d{1,4}$",
-            "^[ivxlcdmIVXLCDM]{1,6}$",
         ]
-        for pat in patterns {
+        for pat in numericPatterns {
             if trimmed.range(of: pat, options: .regularExpression) != nil {
                 return true
             }
         }
-        return false
+
+        // Strict Roman numeral page numbers (uniform case, valid Roman syntax, excluding English pronoun "I" & known words)
+        let unwrapped = trimmed
+            .trimmingCharacters(in: CharacterSet(charactersIn: "-–—|[]() "))
+        guard !unwrapped.isEmpty, unwrapped.count <= 8, unwrapped != "I" else {
+            return false
+        }
+        let validLowerRoman = "^m{0,3}(?:cm|cd|d?c{0,3})(?:xc|xl|l?x{0,3})(?:ix|iv|v?i{0,3})$"
+        let validUpperRoman = "^M{0,3}(?:CM|CD|D?C{0,3})(?:XC|XL|L?X{0,3})(?:IX|IV|V?I{0,3})$"
+        let isStrictRoman = unwrapped.range(of: validLowerRoman, options: .regularExpression) != nil
+            || unwrapped.range(of: validUpperRoman, options: .regularExpression) != nil
+        guard isStrictRoman else { return false }
+
+        if let check = isKnownWord, check(unwrapped.lowercased()) {
+            return false
+        }
+        return true
     }
 
     // MARK: - Internal Helpers
 
-    private static func stripHeaderFooterPageNumbers(_ lines: [OCRRecognizedLine]) -> [OCRRecognizedLine] {
+    private static func stripHeaderFooterPageNumbers(
+        _ lines: [OCRRecognizedLine],
+        isKnownWord: ((String) -> Bool)?
+    ) -> [OCRRecognizedLine] {
         guard !lines.isEmpty else { return [] }
         var slice = lines
-        if let first = slice.first, isIsolatedPageNumberNoise(first.text) {
+        // Restrict page-number stripping strictly to top header margin (`topY <= 0.14`) and bottom footer margin (`bottomY >= 0.84`)
+        if let first = slice.first,
+           first.topY <= 0.14,
+           isIsolatedPageNumberNoise(first.text, isKnownWord: isKnownWord) {
             slice.removeFirst()
         }
-        if let last = slice.last, isIsolatedPageNumberNoise(last.text) {
+        if let last = slice.last,
+           (last.topY + last.height >= 0.84),
+           isIsolatedPageNumberNoise(last.text, isKnownWord: isKnownWord) {
             slice.removeLast()
         }
-        return slice.filter { !isIsolatedPageNumberNoise($0.text) }
+        return slice
     }
 
     private static func joinAdjacentLinePair(
@@ -243,12 +285,13 @@ public enum OCRTextPostProcessor {
                         if preservedCompoundPrefixes.contains(lowerLeft) && check(lowerRight) {
                             return true
                         }
+                        if !boundPrefixes.contains(lowerLeft) && check(lowerLeft) && check(lowerRight) {
+                            return true
+                        }
                         return false
                     }
                     // Pure heuristic when no dictionary closure is passed:
-                    // `ex-` before `ample`/`tra`/`plain` is a broken word unless followed by a standalone noun like `president`/`wife`,
-                    // while `high-agency`, `self-aware`, `well-known` keep their compound hyphen.
-                    if lowerLeft == "ex" {
+                    if lowerLeft == "ex" || boundPrefixes.contains(lowerLeft) {
                         return false
                     }
                     return preservedCompoundPrefixes.contains(lowerLeft) && lowerRight.count >= 4
@@ -298,7 +341,19 @@ public enum OCRTextPostProcessor {
     private static func endsWithSentenceStop(_ text: String) -> Bool {
         let trimmed = text.trimmingCharacters(in: CharacterSet(charactersIn: "\"'”’) ]"))
         guard let last = trimmed.last else { return false }
-        return last == "." || last == "!" || last == "?" || last == ":"
+        if last == "!" || last == "?" || last == ":" {
+            return true
+        }
+        guard last == "." else { return false }
+        if let lastWordSub = trimmed.split(whereSeparator: \.isWhitespace).last {
+            let cleanToken = String(lastWordSub)
+                .trimmingCharacters(in: CharacterSet(charactersIn: "\"'“‘(["))
+                .lowercased()
+            if nonTerminalAbbreviations.contains(cleanToken) {
+                return false
+            }
+        }
+        return true
     }
 
     private static func startsWithParagraphStarter(_ text: String) -> Bool {

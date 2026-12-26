@@ -7,7 +7,7 @@ import UIKit
 /// with 1-tap jump to the exact paragraph in ReaderView, and editable Markdown AI study notes.
 public struct VocabDetailSheet: View {
     public let itemId: String
-    public let onOpenSourceArticle: ((ReadArticle, Int?) -> Void)?
+    public let onOpenSourceArticle: ((ReadArticle, Int?, String?) -> Void)?
 
     @Environment(\.dismiss) private var dismiss
     @Environment(\.colorScheme) private var colorScheme
@@ -20,7 +20,7 @@ public struct VocabDetailSheet: View {
     @State private var draftNote: String = ""
     @State private var copiedToast: String? = nil
 
-    public init(itemId: String, onOpenSourceArticle: ((ReadArticle, Int?) -> Void)? = nil) {
+    public init(itemId: String, onOpenSourceArticle: ((ReadArticle, Int?, String?) -> Void)? = nil) {
         self.itemId = itemId
         self.onOpenSourceArticle = onOpenSourceArticle
     }
@@ -144,6 +144,9 @@ public struct VocabDetailSheet: View {
             .toolbar {
                 ToolbarItem(placement: .navigationBarTrailing) {
                     Button("完成") {
+                        if isEditingNote, let item {
+                            commitNoteEdit(for: item)
+                        }
                         AppTheme.hideKeyboard()
                         dismiss()
                     }
@@ -399,7 +402,7 @@ public struct VocabDetailSheet: View {
                                             ]
                                         )
                                         dismiss()
-                                        onOpenSourceArticle(art, resolvedPara)
+                                        onOpenSourceArticle(art, resolvedPara, enc.sentence)
                                     } label: {
                                         HStack(spacing: 3) {
                                             Text(resolvedPara != nil ? String(format: "定位第 %02d 段", (resolvedPara ?? 0) + 1) : "打开原文")
@@ -443,18 +446,7 @@ public struct VocabDetailSheet: View {
                 Spacer()
                 Button(isEditingNote ? "保存" : (item.aiNote.isEmpty ? "添加笔记" : "编辑")) {
                     if isEditingNote {
-                        var updated = item
-                        updated.aiNote = draftNote.trimmingCharacters(in: .whitespacesAndNewlines)
-                        store.saveVocabItem(updated)
-                        AppDiagnostics.logger.log(
-                            .info,
-                            module: "vocab",
-                            event: "note_edited",
-                            fields: [
-                                "item_ref": .string(AppDiagnostics.shortRef(item.id)),
-                                "note_chars": .integer(Int64(updated.aiNote.count)),
-                            ]
-                        )
+                        commitNoteEdit(for: item)
                         AppTheme.hideKeyboard()
                         isEditingNote = false
                     } else {
@@ -490,6 +482,21 @@ public struct VocabDetailSheet: View {
         .frame(maxWidth: .infinity, alignment: .leading)
         .background(AppTheme.cardBackground(theme: store.preferences.colorTheme, scheme: colorScheme), in: RoundedRectangle(cornerRadius: AppTheme.cardRadius, style: .continuous))
         .overlay(RoundedRectangle(cornerRadius: AppTheme.cardRadius, style: .continuous).strokeBorder(AppTheme.cardBorderColor(theme: store.preferences.colorTheme, scheme: colorScheme), lineWidth: 0.5))
+    }
+
+    private func commitNoteEdit(for item: VocabItem) {
+        let trimmed = draftNote.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard trimmed != item.aiNote.trimmingCharacters(in: .whitespacesAndNewlines) else { return }
+        store.updateVocabNote(id: item.id, aiNote: trimmed)
+        AppDiagnostics.logger.log(
+            .info,
+            module: "vocab",
+            event: "note_edited",
+            fields: [
+                "item_ref": .string(AppDiagnostics.shortRef(item.id)),
+                "note_chars": .integer(Int64(trimmed.count)),
+            ]
+        )
     }
 
     private func bottomActionsCard(_ item: VocabItem) -> some View {

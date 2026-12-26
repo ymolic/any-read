@@ -59,7 +59,11 @@ public final class ReaderScrollProgressModel {
     private var didAutoDismissResume: Bool = false
     private var persistTask: Task<Void, Never>?
 
-    public init() {}
+    public init(initialProgress: Double = 0) {
+        let clamped = initialProgress.isFinite ? min(1.0, max(0.0, initialProgress)) : 0
+        self.latestProgress = clamped
+        self.lastPersistedProgress = clamped
+    }
 
     public func update(
         progress raw: Double,
@@ -167,6 +171,8 @@ private enum PendingAudioModalAction: Equatable {
 public struct ReaderView: View {
     public let initialArticle: ReadArticle
     public let initialJumpParagraphIndex: Int?
+    public let initialJumpSentenceText: String?
+    private let initialOriginBucketKey: String
 
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.dismiss) private var dismiss
@@ -204,18 +210,27 @@ public struct ReaderView: View {
     @State private var showScopedReviewSheet: Bool = false
     @State private var highlightedJumpParagraph: Int? = nil
     @State private var didPerformInitialJump: Bool = false
+    @State private var dismissedPlaybackError: String? = nil
+    @State private var lastManualScrollAt: Double = -100
     @State private var sessionTraceId: String = AppDiagnostics.newTraceId()
     @State private var sessionOpenedAt: Double = AppDiagnostics.nowMonotonic()
     @State private var sessionLookupCount: Int = 0
 
-    public init(article: ReadArticle, initialJumpParagraphIndex: Int? = nil) {
+    public init(
+        article: ReadArticle,
+        initialJumpParagraphIndex: Int? = nil,
+        initialJumpSentenceText: String? = nil
+    ) {
         self.initialArticle = article
         self.initialJumpParagraphIndex = initialJumpParagraphIndex
+        self.initialJumpSentenceText = initialJumpSentenceText
+        self.initialOriginBucketKey = ReadLibraryStore.shared.activeOriginBucketKey
         self._article = State(initialValue: article)
         self._showBilingual = State(initialValue: ReadLibraryStore.shared.preferences.showBilingualDefault)
+        self._scrollProgressModel = State(initialValue: ReaderScrollProgressModel(initialProgress: article.readProgress))
         self._initialSavedProgress = State(initialValue: article.readProgress)
         self._initialSavedParagraph = State(initialValue: article.lastParagraphIndex)
-        self._dismissedResumeBanner = State(initialValue: initialJumpParagraphIndex != nil)
+        self._dismissedResumeBanner = State(initialValue: initialJumpParagraphIndex != nil || (initialJumpSentenceText?.isEmpty == false))
     }
 
     public var body: some View {
@@ -267,9 +282,11 @@ public struct ReaderView: View {
 
                 // Floating unified Liquid Glass reading pill when no popover is open
                 if activeSelection == nil {
+                    let safeBarContainerWidth = containerGeo.size.width.isFinite ? containerGeo.size.width : 390
                     VStack {
                         Spacer()
-                        floatingControlBar
+                        floatingControlBar(containerWidth: safeBarContainerWidth)
+                            .padding(.horizontal, 12)
                             .padding(.bottom, 10)
                     }
                     .transition(.opacity)
@@ -329,6 +346,11 @@ public struct ReaderView: View {
                     .zIndex(30)
                 }
             }
+            .onChange(of: containerGeo.size) { _ in
+                if activeSelection != nil {
+                    activeSelection?.anchorRect = .zero
+                }
+            }
         }
         .compatibleHiddenNavBar()
         .background {
@@ -340,6 +362,22 @@ public struct ReaderView: View {
         .onChange(of: activeSelection) { next in
             if let next {
                 lastSelectionSnapshot = next
+            } else {
+                popoverHeight = 186
+            }
+        }
+        .onChange(of: store.activeSessionResetToken) { _ in
+            if !article.isLocalOnly && store.activeOriginBucketKey != initialOriginBucketKey {
+                activeSelection = nil
+                showDetailSheet = false
+                showToolsSheet = false
+                showAppearanceSheet = false
+                audioPipeline.cancelCurrentPipeline()
+                speech.stop()
+                if trackPlayer.isPlayingArticle(article.id) {
+                    trackPlayer.stop()
+                }
+                dismiss()
             }
         }
         .sheet(isPresented: $showAppearanceSheet) {
@@ -460,9 +498,12 @@ public struct ReaderView: View {
             if trackPlayer.isPlayingArticle(article.id) {
                 trackPlayer.stop()
             }
-            scrollProgressModel.flushPendingPersist(paragraphCount: article.paragraphs.count) { progress, paraIdx in
-                store.updateReadProgress(articleId: article.id, progress: progress, lastParagraphIndex: paraIdx, traceId: sessionTraceId)
-                article.readProgress = max(article.readProgress, progress)
+            let sameOriginStillActive = article.isLocalOnly || store.activeOriginBucketKey == initialOriginBucketKey
+            if sameOriginStillActive {
+                scrollProgressModel.flushPendingPersist(paragraphCount: article.paragraphs.count) { progress, paraIdx in
+                    store.updateReadProgress(articleId: article.id, progress: progress, lastParagraphIndex: paraIdx, traceId: sessionTraceId)
+                    article.readProgress = max(article.readProgress, progress)
+                }
             }
             AppDiagnostics.logger.log(
                 .info,
@@ -643,7 +684,7 @@ public struct ReaderView: View {
                 LazyVStack(alignment: .leading, spacing: 30) {
                     articleHeader
 
-                    if audioPipeline.isRunning || audioPipeline.bannerFeedback != nil {
+                    if audioPipeline.isRunning || audioPipeline.bannerFeedback != nil || activeTrackPlaybackErrorMessage != nil {
                         audioPipelineStatusCard
                     }
 
@@ -740,6 +781,12 @@ public struct ReaderView: View {
                 .padding(.bottom, 136)
                 .modifier(LegacyScrollMetricsReporter(containerMinY: containerMinY))
             }
+            .simultaneousGesture(
+                DragGesture(minimumDistance: 12)
+                    .onChanged { _ in
+                        lastManualScrollAt = AppDiagnostics.nowMonotonic()
+                    }
+            )
             .modifier(ReaderTopContentMarginModifier())
             .modifier(NativeScrollProgressTracker(onProgress: { p in
                 updateLiveProgress(p)
@@ -798,15 +845,26 @@ public struct ReaderView: View {
                 }
             }
             .onChange(of: speech.activeParagraphIndex) { activeIdx in
-                guard let idx = activeIdx, speech.isQueueActive, idx < article.paragraphs.count else { return }
+                guard let idx = activeIdx,
+                      speech.isQueueActive,
+                      shouldAllowAudioAutoScroll,
+                      idx < article.paragraphs.count else { return }
                 AppMotion.animate(.easeInOut(duration: 0.30), reduceMotion: reduceMotion) {
                     scrollProxy.scrollTo(idx, anchor: .center)
                 }
             }
             .onChange(of: trackPlayer.activeParagraphIndex) { activeIdx in
-                guard let idx = activeIdx, isTrackActiveForThisArticle, idx < article.paragraphs.count else { return }
+                guard let idx = activeIdx,
+                      isTrackActiveForThisArticle,
+                      shouldAllowAudioAutoScroll,
+                      idx < article.paragraphs.count else { return }
                 AppMotion.animate(.easeInOut(duration: 0.30), reduceMotion: reduceMotion) {
                     scrollProxy.scrollTo(idx, anchor: .center)
+                }
+            }
+            .onChange(of: trackPlayer.lastPlaybackError) { nextErr in
+                if nextErr == nil {
+                    dismissedPlaybackError = nil
                 }
             }
         }
@@ -895,6 +953,7 @@ public struct ReaderView: View {
                     .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
+            .accessibilityLabel("关闭继续阅读提示")
         }
         .padding(.horizontal, 14)
         .padding(.vertical, 10)
@@ -942,6 +1001,7 @@ public struct ReaderView: View {
                             .frame(width: 28, height: 28)
                             .background(Circle().fill(AppTheme.cardBackground(theme: store.preferences.colorTheme, scheme: colorScheme)))
                     }
+                    .accessibilityLabel("打开原文链接")
                 }
             }
 
@@ -1240,6 +1300,27 @@ public struct ReaderView: View {
         }
     }
 
+    private var shouldAllowAudioAutoScroll: Bool {
+        guard activeSelection == nil,
+              !showDetailSheet,
+              !showToolsSheet,
+              !showAppearanceSheet,
+              !showScopedReviewSheet else {
+            return false
+        }
+        return (AppDiagnostics.nowMonotonic() - lastManualScrollAt) >= 8.0
+    }
+
+    private var activeTrackPlaybackErrorMessage: String? {
+        guard isTrackActiveForThisArticle,
+              let err = trackPlayer.lastPlaybackError,
+              !err.isEmpty,
+              dismissedPlaybackError != err else {
+            return nil
+        }
+        return err
+    }
+
     private var audioPipelineStatusCard: some View {
         HStack(spacing: 10) {
             if audioPipeline.isRunning {
@@ -1294,6 +1375,39 @@ public struct ReaderView: View {
                         .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
+                .accessibilityLabel("关闭音轨状态提示")
+            } else if let playbackErr = activeTrackPlaybackErrorMessage {
+                Image(systemName: "exclamationmark.circle")
+                    .font(.system(size: 15, weight: .medium))
+                    .foregroundStyle(.red)
+                Text(playbackErr)
+                    .font(.system(size: 13, weight: .medium))
+                    .foregroundStyle(.primary)
+                    .lineLimit(2)
+                Spacer(minLength: 4)
+                Button {
+                    dismissedPlaybackError = nil
+                    startAudioTrackPlayback(fromParagraph: max(0, trackPlayer.activeParagraphIndex ?? 0))
+                } label: {
+                    Text("重试")
+                        .font(.system(size: 12, weight: .semibold))
+                        .padding(.horizontal, 10)
+                        .frame(height: 28)
+                        .background(Capsule().fill(AppTheme.pillSelectedBackground(theme: store.preferences.colorTheme, scheme: colorScheme)))
+                        .foregroundStyle(AppTheme.pillSelectedForeground(theme: store.preferences.colorTheme, scheme: colorScheme))
+                }
+                .buttonStyle(.plain)
+                Button {
+                    dismissedPlaybackError = playbackErr
+                } label: {
+                    Image(systemName: "xmark")
+                        .font(.system(size: 11, weight: .semibold))
+                        .foregroundStyle(.tertiary)
+                        .frame(width: 28, height: 28)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("关闭播放错误提示")
             }
         }
         .padding(.horizontal, 14)
@@ -1309,9 +1423,9 @@ public struct ReaderView: View {
     }
 
     @ViewBuilder
-    private var floatingControlBar: some View {
+    private func floatingControlBar(containerWidth: CGFloat) -> some View {
         if isTrackActiveForThisArticle || speech.isQueueActive {
-            miniAudioControlBar
+            miniAudioControlBar(containerWidth: containerWidth)
         } else {
             HStack(spacing: 2) {
                 Button {
@@ -1398,7 +1512,7 @@ public struct ReaderView: View {
         }
     }
 
-    private var miniAudioControlBar: some View {
+    private func miniAudioControlBar(containerWidth: CGFloat) -> some View {
         let isDark = AppTheme.isDark(theme: store.preferences.colorTheme, scheme: colorScheme)
         let usingTrack = isTrackActiveForThisArticle
         let currentIdx = usingTrack ? trackPlayer.queueIndex : speech.queueIndex
@@ -1407,8 +1521,11 @@ public struct ReaderView: View {
         let isLooping = usingTrack ? trackPlayer.isLoopingSentence : speech.isLoopingSentence
         let speedLabel = usingTrack ? trackPlayer.speedDisplayLabel : speech.speedDisplayLabel
         let trackBadge = (article.resolvedAudioSource == .none ? .original : article.resolvedAudioSource).badgeTitle
+        let isCompactWidth = containerWidth < 395
+        let isUltraNarrow = containerWidth < 352
+        let btnWidth: CGFloat = isUltraNarrow ? 27 : (isCompactWidth ? 30 : 34)
 
-        return HStack(spacing: 3) {
+        return HStack(spacing: isCompactWidth ? 1.5 : 3) {
             // Smart Engine Pill: displays "原声" / "拟真" (or "系统" when overridden on an article that has an audio track)
             if hasPlayableAudioTrack {
                 Button {
@@ -1416,8 +1533,8 @@ public struct ReaderView: View {
                     toggleAudioEngineMode()
                 } label: {
                     Text(usingTrack ? trackBadge : "系统")
-                        .font(.system(size: 11, weight: .semibold))
-                        .padding(.horizontal, 7.5)
+                        .font(.system(size: isCompactWidth ? 10.5 : 11, weight: .semibold))
+                        .padding(.horizontal, isCompactWidth ? 6 : 7.5)
                         .frame(height: 26)
                         .background(
                             Capsule().fill(
@@ -1448,9 +1565,9 @@ public struct ReaderView: View {
                 }
             } label: {
                 Image(systemName: "backward.fill")
-                    .font(.system(size: 13, weight: .semibold))
+                    .font(.system(size: isCompactWidth ? 12 : 13, weight: .semibold))
                     .foregroundStyle(currentIdx > 0 ? .primary : .tertiary)
-                    .frame(width: 34, height: 42)
+                    .frame(width: btnWidth, height: 42)
                     .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
@@ -1471,11 +1588,11 @@ public struct ReaderView: View {
                         ProgressView().scaleEffect(0.75)
                     } else {
                         Image(systemName: isPausedNow ? "play.fill" : "pause.fill")
-                            .font(.system(size: 15.5, weight: .semibold))
+                            .font(.system(size: isCompactWidth ? 14.5 : 15.5, weight: .semibold))
                             .foregroundStyle(.primary)
                     }
                 }
-                .frame(width: 36, height: 42)
+                .frame(width: btnWidth + 2, height: 42)
                 .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
@@ -1491,9 +1608,9 @@ public struct ReaderView: View {
                 }
             } label: {
                 Image(systemName: "forward.fill")
-                    .font(.system(size: 13, weight: .semibold))
+                    .font(.system(size: isCompactWidth ? 12 : 13, weight: .semibold))
                     .foregroundStyle(currentIdx + 1 < totalCount ? .primary : .tertiary)
-                    .frame(width: 34, height: 42)
+                    .frame(width: btnWidth, height: 42)
                     .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
@@ -1512,16 +1629,16 @@ public struct ReaderView: View {
                     trackPlayer.toggleTapSentenceMode()
                 } label: {
                     Image(systemName: trackPlayer.isTapSentenceToPlayEnabled ? "hand.tap.fill" : "hand.tap")
-                        .font(.system(size: 13, weight: .semibold))
+                        .font(.system(size: isCompactWidth ? 12 : 13, weight: .semibold))
                         .foregroundStyle(trackPlayer.isTapSentenceToPlayEnabled ? AppTheme.warmHighlight : .secondary)
-                        .frame(width: 28, height: 28)
+                        .frame(width: isCompactWidth ? 25 : 28, height: isCompactWidth ? 25 : 28)
                         .background(
                             Circle()
                                 .fill(trackPlayer.isTapSentenceToPlayEnabled
                                       ? AppTheme.warmHighlight.opacity(isDark ? 0.18 : 0.12)
                                       : Color.clear)
                         )
-                        .frame(width: 34, height: 42)
+                        .frame(width: btnWidth, height: 42)
                         .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
@@ -1538,16 +1655,16 @@ public struct ReaderView: View {
                 }
             } label: {
                 Image(systemName: "repeat.1")
-                    .font(.system(size: 13.5, weight: .semibold))
+                    .font(.system(size: isCompactWidth ? 12.5 : 13.5, weight: .semibold))
                     .foregroundStyle(isLooping ? AppTheme.warmHighlight : .secondary)
-                    .frame(width: 29, height: 29)
+                    .frame(width: isCompactWidth ? 26 : 29, height: isCompactWidth ? 26 : 29)
                     .background(
                         Circle()
                             .fill(isLooping
                                   ? AppTheme.warmHighlight.opacity(isDark ? 0.18 : 0.12)
                                   : Color.clear)
                     )
-                    .frame(width: 35, height: 42)
+                    .frame(width: btnWidth + 1, height: 42)
                     .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
@@ -1568,25 +1685,27 @@ public struct ReaderView: View {
                 }
             } label: {
                 Text(speedLabel)
-                    .font(.system(size: 11.5, weight: .semibold).monospacedDigit())
+                    .font(.system(size: isCompactWidth ? 11 : 11.5, weight: .semibold).monospacedDigit())
                     .foregroundStyle(.primary)
-                    .padding(.horizontal, 7)
+                    .padding(.horizontal, isCompactWidth ? 5.5 : 7)
                     .frame(height: 27)
                     .background(Capsule().fill(AppTheme.pillUnselectedBackground(theme: store.preferences.colorTheme, scheme: colorScheme)))
-                    .frame(minWidth: 40, minHeight: 42)
+                    .frame(minWidth: isCompactWidth ? 36 : 40, minHeight: 42)
                     .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
             .accessibilityLabel("语速")
             .accessibilityIdentifier("reader.audioSpeed")
 
-            Text("\(currentIdx + 1)/\(totalCount)")
-                .font(.system(size: 11, weight: .medium).monospacedDigit())
-                .foregroundStyle(.secondary)
-                .lineLimit(1)
-                .fixedSize(horizontal: true, vertical: false)
-                .padding(.horizontal, 2)
-                .accessibilityIdentifier("reader.audioCounter")
+            if !isUltraNarrow {
+                Text("\(currentIdx + 1)/\(totalCount)")
+                    .font(.system(size: isCompactWidth ? 10.5 : 11, weight: .medium).monospacedDigit())
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+                    .fixedSize(horizontal: true, vertical: false)
+                    .padding(.horizontal, isCompactWidth ? 1 : 2)
+                    .accessibilityIdentifier("reader.audioCounter")
+            }
 
             Button {
                 AppHaptics.selection()
@@ -1601,14 +1720,14 @@ public struct ReaderView: View {
                 Image(systemName: "xmark")
                     .font(.system(size: 12.5, weight: .semibold))
                     .foregroundStyle(.secondary)
-                    .frame(width: 34, height: 42)
+                    .frame(width: btnWidth, height: 42)
                     .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
             .accessibilityLabel("停止朗读")
             .accessibilityIdentifier("reader.audioStop")
         }
-        .padding(.horizontal, 9)
+        .padding(.horizontal, isCompactWidth ? 7 : 9)
         .padding(.vertical, 4)
         .background { TouchShieldView().clipShape(Capsule(style: .continuous)) }
         .adaptiveGlass(in: Capsule(style: .continuous))
@@ -1758,7 +1877,12 @@ public struct ReaderView: View {
             activeSelection = sel
         }
         if !article.paragraphs.isEmpty && !scrollProgressModel.manualUnreadOverride {
-            let ratio = Double(sel.paragraphIndex + 1) / Double(article.paragraphs.count)
+            let paraCount = article.paragraphs.count
+            let ratio: Double = paraCount <= 1
+                ? max(article.readProgress, 0.15)
+                : Double(sel.paragraphIndex) / Double(paraCount)
+            article.readProgress = max(article.readProgress, ratio)
+            article.lastParagraphIndex = max(article.lastParagraphIndex, max(0, sel.paragraphIndex))
             store.updateReadProgress(articleId: article.id, progress: ratio, lastParagraphIndex: sel.paragraphIndex, traceId: sessionTraceId)
         }
     }
@@ -1834,7 +1958,26 @@ public struct ReaderView: View {
         }
         let computed = await rebuildPhraseCache(for: article, traceId: trace)
 
-        if let targetJump = initialJumpParagraphIndex,
+        let resolvedJumpTarget: Int? = {
+            if let explicit = initialJumpParagraphIndex {
+                return explicit
+            }
+            guard let rawSentence = initialJumpSentenceText?.trimmingCharacters(in: .whitespacesAndNewlines),
+                  !rawSentence.isEmpty else {
+                return nil
+            }
+            for (pIdx, para) in article.paragraphs.enumerated() {
+                if para.sentences.contains(where: { $0.text.caseInsensitiveCompare(rawSentence) == .orderedSame }) {
+                    return pIdx
+                }
+                if para.fullText.localizedCaseInsensitiveContains(rawSentence) {
+                    return pIdx
+                }
+            }
+            return nil
+        }()
+
+        if let targetJump = resolvedJumpTarget,
            !didPerformInitialJump,
            !article.paragraphs.isEmpty {
             didPerformInitialJump = true
@@ -1986,11 +2129,15 @@ private struct LegacyScrollMetricsReporter: ViewModifier {
         } else {
             content.background(
                 GeometryReader { contentGeo in
+                    let rawMinY = contentGeo.frame(in: .global).minY - containerMinY
+                    let quantizedMinY = rawMinY.isFinite ? (rawMinY / 8.0).rounded() * 8.0 : 0
+                    let rawHeight = max(1, contentGeo.size.height)
+                    let quantizedHeight = rawHeight.isFinite ? max(1, (rawHeight / 4.0).rounded() * 4.0) : 1
                     Color.clear.preference(
                         key: ReaderScrollMetricsKey.self,
                         value: ReaderScrollMetrics(
-                            minY: contentGeo.frame(in: .global).minY - containerMinY,
-                            contentHeight: max(1, contentGeo.size.height)
+                            minY: quantizedMinY,
+                            contentHeight: quantizedHeight
                         )
                     )
                 }

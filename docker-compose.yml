@@ -2,6 +2,7 @@ services:
   anyread-server:
     build: .
     container_name: anyread-server
+    init: true
     restart: unless-stopped
     ports:
       - "127.0.0.1:9620:9620"

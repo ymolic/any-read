@@ -42,6 +42,7 @@ public enum AudioCacheError: LocalizedError, StructuredDiagnosticError, Sendable
     case invalidRemoteURL
     case httpStatus(Int)
     case emptyPayload
+    case incompleteDownload(expected: Int64, actual: Int64)
     case invalidAudioHeader
 
     public var errorDescription: String? {
@@ -49,6 +50,7 @@ public enum AudioCacheError: LocalizedError, StructuredDiagnosticError, Sendable
         case .invalidRemoteURL: return "音轨下载地址无效"
         case .httpStatus(let code): return "下载音轨失败 (HTTP \(code))"
         case .emptyPayload: return "下载的音轨文件为空"
+        case .incompleteDownload: return "音轨下载不完整，请重试"
         case .invalidAudioHeader: return "下载的数据不是有效音频格式"
         }
     }
@@ -60,6 +62,7 @@ public enum AudioCacheError: LocalizedError, StructuredDiagnosticError, Sendable
         case .invalidRemoteURL: return "invalid_url"
         case .httpStatus(let code): return "http_\(code)"
         case .emptyPayload: return "empty_payload"
+        case .incompleteDownload: return "truncated_payload"
         case .invalidAudioHeader: return "invalid_header"
         }
     }
@@ -111,6 +114,8 @@ public final class AudioDiskCache: @unchecked Sendable {
     private let cacheDir: URL
     private let maxBytes: Int64
     private let ioLock = NSLock()
+    private let providerLock = NSLock()
+    private var liveProtectedKeysProvider: (@Sendable () -> Set<String>)? = nil
     private let downloadActor = InFlightDownloadCoordinator()
 
     public init(directory: URL? = nil, maxBytes: Int64 = AudioDiskCache.defaultMaxBytes) {
@@ -201,25 +206,53 @@ public final class AudioDiskCache: @unchecked Sendable {
 
     public static func looksLikeValidAudioHeader(_ head: Data) -> (valid: Bool, preferredExt: String) {
         guard head.count >= 12 else { return (false, "m4a") }
-        let bytes = [UInt8](head.prefix(12))
+        let bytes = [UInt8](head)
         // MP4 / M4A container (`ftyp` at offset 4..8)
-        if bytes[4] == 0x66 && bytes[5] == 0x74 && bytes[6] == 0x79 && bytes[7] == 0x70 {
+        if bytes.count >= 8 && bytes[4] == 0x66 && bytes[5] == 0x74 && bytes[6] == 0x79 && bytes[7] == 0x70 {
             return (true, "m4a")
         }
+        // WAV PCM container (`RIFF` .... `WAVE`)
+        if bytes.count >= 12
+            && bytes[0] == 0x52 && bytes[1] == 0x49 && bytes[2] == 0x46 && bytes[3] == 0x46
+            && bytes[8] == 0x57 && bytes[9] == 0x41 && bytes[10] == 0x56 && bytes[11] == 0x45 {
+            return (true, "wav")
+        }
+        // Skip optional leading zero-padding bytes before `ID3` tag or MPEG ADTS frame sync
+        var offset = 0
+        while offset < bytes.count && bytes[offset] == 0x00 {
+            offset += 1
+        }
         // MP3 with ID3v2 tag (`ID3`)
-        if bytes[0] == 0x49 && bytes[1] == 0x44 && bytes[2] == 0x33 {
+        if offset + 3 <= bytes.count
+            && bytes[offset] == 0x49 && bytes[offset + 1] == 0x44 && bytes[offset + 2] == 0x33 {
             return (true, "mp3")
         }
         // Raw MPEG ADTS audio frame sync
-        if bytes[0] == 0xFF
-            && (bytes[1] & 0xE0) == 0xE0
-            && (bytes[1] & 0x18) != 0x08
-            && (bytes[1] & 0x06) != 0x00
-            && (bytes[2] & 0xF0) != 0xF0
-            && (bytes[2] & 0x0C) != 0x0C {
+        if offset + 3 <= bytes.count
+            && bytes[offset] == 0xFF
+            && (bytes[offset + 1] & 0xE0) == 0xE0
+            && (bytes[offset + 1] & 0x18) != 0x08
+            && (bytes[offset + 1] & 0x06) != 0x00
+            && (bytes[offset + 2] & 0xF0) != 0xF0
+            && (bytes[offset + 2] & 0x0C) != 0x0C {
             return (true, "mp3")
         }
         return (false, "m4a")
+    }
+
+    /// Registers a live callback queried at eviction time so any currently playing track is always protected.
+    public func setLiveProtectedKeysProvider(_ provider: (@Sendable () -> Set<String>)?) {
+        providerLock.lock()
+        liveProtectedKeysProvider = provider
+        providerLock.unlock()
+    }
+
+    private func currentLiveProtectedKeys() -> Set<String> {
+        providerLock.lock()
+        let provider = liveProtectedKeysProvider
+        providerLock.unlock()
+        guard let rawKeys = provider?() else { return [] }
+        return Set(rawKeys.map { Self.scopedCacheKey(for: $0, origin: nil) })
     }
 
     public func hasCachedAudio(articleId: String, origin: String? = nil) -> Bool {
@@ -231,7 +264,7 @@ public final class AudioDiskCache: @unchecked Sendable {
         ioLock.lock()
         defer { ioLock.unlock() }
 
-        for ext in ["m4a", "mp3"] {
+        for ext in ["m4a", "mp3", "wav"] {
             let url = cacheDir.appendingPathComponent("\(key).\(ext)")
             if FileManager.default.fileExists(atPath: url.path) {
                 if touchAccessDate {
@@ -257,15 +290,15 @@ public final class AudioDiskCache: @unchecked Sendable {
     ) throws -> URL {
         ensureCacheDirectoryReady()
         let key = Self.scopedCacheKey(for: articleId, origin: origin)
-        let ext = (preferredExt.lowercased() == "mp3") ? "mp3" : "m4a"
-        let otherExt = (ext == "m4a") ? "mp3" : "m4a"
+        let lowerExt = preferredExt.lowercased()
+        let ext = (lowerExt == "mp3" || lowerExt == "wav") ? lowerExt : "m4a"
+        let liveProtected = currentLiveProtectedKeys()
 
         ioLock.lock()
         defer { ioLock.unlock() }
 
         let tmpURL = cacheDir.appendingPathComponent(".tmp_\(key)_\(UUID().uuidString).\(ext)")
         let finalURL = cacheDir.appendingPathComponent("\(key).\(ext)")
-        let otherURL = cacheDir.appendingPathComponent("\(key).\(otherExt)")
 
         try? FileManager.default.removeItem(at: tmpURL)
         try FileManager.default.copyItem(at: sourceURL, to: tmpURL)
@@ -278,13 +311,16 @@ public final class AudioDiskCache: @unchecked Sendable {
             try FileManager.default.moveItem(at: tmpURL, to: finalURL)
         }
         applyExcludedFromBackup(to: finalURL)
-        try? FileManager.default.removeItem(at: otherURL)
+        for otherExt in ["m4a", "mp3", "wav"] where otherExt != ext {
+            try? FileManager.default.removeItem(at: cacheDir.appendingPathComponent("\(key).\(otherExt)"))
+        }
 
         let byteSize = Int64((try? finalURL.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? 0)
         var protectedKeys = Set(protectedArticleIds.map { Self.scopedCacheKey(for: $0, origin: origin) })
         for rawProtected in protectedArticleIds {
             protectedKeys.insert(Self.scopedCacheKey(for: rawProtected, origin: nil))
         }
+        protectedKeys.formUnion(liveProtected)
         protectedKeys.insert(key)
         evictIfNeededLocked(protectedKeys: protectedKeys, traceId: traceId)
 
@@ -353,8 +389,19 @@ public final class AudioDiskCache: @unchecked Sendable {
                 throw AudioCacheError.httpStatus(http.statusCode)
             }
 
+            let resourceSize = (try? downloadedTempURL.resourceValues(forKeys: [.fileSizeKey]).fileSize).map { Int64($0) }
+            let downloadedBytes = resourceSize
+                ?? ((try? FileManager.default.attributesOfItem(atPath: downloadedTempURL.path)[.size] as? NSNumber)?.int64Value ?? 0)
+            guard downloadedBytes > 0 else {
+                throw AudioCacheError.emptyPayload
+            }
+            let expectedLength = http.expectedContentLength
+            if expectedLength > 0 && downloadedBytes != expectedLength {
+                throw AudioCacheError.incompleteDownload(expected: expectedLength, actual: downloadedBytes)
+            }
+
             let fh = try FileHandle(forReadingFrom: downloadedTempURL)
-            let headData = (try? fh.read(upToCount: 16)) ?? Data()
+            let headData = (try? fh.read(upToCount: 4096)) ?? Data()
             try? fh.close()
             guard !headData.isEmpty else {
                 throw AudioCacheError.emptyPayload
@@ -393,7 +440,7 @@ public final class AudioDiskCache: @unchecked Sendable {
         let key = Self.scopedCacheKey(for: articleId, origin: origin)
         ioLock.lock()
         defer { ioLock.unlock() }
-        for ext in ["m4a", "mp3"] {
+        for ext in ["m4a", "mp3", "wav"] {
             let url = cacheDir.appendingPathComponent("\(key).\(ext)")
             try? FileManager.default.removeItem(at: url)
         }
@@ -440,7 +487,8 @@ public final class AudioDiskCache: @unchecked Sendable {
 
     @discardableResult
     public func clearAll(protectedArticleIds: Set<String> = [], traceId: String? = nil) -> AudioCacheStats {
-        let protectedKeys = Set(protectedArticleIds.map { Self.scopedCacheKey(for: $0, origin: nil) })
+        var protectedKeys = Set(protectedArticleIds.map { Self.scopedCacheKey(for: $0, origin: nil) })
+        protectedKeys.formUnion(currentLiveProtectedKeys())
         ioLock.lock()
         defer { ioLock.unlock() }
 
@@ -501,7 +549,7 @@ public final class AudioDiskCache: @unchecked Sendable {
         var out: [AudioCacheEntryInfo] = []
         for url in urls {
             let ext = url.pathExtension.lowercased()
-            guard ext == "m4a" || ext == "mp3" else { continue }
+            guard ext == "m4a" || ext == "mp3" || ext == "wav" else { continue }
             let vals = try? url.resourceValues(forKeys: [.fileSizeKey, .contentModificationDateKey, .isRegularFileKey])
             guard vals?.isRegularFile != false else { continue }
             let key = url.deletingPathExtension().lastPathComponent

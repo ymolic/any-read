@@ -20,6 +20,51 @@ export const ALLOWED_CEFR = Object.freeze(['', 'A1', 'A2', 'B1', 'B2', 'C1', 'C2
 
 export const ALLOWED_SCOPES = Object.freeze(['word', 'phrase', 'sentence', 'paragraph']);
 
+const MAX_TIMING_MS = 86_400_000 * 7;
+
+/**
+ * Strict optional finite number parser.
+ * Returns `undefined` for `undefined | null | ""`, and `NaN` for booleans, objects, arrays, or non-numeric strings.
+ */
+export function parseOptionalFiniteNumber(v) {
+  if (v === undefined || v === null || v === '') return undefined;
+  if (typeof v === 'number') return Number.isFinite(v) ? v : NaN;
+  if (typeof v === 'string') {
+    const trimmed = v.trim();
+    if (!trimmed) return NaN;
+    const n = Number(trimmed);
+    return Number.isFinite(n) ? n : NaN;
+  }
+  return NaN;
+}
+
+const activeImmediateTxDbs = new WeakSet();
+
+/**
+ * Execute synchronous multi-statement SQLite mutations atomically inside `BEGIN IMMEDIATE ... COMMIT` / `ROLLBACK`.
+ * Re-entrant when nested on the same `DatabaseSync` handle.
+ */
+export function withImmediateTx(db, fn) {
+  if (activeImmediateTxDbs.has(db)) {
+    return fn();
+  }
+  db.exec('BEGIN IMMEDIATE');
+  activeImmediateTxDbs.add(db);
+  try {
+    const result = fn();
+    if (result && typeof result.then === 'function') {
+      throw new Error('withImmediateTx callback must be synchronous');
+    }
+    db.exec('COMMIT');
+    return result;
+  } catch (err) {
+    try { db.exec('ROLLBACK'); } catch {}
+    throw err;
+  } finally {
+    activeImmediateTxDbs.delete(db);
+  }
+}
+
 const ISO_DATE_RE = /^\d{4}-\d{2}-\d{2}(?:[T ]\d{2}:\d{2}(?::\d{2}(?:\.\d{1,3})?)?(?:Z|[+-]\d{2}:?\d{2})?)?$/;
 
 export function splitRawTextToParagraphs(rawText) {
@@ -164,13 +209,13 @@ export function validateAndNormalizeArticle(input, options = {}) {
   const audioSource = rawAudioSource || (/^https?:\/\//i.test(audioUrl) ? 'external' : '');
 
   let durationSec = null;
-  const rawDur = input.duration_sec ?? input.durationSec;
-  if (rawDur !== undefined && rawDur !== null && rawDur !== '') {
-    const parsed = Number(rawDur);
-    if (!Number.isFinite(parsed) || parsed < 0 || parsed > 86400 * 7) {
+  const rawDur = input.duration_sec !== undefined ? input.duration_sec : input.durationSec;
+  const parsedDur = parseOptionalFiniteNumber(rawDur);
+  if (parsedDur !== undefined) {
+    if (Number.isNaN(parsedDur) || parsedDur < 0 || parsedDur > 86400 * 7) {
       errors.push('字段 `duration_sec` 必须是非负有效秒数');
     } else {
-      durationSec = Math.round(parsed);
+      durationSec = Math.round(parsedDur);
     }
   }
 
@@ -207,12 +252,29 @@ export function validateAndNormalizeArticle(input, options = {}) {
             return;
           }
           const sZh = cleanString(sentObj.zh ?? '', 2000);
-          const startMs = Number.isFinite(Number(sentObj.start_ms ?? sentObj.startMs))
-            ? Math.max(0, Math.round(Number(sentObj.start_ms ?? sentObj.startMs)))
-            : undefined;
-          const endMs = Number.isFinite(Number(sentObj.end_ms ?? sentObj.endMs))
-            ? Math.max(0, Math.round(Number(sentObj.end_ms ?? sentObj.endMs)))
-            : undefined;
+          const rawStartMs = sentObj.start_ms !== undefined ? sentObj.start_ms : sentObj.startMs;
+          const rawEndMs = sentObj.end_ms !== undefined ? sentObj.end_ms : sentObj.endMs;
+          const parsedStartMs = parseOptionalFiniteNumber(rawStartMs);
+          const parsedEndMs = parseOptionalFiniteNumber(rawEndMs);
+          let startMs;
+          let endMs;
+          if (parsedStartMs !== undefined) {
+            if (Number.isNaN(parsedStartMs) || parsedStartMs < 0 || parsedStartMs > MAX_TIMING_MS) {
+              errors.push(`paragraphs[${pIdx}].sentences[${sIdx}].start_ms 必须是非负有效毫秒数`);
+            } else {
+              startMs = Math.round(parsedStartMs);
+            }
+          }
+          if (parsedEndMs !== undefined) {
+            if (Number.isNaN(parsedEndMs) || parsedEndMs < 0 || parsedEndMs > MAX_TIMING_MS) {
+              errors.push(`paragraphs[${pIdx}].sentences[${sIdx}].end_ms 必须是非负有效毫秒数`);
+            } else {
+              endMs = Math.round(parsedEndMs);
+            }
+          }
+          if (startMs !== undefined && endMs !== undefined && endMs < startMs) {
+            errors.push(`paragraphs[${pIdx}].sentences[${sIdx}] 时间区间非法：end_ms 不能小于 start_ms`);
+          }
 
           const normPhrases = [];
           if (Array.isArray(sentObj.phrases)) {
@@ -372,12 +434,12 @@ export const INGEST_SPEC_MARKDOWN = `# Any Read 文章/字幕上传规范（Inge
 当用户直接把视频链接或文章链接发给 Agent（视频未进入手机相册）时，按以下决策链补齐精听音轨：
 
 1. **视频链接且无现成字幕**：
-   - 先调用 \`anyread_transcribe_media({ media_url })\`（或本地文件 \`file_path\` / \`media_base64\`），服务端自动 \`ffmpeg\` 剥离画面压制音轨并经 Groq Whisper / Deepgram 转写，返回原文与有效期 30 分钟的 \`staged_audio_id\`；
+   - 先调用 \`anyread_transcribe_media({ media_url })\`（或本地文件 \`file_path\`（仅本地 stdio 模式） / \`media_base64\`），服务端自动 \`ffmpeg\` 剥离画面压制音轨并经 Groq Whisper / Deepgram 转写，返回原文与有效期 30 分钟的 \`staged_audio_id\`；
    - 将原文加工为结构化 \`paragraphs\`（含中文 \`zh\` 与 \`phrases\`）后调用 \`anyread_upload_article\` 获取 \`article_id\`；
    - 再调用 \`anyread_attach_article_audio({ article_id, staged_audio_id })\`，**零二次下载、零二次 ASR 扣额**毫秒级完成词级时间轴对齐并绑定 \`original\` 原声轨。
 2. **视频/音频链接已有现成字幕**：
    - 先调用 \`anyread_upload_article\` 上传结构化文章拿 \`article_id\`；
-   - 再调用 \`anyread_attach_article_audio({ article_id, media_url })\`（或 \`file_path\` / \`media_base64\`）自动抽轨压缩并写入词级 \`start_ms / end_ms\` 原声轨。
+   - 再调用 \`anyread_attach_article_audio({ article_id, media_url })\`（或 \`file_path\`（仅本地 stdio 模式） / \`media_base64\`）自动抽轨压缩并写入词级 \`start_ms / end_ms\` 原声轨。
 3. **网页文章 / 外刊 / 书籍 / 无干净原声内容**：
    - 调用 \`anyread_upload_article\` 后，直接调用 \`anyread_synthesize_article_audio({ article_id, voice_id })\`（默认 \`aura-2-thalia-en\`），服务端调用 Deepgram Aura-2 并发分块合成 + 350ms 自然气口拼接 + Groq/Deepgram 词级对齐，生成全端共享的 \`deepgram_tts\` 拟真精听音轨。
 4. **长文章 / 长视频异步续查规范（防 45s 超时与重复扣费）**：

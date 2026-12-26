@@ -25,6 +25,8 @@ public struct LibraryView: View {
     @State private var showQuickDict: Bool = false
     @State private var queuedImportedReaderArticle: ReadArticle? = nil
     @State private var newlyImportedReaderArticle: ReadArticle? = nil
+    @State private var showOfflineSyncHintBanner: Bool = false
+    @State private var dismissedSyncErrorMessage: String? = nil
     #if DEBUG
     @State private var debugAutoOpenArticle: ReadArticle? = nil
     #endif
@@ -133,7 +135,15 @@ public struct LibraryView: View {
                             .accessibilityIdentifier("library.quickDictButton")
 
                             Button {
-                                Task { await store.syncAllFromServer(trigger: "toolbar_button") }
+                                AppHaptics.selection()
+                                if store.hasServerToken {
+                                    dismissedSyncErrorMessage = nil
+                                    Task { await store.syncAllFromServer(trigger: "toolbar_button") }
+                                } else {
+                                    AppMotion.animate(.easeOut(duration: 0.16), reduceMotion: reduceMotion) {
+                                        showOfflineSyncHintBanner = true
+                                    }
+                                }
                             } label: {
                                 Group {
                                     if store.isSyncing {
@@ -190,6 +200,98 @@ public struct LibraryView: View {
                         VStack(alignment: .leading, spacing: 14) {
                             searchBar
                             platformFilterBar
+
+                            if showOfflineSyncHintBanner && !store.hasServerToken {
+                                HStack(spacing: 10) {
+                                    Image(systemName: "icloud.slash")
+                                        .font(.system(size: 14, weight: .medium))
+                                        .foregroundStyle(.secondary)
+                                    Text("当前为离线单机模式，登录自托管服务端后即可多端同步")
+                                        .font(.system(size: 12.5, weight: .medium))
+                                        .foregroundStyle(.primary)
+                                        .lineLimit(2)
+                                    Spacer(minLength: 4)
+                                    Button {
+                                        showOfflineSyncHintBanner = false
+                                        selectedTab = 2
+                                    } label: {
+                                        Text("去登录")
+                                            .font(.system(size: 12, weight: .semibold))
+                                            .padding(.horizontal, 10)
+                                            .frame(height: 28)
+                                            .background(Capsule().fill(AppTheme.pillSelectedBackground(theme: store.preferences.colorTheme, scheme: colorScheme)))
+                                            .foregroundStyle(AppTheme.pillSelectedForeground(theme: store.preferences.colorTheme, scheme: colorScheme))
+                                    }
+                                    .buttonStyle(.plain)
+                                    Button {
+                                        showOfflineSyncHintBanner = false
+                                    } label: {
+                                        Image(systemName: "xmark")
+                                            .font(.system(size: 11, weight: .semibold))
+                                            .foregroundStyle(.tertiary)
+                                            .frame(width: 28, height: 28)
+                                            .contentShape(Rectangle())
+                                    }
+                                    .buttonStyle(.plain)
+                                    .accessibilityLabel("关闭提示")
+                                }
+                                .padding(.horizontal, 14)
+                                .padding(.vertical, 10)
+                                .background(
+                                    RoundedRectangle(cornerRadius: 14, style: .continuous)
+                                        .fill(AppTheme.cardBackground(theme: store.preferences.colorTheme, scheme: colorScheme))
+                                )
+                                .overlay(
+                                    RoundedRectangle(cornerRadius: 14, style: .continuous)
+                                        .strokeBorder(AppTheme.cardBorderColor(theme: store.preferences.colorTheme, scheme: colorScheme), lineWidth: 0.5)
+                                )
+                            } else if let syncErr = store.lastSyncError, !syncErr.isEmpty, dismissedSyncErrorMessage != syncErr {
+                                HStack(spacing: 10) {
+                                    Image(systemName: "exclamationmark.triangle")
+                                        .font(.system(size: 14, weight: .medium))
+                                        .foregroundStyle(.orange)
+                                    Text(syncErr)
+                                        .font(.system(size: 12.5, weight: .medium))
+                                        .foregroundStyle(.primary)
+                                        .lineLimit(2)
+                                    Spacer(minLength: 4)
+                                    if !store.hasServerToken {
+                                        Button {
+                                            dismissedSyncErrorMessage = syncErr
+                                            selectedTab = 2
+                                        } label: {
+                                            Text("账号设置")
+                                                .font(.system(size: 12, weight: .semibold))
+                                                .padding(.horizontal, 10)
+                                                .frame(height: 28)
+                                                .background(Capsule().fill(AppTheme.pillSelectedBackground(theme: store.preferences.colorTheme, scheme: colorScheme)))
+                                                .foregroundStyle(AppTheme.pillSelectedForeground(theme: store.preferences.colorTheme, scheme: colorScheme))
+                                        }
+                                        .buttonStyle(.plain)
+                                    }
+                                    Button {
+                                        dismissedSyncErrorMessage = syncErr
+                                    } label: {
+                                        Image(systemName: "xmark")
+                                            .font(.system(size: 11, weight: .semibold))
+                                            .foregroundStyle(.tertiary)
+                                            .frame(width: 28, height: 28)
+                                            .contentShape(Rectangle())
+                                    }
+                                    .buttonStyle(.plain)
+                                    .accessibilityLabel("关闭错误提示")
+                                }
+                                .padding(.horizontal, 14)
+                                .padding(.vertical, 10)
+                                .background(
+                                    RoundedRectangle(cornerRadius: 14, style: .continuous)
+                                        .fill(AppTheme.cardBackground(theme: store.preferences.colorTheme, scheme: colorScheme))
+                                )
+                                .overlay(
+                                    RoundedRectangle(cornerRadius: 14, style: .continuous)
+                                        .strokeBorder(AppTheme.cardBorderColor(theme: store.preferences.colorTheme, scheme: colorScheme), lineWidth: 0.5)
+                                )
+                            }
 
                             if let hero = continueReadingArticle {
                                 VStack(alignment: .leading, spacing: 8) {
@@ -1294,11 +1396,10 @@ private struct ManualImportArticleSheet: View {
                 )
                 isSubmitting = false
                 AppHaptics.success()
-                dismiss()
                 if openImmediately {
-                    try? await Task.sleep(nanoseconds: 220_000_000)
                     onOpenInReader?(created)
                 }
+                dismiss()
             } catch {
                 isSubmitting = false
                 errorMessage = error.localizedDescription

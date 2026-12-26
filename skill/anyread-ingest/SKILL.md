@@ -61,12 +61,12 @@ description: Clean, structure, annotate, and upload English video subtitles (Dou
 
 1. 若不确定是否已导入过同一视频，可先调用 `anyread_list_articles({ q: "<关键词>", platform: "..." })`。
 2. **若用户直接给的是无字幕视频链接**：
-   - 先调用 `anyread_transcribe_media({ media_url, referer? })`（若你已在本地用 `yt-dlp` 等拉下视频/音频文件，在 stdio 模式下可直接传 `file_path` 或在远程模式下传 `media_base64`），拿到转写原文与 `staged_audio_id`；
+   - 先调用 `anyread_transcribe_media({ media_url, referer? })`（若你已在本地用 `yt-dlp` 等拉下视频/音频文件，可传 `file_path`（仅本地 stdio 模式）或在远程模式下传 `media_base64`），拿到转写原文与 `staged_audio_id`；
    - 按第 2–3 步整理结构化 `paragraphs`、翻译 `zh`、标注 `phrases` 后调用 `anyread_upload_article` 获取 `article_id`；
    - 立即调用 `anyread_attach_article_audio({ article_id, staged_audio_id })`，**免二次下载、免二次 ASR 扣额**绑定 `original` 原声精听音轨与毫秒级句子时间轴。
 3. **若视频链接已有现成字幕**：
    - 先调用 `anyread_upload_article` 获取 `article_id`；
-   - 再调用 `anyread_attach_article_audio({ article_id, media_url })`（或 `file_path` / `media_base64`）抽轨压缩并完成词级时间轴对齐。
+   - 再调用 `anyread_attach_article_audio({ article_id, media_url })`（或 `file_path`（仅本地 stdio 模式） / `media_base64`）抽轨压缩并完成词级时间轴对齐。
 4. **若输入是网页文章、外刊、电子书或用户希望生成纯净播音级拟真朗读**：
    - 调用 `anyread_upload_article` 获取 `article_id` 后，调用 `anyread_synthesize_article_audio({ article_id, voice_id? })`（默认 `aura-2-thalia-en`），一键生成全端共享的 Deepgram Aura-2 拟真神经音轨与词级时间轴。
 5. **长文 / 长视频异步进度续查（防超时与重复扣费）**：

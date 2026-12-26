@@ -1,3 +1,4 @@
+import ObjectiveC
 import SwiftUI
 import UIKit
 
@@ -177,10 +178,45 @@ public enum AppTheme {
             return
         }
 
-        if rootVC.presentedViewController != nil {
+        // Wait briefly if SwiftUI already started an interactive/programmatic dismissal transition
+        // so UIKit never drops a duplicate `dismiss(animated:completion:)` completion handler.
+        for _ in 0..<8 {
+            let dismissing = rootVC.presentedViewController?.isBeingDismissed == true
+            if !dismissing && rootVC.transitionCoordinator == nil {
+                break
+            }
+            try? await Task.sleep(nanoseconds: 30_000_000)
+        }
+
+        if let presented = rootVC.presentedViewController, !presented.isBeingDismissed {
             await withCheckedContinuation { (cont: CheckedContinuation<Void, Never>) in
+                final class ResumeOnceBox: @unchecked Sendable {
+                    private let lock = NSLock()
+                    private var resumed = false
+                    private let continuation: CheckedContinuation<Void, Never>
+
+                    init(_ continuation: CheckedContinuation<Void, Never>) {
+                        self.continuation = continuation
+                    }
+
+                    func resumeIfNeeded() {
+                        lock.lock()
+                        let shouldResume = !resumed
+                        resumed = true
+                        lock.unlock()
+                        if shouldResume {
+                            continuation.resume()
+                        }
+                    }
+                }
+
+                let box = ResumeOnceBox(cont)
                 rootVC.dismiss(animated: false) {
-                    cont.resume()
+                    box.resumeIfNeeded()
+                }
+                Task { @MainActor in
+                    try? await Task.sleep(nanoseconds: 450_000_000)
+                    box.resumeIfNeeded()
                 }
             }
         }
@@ -356,6 +392,7 @@ public struct FloatingTabBar: View {
                 }
                 .buttonStyle(.plain)
                 .accessibilityLabel(item.title)
+                .accessibilityAddTraits(isSelected ? .isSelected : [])
                 .accessibilityIdentifier("tab.\(item.tag == 0 ? "library" : (item.tag == 1 ? "vocab" : "settings"))")
             }
         }
@@ -588,7 +625,9 @@ public struct UnifiedLabeledFieldRow: View {
             Text(label)
                 .font(AppFont.rowTitle)
                 .foregroundStyle(.primary)
-                .frame(width: 72, alignment: .leading)
+                .lineLimit(1)
+                .minimumScaleFactor(0.86)
+                .frame(minWidth: 74, idealWidth: 78, maxWidth: 96, alignment: .leading)
 
             Group {
                 if isSecure {
@@ -825,9 +864,37 @@ public struct NavigationBackButtonMinimalizer: UIViewControllerRepresentable {
                 }
                 nav.topViewController?.navigationItem.backButtonDisplayMode = .minimal
                 nav.topViewController?.navigationItem.backButtonTitle = ""
-                nav.interactivePopGestureRecognizer?.isEnabled = true
-                nav.interactivePopGestureRecognizer?.delegate = nil
+                SafeInteractivePopGestureGuard.installIfNeeded(on: nav)
             }
         }
+    }
+}
+
+@MainActor
+private final class SafeInteractivePopGestureGuard: NSObject, UIGestureRecognizerDelegate {
+    private static let associatedKey = UnsafeMutableRawPointer.allocate(byteCount: 1, alignment: 1)
+    private weak var navigationController: UINavigationController?
+
+    private init(navigationController: UINavigationController) {
+        self.navigationController = navigationController
+        super.init()
+    }
+
+    static func installIfNeeded(on nav: UINavigationController) {
+        let guardDelegate: SafeInteractivePopGestureGuard
+        if let existing = objc_getAssociatedObject(nav, Self.associatedKey) as? SafeInteractivePopGestureGuard {
+            guardDelegate = existing
+        } else {
+            let created = SafeInteractivePopGestureGuard(navigationController: nav)
+            objc_setAssociatedObject(nav, Self.associatedKey, created, .OBJC_ASSOCIATION_RETAIN_NONATOMIC)
+            guardDelegate = created
+        }
+        nav.interactivePopGestureRecognizer?.isEnabled = true
+        nav.interactivePopGestureRecognizer?.delegate = guardDelegate
+    }
+
+    func gestureRecognizerShouldBegin(_ gestureRecognizer: UIGestureRecognizer) -> Bool {
+        guard let nav = navigationController else { return false }
+        return nav.viewControllers.count > 1 && nav.transitionCoordinator == nil
     }
 }

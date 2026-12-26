@@ -3,6 +3,8 @@
 from pathlib import Path
 import hashlib
 import json
+import os
+import plistlib
 import re
 import sqlite3
 import subprocess
@@ -603,6 +605,87 @@ for origin in ["https://podcast.example", "http://reader.example", "https://read
 }
 assert(Probe.audioBearer(for: URL(string: "https://reader.example" + path)!, articleId: "abcd", serverBaseURL: base, token: "test") == "test")
 assert(Probe.audioBearer(for: URL(string: "https://reader.example/other")!, articleId: "abcd", serverBaseURL: base, token: "test") == "")
+
+// Round 1 regressions: FSRS 04:00 AM study-day rollover, empty aiNote clear, and .new reset preservation
+var calComps = DateComponents()
+calComps.year = 2026
+calComps.month = 12
+calComps.day = 26
+calComps.hour = 23
+calComps.minute = 30
+calComps.second = 0
+let lateNightDate = Calendar.current.date(from: calComps)!
+let lateNightMs = Int64(lateNightDate.timeIntervalSince1970 * 1000)
+let (nextDayCard, nextDayOutcome) = FSRSEngine.apply(rating: .hard, to: card0, at: lateNightMs)
+assert(nextDayOutcome.scheduledDays == 1.0, "Expected 1-day interval on .hard for new card")
+var nextMorningComps = calComps
+nextMorningComps.day = 27
+nextMorningComps.hour = 8
+nextMorningComps.minute = 0
+let nextMorningMs = Int64(Calendar.current.date(from: nextMorningComps)!.timeIntervalSince1970 * 1000)
+assert(nextDayCard.dueAt <= nextMorningMs, "1-day card reviewed at 23:30 must be due by 08:00 next morning without 24h midnight creep!")
+
+// Round 2 FSRS regressions: 01:30 AM post-midnight review must NOT become due 2.5h later at 04:00 AM,
+// 03:55 AM must maintain strict Again < Hard < Good < Easy monotonicity, and next-morning scheduled .review uses recallStability!
+var postMidnightComps = calComps
+postMidnightComps.day = 27
+postMidnightComps.hour = 1
+postMidnightComps.minute = 30
+let postMidnightMs = Int64(Calendar.current.date(from: postMidnightComps)!.timeIntervalSince1970 * 1000)
+let oneDayFromPostMidnight = FSRSEngine.alignedStudyDayDueAt(days: 1, from: postMidnightMs)
+assert(oneDayFromPostMidnight - postMidnightMs >= 20 * 3_600_000,
+       "1-day card reviewed at 01:30 AM must schedule for next morning (>=24h), not 2.5h later!")
+
+var preFourAMComps = calComps
+preFourAMComps.day = 27
+preFourAMComps.hour = 3
+preFourAMComps.minute = 55
+let preFourAMMs = Int64(Calendar.current.date(from: preFourAMComps)!.timeIntervalSince1970 * 1000)
+let p355 = FSRSEngine.previewAllRatings(for: card0, at: preFourAMMs)
+assert(p355[.again]!.dueAt < p355[.hard]!.dueAt && p355[.hard]!.dueAt < p355[.good]!.dueAt && p355[.good]!.dueAt < p355[.easy]!.dueAt,
+       "03:55 AM rating previews must stay strictly monotonic!")
+
+assert(FSRSEngine.hasCrossedStudyDayBoundary(lastReviewedAt: lateNightMs, nowMs: nextMorningMs) == true)
+assert(FSRSEngine.hasCrossedStudyDayBoundary(lastReviewedAt: postMidnightMs, nowMs: preFourAMMs) == false)
+var oneDayReviewCard = card0
+oneDayReviewCard.fsrsState = .review
+oneDayReviewCard.stability = 1.0
+oneDayReviewCard.difficulty = 5.0
+oneDayReviewCard.reps = 1
+oneDayReviewCard.scheduledDays = 1.0
+oneDayReviewCard.lastReviewedAt = lateNightMs
+oneDayReviewCard.dueAt = FSRSEngine.alignedStudyDayDueAt(days: 1, from: lateNightMs)
+let (afterNextMorningGood, nextMorningGoodOut) = FSRSEngine.apply(rating: .good, to: oneDayReviewCard, at: nextMorningMs)
+assert(afterNextMorningGood.stability > 1.5 && nextMorningGoodOut.scheduledDays >= 2.0,
+       "Scheduled next-morning .review card must use long-term recallStability, got S=\(afterNextMorningGood.stability), days=\(nextMorningGoodOut.scheduledDays)")
+
+var remoteWithNote = card2
+let baseRevTs = max(remoteWithNote.updatedAt, remoteWithNote.lastReviewedAt ?? t0)
+remoteWithNote.aiNote = "旧笔记"
+remoteWithNote.updatedAt = baseRevTs
+var localClearedNote = remoteWithNote
+localClearedNote.aiNote = ""
+localClearedNote.updatedAt = baseRevTs + 5000
+let mergedCleared = Probe.mergeVocabPair(local: localClearedNote, remote: remoteWithNote)
+assert(mergedCleared.aiNote == "", "Newer intentional empty aiNote clear must not resurrect stale remote note!")
+
+var localResetNew = remoteWithNote
+localResetNew.status = .new
+localResetNew.fsrsState = .new
+localResetNew.reps = 0
+localResetNew.lapses = 0
+localResetNew.stability = 0
+localResetNew.lastReviewedAt = nil
+localResetNew.updatedAt = baseRevTs + 12000
+let mergedResetNew = Probe.mergeVocabPair(local: localResetNew, remote: remoteWithNote)
+assert(mergedResetNew.fsrsState == .new && mergedResetNew.reps == 0 && mergedResetNew.status == .new,
+       "Explicit reset to .new with newer updatedAt must override older mastered remote state!")
+
+var staleResetAttempt = localResetNew
+staleResetAttempt.updatedAt = t0 + 100
+let mergedStaleReset = Probe.mergeVocabPair(local: staleResetAttempt, remote: remoteWithNote)
+assert(mergedStaleReset.fsrsState == .review && mergedStaleReset.status == .mastered,
+       "Older .new state must never clobber a newer remote FSRS review!")
 '''
     combined = "\n".join([app_theme_stub, fsrs_swift, origin_guard_swift, models_core, m_prefs.group(1), widget_swift, test_swift, regression])
     res = subprocess.run(["swift", "-swift-version", "6", "-"], input=combined, text=True, capture_output=True)
@@ -638,11 +721,11 @@ def check_ocr_and_inflection_swift6() -> None:
     assert m_entry, "Could not locate LocalDictEntry in LocalDictionaryEngine.swift"
 
     m_inf = re.search(
-        r"(public static func regularWordInflections.*?public static func regularCandidateStems.*?\n    \})",
+        r"(private static let wordTokenRegex:.*?public static func regularCandidateStems.*?\n    \})",
         dict_swift,
         re.DOTALL,
     )
-    assert m_inf, "Could not locate regularWordInflections / regularCandidateStems in LocalDictionaryEngine.swift"
+    assert m_inf, "Could not locate wordTokenRegex / regularWordInflections / regularCandidateStems in LocalDictionaryEngine.swift"
 
     m_stub_pos = re.search(
         r"(public static func formatEnglishDefinitions.*?public static func stripRedundantInflectionCrossRefs.*?\n    \})",
@@ -659,11 +742,21 @@ def check_ocr_and_inflection_swift6() -> None:
     assert m_compound, "Could not locate synthesizeHyphenatedCompound in LocalDictionaryEngine.swift"
 
     m_dedup = re.search(
+        r"(public nonisolated static func wholeTermRegexPattern.*?\n    \}|public static func cleanRedundantLemmaNote.*?public static func mergePhraseAndDictTranslation.*?\n    \})",
+        lookup_swift,
+        re.DOTALL,
+    )
+    m_whole_term = re.search(
+        r"(public nonisolated static func wholeTermRegexPattern\(for candidate: String\) -> String\? \{.*?\n    \})",
+        lookup_swift,
+        re.DOTALL,
+    )
+    m_dedup_clean = re.search(
         r"(public static func cleanRedundantLemmaNote.*?public static func mergePhraseAndDictTranslation.*?\n    \})",
         lookup_swift,
         re.DOTALL,
     )
-    assert m_dedup, "Could not locate phrase deduplication helpers in LookupFloatingSheet.swift"
+    assert m_whole_term and m_dedup_clean, "Could not locate wholeTermRegexPattern or phrase deduplication helpers in LookupFloatingSheet.swift"
 
     m_prog_fn = re.search(
         r"(public nonisolated static func computeUpdatedReadProgress.*?\n    \})",
@@ -686,12 +779,25 @@ def check_ocr_and_inflection_swift6() -> None:
     )
     assert m_popover_x, "Could not locate computePopoverHorizontalOffset in ReaderView.swift"
 
+    fsrs_swift = (SWIFT_DIR / "Core" / "FSRSEngine.swift").read_text(encoding="utf-8")
+    models_raw = (SWIFT_DIR / "Core" / "Models.swift").read_text(encoding="utf-8")
+    models_full = models_raw.replace("import CoreGraphics", "public struct CGRect: Equatable, Sendable { public var x: Double; public var y: Double; public var width: Double; public var height: Double; public static let zero = CGRect(x: 0, y: 0, width: 0, height: 0); public init(x: Double, y: Double, width: Double, height: Double) { self.x = x; self.y = y; self.width = width; self.height = height } }")
+    md_raw = (SWIFT_DIR / "Core" / "MarkdownTextRenderer.swift").read_text(encoding="utf-8")
+    md_parser = md_raw.split("// MARK: - Editorial Rich Markdown SwiftUI View")[0].replace("import SwiftUI", "")
+
     inflection_helpers = (
         f"import Foundation\n"
+        f"public enum AppTheme {{\n"
+        f"    public static func platformLabel(_ p: String) -> String {{ p }}\n"
+        f"    public static func displayAuthor(_ a: String) -> String? {{ a.isEmpty ? nil : a }}\n"
+        f"}}\n"
+        f"{fsrs_swift}\n"
+        f"{models_full}\n"
+        f"{md_parser}\n"
         f"{m_entry.group(1)}\n"
         f"public enum LocalDictionaryEngine {{\n{m_inf.group(1)}\n{m_stub_pos.group(1)}\n{m_compound.group(1)}\n}}\n"
         f"public typealias MorphologyProbe = LocalDictionaryEngine\n"
-        f"public enum LookupDedupProbe {{\n{m_dedup.group(1)}\n}}\n"
+        f"public enum LookupDedupProbe {{\n{m_whole_term.group(1).replace('nonisolated ', '')}\n{m_dedup_clean.group(1)}\n}}\n"
         f"public enum ReadProgressProbe {{\n{m_prog_fn.group(1).replace('nonisolated ', '')}\n}}\n"
         f"public enum ReaderPopoverGeometryProbe {{\n{m_popover_x.group(1).replace('nonisolated ', '')}\n}}\n"
         f"{m_speech_guard.group(1)}\n"
@@ -967,6 +1073,71 @@ assert(!speechGuard.matchesAfterDelay(targetID: id1, capturedEpoch: epoch1), "De
 assert(speechGuard.matchesActive(id3) && speechGuard.matchesAfterDelay(targetID: id3, capturedEpoch: epoch3))
 speechGuard.clearActiveUtterance()
 assert(!speechGuard.matchesActive(id3) && speechGuard.activeUtteranceID == nil)
+
+// Round 1 regressions:
+// (a) Accented Latin tokenization ("café", "résumé", "naïve", "cliché")
+let accentedTokens = LocalDictionaryEngine.tokenizeWords("A naïve résumé at the café avoids cliché.")
+assert(accentedTokens.map(\.text) == ["A", "naïve", "résumé", "at", "the", "café", "avoids", "cliché"],
+       "Accented loanwords must stay intact, got \(accentedTokens.map(\.text))")
+
+// (b) LookupSelection.activateScope(.phrase) & expandRight() must expand matchedPhrase forward, never shrink backwards
+let phraseSent = ArticleSentence(id: "s_ph", index: 0, text: "It all boils down to one simple rule.")
+let phraseToks = LocalDictionaryEngine.tokenizeWords(phraseSent.text)
+let phrasePara = ArticleParagraph(id: "p_ph", index: 0, sentences: [phraseSent])
+let nsSent = phraseSent.text as NSString
+let matchedSpan = DetectedPhraseSpan(text: "boils down to", nsRange: nsSent.range(of: "boils down to"), zh: "归结为", note: "", isFromAI: false)
+var lookupSel = LookupSelection(
+    paragraphIndex: 0,
+    sentenceIndex: 0,
+    paragraph: phrasePara,
+    sentence: phraseSent,
+    activeScope: .word,
+    wordTokens: phraseToks,
+    selectedStartTokenIndex: 2, // "boils"
+    selectedEndTokenIndex: 2,
+    matchedPhrase: matchedSpan
+)
+lookupSel.activateScope(.phrase)
+assert(lookupSel.selectedStartTokenIndex == 2 && lookupSel.selectedEndTokenIndex == 4 && lookupSel.activeText == "boils down to")
+lookupSel.expandRight()
+assert(lookupSel.selectedStartTokenIndex == 2 && lookupSel.selectedEndTokenIndex == 5 && lookupSel.activeText == "boils down to one",
+       "expandRight() after phrase activation must expand to 'boils down to one', got '\(lookupSel.activeText)'")
+
+// (c) OCR preserves Roman-letter English words ("civil", "vivid", "mild"), dynamic compounds ("evidence-based"), repairs "state-ment", and keeps "Dr. Smith"
+let round1Known: Set<String> = ["civil", "vivid", "mild", "discourse", "evidence", "based", "statement", "doctor", "smith", "arrived"]
+let ocrEdgePage = """
+iv
+Keep civil
+vivid
+mild discourse grounded in evidence-
+based state-
+ment analysis when Dr.
+Smith arrived.
+xii
+"""
+let ocrEdgeCleaned = OCRTextPostProcessor.cleanPlainTextPages([ocrEdgePage], isKnownWord: { round1Known.contains($0) })
+assert(ocrEdgeCleaned.contains("Keep civil vivid mild discourse"), "Interior English words made of Roman numeral letters must NOT be deleted:\n\(ocrEdgeCleaned)")
+assert(ocrEdgeCleaned.contains("evidence-based"), "Dynamic compound hyphen must be preserved:\n\(ocrEdgeCleaned)")
+assert(ocrEdgeCleaned.contains("statement"), "Broken word state-\\nment must repair to statement:\n\(ocrEdgeCleaned)")
+assert(ocrEdgeCleaned.contains("Dr. Smith arrived."), "Abbreviation Dr. at line end must not split paragraph:\n\(ocrEdgeCleaned)")
+
+// (d) MarkdownParser streaming incremental prefix cache parity
+let mdStep1 = "# 语境精讲\n1. **核心含义**：归结为\n2. 地道例句"
+let mdStep2 = mdStep1 + "与延伸搭配\n- `boil down to` 常见于口语总结"
+let blocks1 = MarkdownParser.parseBlocks(mdStep1)
+let blocks2 = MarkdownParser.parseBlocks(mdStep2)
+assert(blocks1.count == 3 && blocks2.count == 4 && blocks2[0] == blocks1[0] && blocks2[1] == blocks1[1])
+
+// (e) Round 2 curly-apostrophe & non-word boundary wholeTermRegexPattern check
+let dontPat = LookupDedupProbe.wholeTermRegexPattern(for: "don't")!
+let dontRe = try NSRegularExpression(pattern: dontPat, options: [.caseInsensitive])
+let curlySent = "People don’t quit because of willpower; 'cause habits matter."
+assert(dontRe.firstMatch(in: curlySent, range: NSRange(location: 0, length: (curlySent as NSString).length)) != nil,
+       "wholeTermRegexPattern('don\\'t') must match curly-apostrophe 'don’t'!")
+let causePat = LookupDedupProbe.wholeTermRegexPattern(for: "'cause")!
+let causeRe = try NSRegularExpression(pattern: causePat, options: [.caseInsensitive])
+assert(causeRe.firstMatch(in: curlySent, range: NSRange(location: 0, length: (curlySent as NSString).length)) != nil,
+       "wholeTermRegexPattern('\\'cause') must match leading-apostrophe word!")
 
 print("[PASS] Swift 6 OCR, stub inflection, POS formatting, compound lookup, unread reset, iPad popover X, heading dedup & speech utterance guard tests passed")
 '''
@@ -1363,6 +1534,50 @@ let resolvedCustomSub = AudioTrackOriginProbe.resolveRemoteAudioURL(article: sam
 assert(resolvedCustomSub?.absoluteString == "https://gw.example.com/anyread/v1/articles/art_ipv6_01/audio")
 assert(AudioTrackOriginProbe.audioBearer(for: resolvedCustomSub!, articleId: "art_ipv6_01", serverBaseURL: "https://gw.example.com/anyread/v1/", token: "tok_sub") == "tok_sub")
 assert(AudioTrackOriginProbe.audioBearer(for: externalPodcastURL, articleId: "art_ipv6_01", serverBaseURL: "https://gw.example.com/anyread/v1/", token: "tok_sub") == "")
+
+// 10. Round 1 regressions: WAV + zero-padded MP3 cache headers, partial nil chunk interpolation, and O(N+M) long unanchored DP
+let wavHeader = Data("RIFF\u{24}\u{08}\u{00}\u{00}WAVEfmt ".utf8)
+assert(AudioDiskCacheProbe.looksLikeValidAudioHeader(wavHeader) == (true, "wav"))
+var paddedMp3 = Data(repeating: 0, count: 24)
+paddedMp3.append(contentsOf: [0x49, 0x44, 0x33, 0x04, 0x00, 0x00, 0x00, 0x00, 0x00, 0x1F])
+assert(AudioDiskCacheProbe.looksLikeValidAudioHeader(paddedMp3) == (true, "mp3"))
+
+let partialParas = [
+    ArticleParagraph(id: "pp0", index: 0, sentences: [
+        ArticleSentence(id: "ps0", index: 0, text: "First spoken sentence."),
+        ArticleSentence(id: "ps_empty", index: 1, text: "   "),
+        ArticleSentence(id: "ps2", index: 2, text: "Third spoken sentence."),
+    ])
+]
+let partialChunks = [
+    TTSChunk(index: 0, text: "First spoken sentence.", sentenceIds: ["ps0"]),
+    TTSChunk(index: 1, text: "Third spoken sentence.", sentenceIds: ["ps2"]),
+]
+let partialAligned = TranscriptAligner.alignFromSynthesizedChunks(
+    paragraphs: partialParas,
+    chunks: partialChunks,
+    chunkTimingsMs: [(startMs: 0, endMs: 1800), (startMs: 2150, endMs: 4200)],
+    totalDurationMs: 4200
+)
+assert(partialAligned.timestamps.count == 3)
+assert(partialAligned.timestamps[0].endMs <= 2000 && partialAligned.timestamps[2].startMs >= 1950,
+       "Single unmapped sentence must interpolate inside gap without discarding measured chunk timings: \(partialAligned.timestamps)")
+
+// O(N+M) bounded DP on 1,200 unanchored repetitive tokens
+let unanchoredSents = (0..<120).map { idx in
+    ArticleSentence(id: "u_\(idx)", index: idx, text: "alpha beta gamma delta epsilon zeta eta theta iota kappa")
+}
+let unanchoredAsr = (0..<1200).map { idx in
+    ASRTimedWord(word: "omega", startSec: Double(idx) * 0.25, endSec: Double(idx) * 0.25 + 0.22)
+}
+let tStart = Date()
+let unanchoredRes = TranscriptAligner.align(
+    paragraphs: [ArticleParagraph(id: "up0", index: 0, sentences: unanchoredSents)],
+    asrWords: unanchoredAsr,
+    audioDurationSec: 300.0
+)
+let alignElapsed = Date().timeIntervalSince(tStart)
+assert(unanchoredRes.timestamps.count == 120 && alignElapsed < 1.5, "Expected fast O(N+M) bounded DP (<1.5s), took \(alignElapsed)s")
 
 print("[PASS] Swift 6 TranscriptAligner, TTSChunkPlanner, ASR parsers, AudioDiskCache LRU, SameOrigin guard & AudioSentenceTimelineEngine tests passed")
 '''
@@ -1938,14 +2153,29 @@ def check_open_source_hygiene() -> None:
         "ios/Info.plist must use NSAllowsLocalNetworking without NSAllowsArbitraryLoads"
     )
 
-    widget_plist = (ROOT / "ios" / "WidgetExtension" / "Info.plist").read_text(encoding="utf-8")
+    main_plist_obj = plistlib.loads((ROOT / "ios" / "Info.plist").read_bytes())
+    widget_plist_obj = plistlib.loads((ROOT / "ios" / "WidgetExtension" / "Info.plist").read_bytes())
+    app_ver = main_plist_obj.get("CFBundleShortVersionString")
+    app_build = main_plist_obj.get("CFBundleVersion")
+    assert app_ver and app_build, "Missing CFBundleShortVersionString / CFBundleVersion in ios/Info.plist"
+    assert (
+        widget_plist_obj.get("CFBundleShortVersionString") == app_ver
+        and widget_plist_obj.get("CFBundleVersion") == app_build
+    ), (
+        f"WidgetExtension/Info.plist version ({widget_plist_obj.get('CFBundleShortVersionString')} / "
+        f"{widget_plist_obj.get('CFBundleVersion')}) must match main app Info.plist ({app_ver} / {app_build})"
+    )
+    assert srv_pkg.get("version") == app_ver, (
+        f"server/package.json version ({srv_pkg.get('version')}) must match ios/Info.plist ({app_ver})"
+    )
+    server_mjs_src = (ROOT / "server" / "server.mjs").read_text(encoding="utf-8")
+    mcp_http_src = (ROOT / "server" / "mcp-http.mjs").read_text(encoding="utf-8")
+    assert f"version: '{app_ver}'" in server_mjs_src, f"server/server.mjs health version must match {app_ver}"
+    assert f"version: '{app_ver}'" in mcp_http_src, f"server/mcp-http.mjs MCP_SERVER_INFO version must match {app_ver}"
     project_yml = (ROOT / "ios" / "project.yml").read_text(encoding="utf-8")
     app_entitlements = (ROOT / "ios" / "AnyRead.entitlements").read_text(encoding="utf-8")
     widget_entitlements = (ROOT / "ios" / "WidgetExtension" / "AnyReadWidget.entitlements").read_text(encoding="utf-8")
     compose_yml = (ROOT / "docker-compose.yml").read_text(encoding="utf-8")
-    assert "<string>0.5.4</string>" in widget_plist and "<string>19</string>" in widget_plist, (
-        "WidgetExtension/Info.plist version must match main app Info.plist (0.5.4 / 19)"
-    )
     assert "AnyReadWidgetExtension:" in project_yml and "ANYREAD_BUNDLE_ID_BASE" in project_yml, (
         "ios/project.yml must define AnyReadWidgetExtension target with parameterized ANYREAD_BUNDLE_ID_BASE"
     )
@@ -1987,19 +2217,20 @@ def check_open_source_hygiene() -> None:
     binary_exts = {".sqlite", ".png", ".jpg", ".jpeg", ".gif", ".ico", ".ipa", ".m4a", ".mp3"}
 
     checked = 0
-    for p in sorted(ROOT.rglob("*")):
-        if not p.is_file():
-            continue
-        if any(part in skip_dirs for part in p.relative_to(ROOT).parts):
-            continue
-        if p.suffix.lower() in binary_exts:
-            continue
-        text = p.read_text(encoding="utf-8")
-        assert not secret_re.search(text), f"Potential secret pattern found in {p.relative_to(ROOT)}"
-        if p.resolve() != Path(__file__).resolve():
-            assert not local_path_re.search(text), f"Private host/workstation path found in {p.relative_to(ROOT)}"
-            assert not sibling_or_internal_re.search(text), f"Internal sibling/tool reference found in {p.relative_to(ROOT)}"
-        checked += 1
+    for cur_root, dirnames, filenames in os.walk(ROOT):
+        dirnames[:] = sorted(d for d in dirnames if d not in skip_dirs)
+        for fname in sorted(filenames):
+            p = Path(cur_root) / fname
+            if p.is_symlink():
+                continue
+            if p.suffix.lower() in binary_exts:
+                continue
+            text = p.read_text(encoding="utf-8")
+            assert not secret_re.search(text), f"Potential secret pattern found in {p.relative_to(ROOT)}"
+            if p.resolve() != Path(__file__).resolve():
+                assert not local_path_re.search(text), f"Private host/workstation path found in {p.relative_to(ROOT)}"
+                assert not sibling_or_internal_re.search(text), f"Internal sibling/tool reference found in {p.relative_to(ROOT)}"
+            checked += 1
 
     print(f"[PASS] Open-source hygiene & secret scan verified across {checked} text files")
 
